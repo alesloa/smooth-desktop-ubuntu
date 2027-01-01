@@ -496,6 +496,9 @@ impl Page {
         all.append(&legend);
         self.start.add(&all);
 
+        if let Some(text) = before(&b.starts) {
+            self.start.add(&Words::new(t!("Прежние запуски", "Starts before it", de: "Frühere Starts", es: "Arranques anteriores", fr: "Démarrages précédents", pl: "Wcześniejsze uruchomienia", ja: "以前の起動", zh: "之前的启动"), &text).sign(&icon::label("history", SIGN)).all);
+        }
         if !b.slowest.is_empty() {
             let all = gtk::Box::new(gtk::Orientation::Vertical, 6);
             let services = Words::new(t!("Дольше всего запускались", "These services took longest", de: "Diese Dienste brauchten am längsten", es: "Los servicios que más tardaron", fr: "Les services les plus longs", pl: "Te usługi uruchamiały się najdłużej", ja: "時間がかかったサービス", zh: "启动最慢的服务"), t!("Многие идут одновременно, поэтому их время не складывается", "Many run at the same time, so their times do not add up", de: "Viele laufen gleichzeitig, ihre Zeiten lassen sich nicht addieren", es: "Muchos van a la vez, así que sus tiempos no se suman", fr: "Beaucoup tournent en même temps : leurs durées ne s’additionnent pas", pl: "Wiele działa jednocześnie, więc ich czasy się nie sumują", ja: "多くは同時に動くため、時間の合計にはなりません", zh: "许多服务同时运行，因此时间不能相加")).sign(&icon::label("settings_cog_multiple", SIGN)).end(&self.goes(t!("Службы", "Services", ar: "الخدمات", ja: "サービス", pt: "Serviços", zh: "服务", es: "Servicios", de: "Dienste", tr: "Hizmetler", tw: "服務", uk: "Служби", pl: "Usługi"), Go::Services));
@@ -534,6 +537,14 @@ impl Page {
         let host = self.host.clone();
         cards::button(name, move |_| host.go(to))
     }
+}
+/// The first is the last start itself.
+fn before(starts: &[f32]) -> Option<String> {
+    let (now, rest) = starts.split_first().filter(|s| !s.1.is_empty())?;
+    let rest: Vec<String> = rest.iter().map(|s| secs(*s)).collect();
+    Some(
+        tf!("Без прошивки и загрузчика: {}. До этого: {}", "Without firmware and boot loader: {}. Before that: {}", de: "Ohne Firmware und Bootloader: {}. Davor: {}", es: "Sin firmware ni cargador de arranque: {}. Antes: {}", fr: "Sans microprogramme ni chargeur d’amorçage : {}. Auparavant : {}", pl: "Bez oprogramowania układowego i programu rozruchowego: {}. Wcześniej: {}", ja: "ファームウェアとブートローダーを除く: {}。その前: {}", zh: "不含固件和引导程序：{}。此前：{}", secs(*now), rest.join(", ")),
+    )
 }
 /// As `sys::boot` names it.
 fn boot_loader() -> &'static str {
@@ -586,6 +597,11 @@ mod tests {
         assert!(closed.is_empty());
         closed = vec![Closed { app: app("slack"), at: 10, gone: false }];
         assert_eq!(step(&mut closed, &["slack"], 11 + PATIENCE), (vec![(slack.clone(), Step::Runs)], vec![slack]), "it did not want to");
+    }
+    #[test]
+    fn a_start_is_compared_with_those_before_it() {
+        assert_eq!(before(&[21.7, 23.1, 19.96]).unwrap(), "Without firmware and boot loader: 21.7 s. Before that: 23.1 s, 20.0 s");
+        assert_eq!((before(&[21.7]), before(&[])), (None, None));
     }
     #[test]
     fn profiles_of_the_system_have_names() {

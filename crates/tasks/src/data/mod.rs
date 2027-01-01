@@ -100,6 +100,8 @@ pub struct Cpu {
     /// Percent, and the part of it that the kernel takes.
     pub load: f32,
     pub kernel: f32,
+    /// The part of it that goes to the signals of devices, over some seconds: what their drivers take.
+    pub irq: f32,
     pub temp: Option<f32>,
     /// Of the whole chip, with the graphics if they are in there.
     pub watts: Option<f32>,
@@ -112,7 +114,7 @@ pub struct Cpu {
     pub s_kernel: Series,
     pub each: Vec<Series>,
     pub each_kernel: Vec<Series>,
-    /// The kind of each thread where there are several: `P`, `E`.
+    /// The kind of each thread where there are several: `P`, `E`, `L` for those with the lowest power.
     pub kinds: Vec<char>,
     /// Load over 1, 5 and 15 minutes.
     pub average: [f32; 3],

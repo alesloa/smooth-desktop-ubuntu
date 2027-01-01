@@ -111,7 +111,7 @@ fn closed(d: &Done) -> String {
 fn returned(b: &Back) -> String {
     let mut text = vec![];
     if b.apps + b.services > 0 || b.failed.is_empty() && b.gone.is_empty() {
-        text.push(tf!("Запущено снова: программ {}, служб {}", "Started again: {} programs, {} services", de: "Wieder gestartet: {} Programme, {} Dienste", es: "Iniciados de nuevo: {} programas, {} servicios", fr: "Relancés : {} programmes, {} services", pl: "Uruchomione ponownie: programy {}, usługi {}", ja: "再び起動: プログラム {}、サービス {}", zh: "已重新启动：{} 个程序，{} 个服务", b.apps, b.services));
+        text.push(tf!("Запущено снова программ: {}, служб: {}", "Programs started again: {}, services: {}", de: "Programme wieder gestartet: {}, Dienste: {}", es: "Programas iniciados de nuevo: {}, servicios: {}", fr: "Programmes relancés : {}, services : {}", pl: "Programy uruchomione ponownie: {}, usługi: {}", ja: "再び起動したプログラム: {}、サービス: {}", zh: "已重新启动程序：{}，服务：{}", b.apps, b.services));
     }
     if !b.gone.is_empty() {
         text.push(tf!("Больше не установлены: {}", "No longer installed: {}", de: "Nicht mehr installiert: {}", es: "Ya no están instalados: {}", fr: "Plus installés : {}", pl: "Już niezainstalowane: {}", ja: "もうインストールされていません: {}", zh: "已不再安装：{}", b.gone.join(", ")));
@@ -265,6 +265,7 @@ impl Profiles {
         let closes = store::settings().closes;
         let list = gtk::Box::new(gtk::Orientation::Vertical, 10);
         let row = |id: &str, name: &str, text: &str, sign: &gtk::Widget, password: bool| {
+            sign.set_margin_start(6);
             let b = gtk::CheckButton::builder().child(&Words::new(name, text).sign(sign).all).active(chosen(&closes, id, password)).build();
             b.update_property(&[gtk::accessible::Property::Label(name)]);
             list.append(&b);
@@ -273,7 +274,7 @@ impl Profiles {
         let mut boxes: Vec<(String, gtk::CheckButton)> = found.iter().map(|c| row(&c.app, &c.name, c.what.text(), cards::picture(c.icon.as_deref(), 24).upcast_ref(), false)).collect();
         boxes.extend(stop.iter().map(|s| {
             let (name, text) = service(s);
-            row(&s.id, &name, text, icon::label("settings", 20).upcast_ref(), !s.user)
+            row(&s.id, &name, text, icon::label("settings", 24).upcast_ref(), !s.user)
         }));
         body.append(&gtk::ScrolledWindow::builder().child(&list).hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).max_content_height(360).build());
         let cancel =
@@ -363,7 +364,7 @@ mod tests {
     fn the_outcome_is_told_in_words() {
         assert_eq!(closed(&Done { apps: 2, services: 1, stayed: vec![] }), "Programs closed: 2, services stopped: 1");
         assert_eq!(closed(&Done { stayed: vec!["Slack".into(), "Zoom".into()], ..Default::default() }), "Still open: Slack, Zoom");
-        assert_eq!(returned(&Back { apps: 1, ..Default::default() }), "Started again: 1 programs, 0 services");
+        assert_eq!(returned(&Back { apps: 1, ..Default::default() }), "Programs started again: 1, services: 0");
         let b = Back { failed: vec!["Slack".into()], gone: vec!["Zoom".into()], ..Default::default() };
         assert_eq!(returned(&b), "No longer installed: Zoom. Did not start: Slack. Switch the profile off again to retry");
     }

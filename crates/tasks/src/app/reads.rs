@@ -36,6 +36,14 @@ impl App {
         // To find a process by its service, and to go from one to the other.
         self.read("services", sys::services::all, |d, v| d.services = v.ok());
     }
+    /// While the window is away, a message in it would reach nobody.
+    fn notify(&self, text: &str) {
+        let Some(app) = self.w.win.application().filter(|_| self.hidden()) else { return };
+        let n = gio::Notification::new(&self.w.win.title().unwrap_or_default());
+        n.set_body(Some(text));
+        // The next one takes the place of this one.
+        app.send_notification(Some("rules"), &n);
+    }
     fn arrived(&self, snap: Arc<Snapshot>, reasons: Option<HashMap<u32, Vec<crate::suspect::Reason>>>, said: Vec<String>) {
         self.tray.borrow().iter().for_each(|t| t.update(&snap));
         let number = snap.number;
@@ -48,6 +56,7 @@ impl App {
         }
         if !said.is_empty() {
             self.toast(&said.join("; "));
+            self.notify(&said.join("\n"));
         }
         if self.hidden() {
             return;

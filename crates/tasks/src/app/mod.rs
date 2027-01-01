@@ -8,7 +8,7 @@ use crate::tray::Tray;
 use serde::{Deserialize, Serialize};
 use smooth_kit::dialog::Toasts;
 use smooth_kit::gtk::{self, gdk, prelude::*};
-use smooth_kit::{glib, t, task, tf};
+use smooth_kit::{gio, glib, t, task, tf};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::{Rc, Weak};
@@ -173,6 +173,9 @@ impl App {
             }
         });
         a.listen();
+        // A click on a notice.
+        let me = Rc::downgrade(&a);
+        app.connect_activate(move |_| me.upgrade().iter().for_each(|a| a.show()));
         let me = Rc::downgrade(&a);
         signals::on_end(move || {
             if let Some(a) = me.upgrade() {

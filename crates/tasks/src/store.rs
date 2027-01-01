@@ -34,6 +34,8 @@ pub struct Settings {
     /// The processor as one graph, or one for each thread.
     pub each_core: bool,
     pub kernel_times: bool,
+    /// Cards that the page Performance leaves out, by their place in the computer.
+    pub hidden_gpus: Vec<String>,
     /// What somebody chose in the question of the profiles Game and Work: whether this program or service is to close.
     pub closes: BTreeMap<String, bool>,
 }
@@ -53,6 +55,7 @@ impl Default for Settings {
             net_bytes: false,
             each_core: false,
             kernel_times: false,
+            hidden_gpus: vec![],
             closes: BTreeMap::new(),
         }
     }
