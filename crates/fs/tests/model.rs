@@ -100,7 +100,7 @@ fn a_home_folder_of_its_own() {
     let (files, info) = (dir("data/Trash/files"), dir("data/Trash/info"));
     let changed = Rc::new(Cell::new(false));
     let c = changed.clone();
-    let _watch = listing::watch(&Location::Trash, move |_| c.set(true)).unwrap();
+    let _watch = listing::watch(&Location::Trash, || {}, move |_| c.set(true)).unwrap();
     std::fs::write(files.join("x.txt"), "gone").unwrap();
     std::fs::write(info.join("x.txt.trashinfo"), "[Trash Info]\nPath=/a/old%20name.txt\nDeletionDate=2026-07-15T10:20:30\n").unwrap();
     assert!(wait(|| changed.get()));

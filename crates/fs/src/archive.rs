@@ -268,10 +268,10 @@ fn head(file: &Path, password: Option<&str>, go: &dyn Fn() -> bool) -> Result<Ar
     let head = Arc::new(match Form::of(file)? {
         Form::Zip => match zip::head(file)? {
             Some(items) => Head { form: Form::Zip, items, secret: false },
-            None => seven::head(file, password)?,
+            None => seven::head(file, password, go)?,
         },
         Form::Tar(p) => Head { form: Form::Tar(p), items: tar::head(file, p, go)?, secret: false },
-        Form::Seven => seven::head(file, password)?,
+        Form::Seven => seven::head(file, password, go)?,
     });
     let mut all = lock();
     all.retain(|k| k.0 != file);

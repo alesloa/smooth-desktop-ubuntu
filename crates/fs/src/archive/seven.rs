@@ -64,6 +64,22 @@ impl Running {
         });
         Ok(Running { child, said: Some(said) })
     }
+    /// All that it writes, for as long as somebody wants it.
+    fn output(&mut self, go: &dyn Fn() -> bool) -> Result<Vec<u8>, Fail> {
+        let Some(mut from) = self.child.stdout.take() else { return Ok(vec![]) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = vec![];
+            let _ = tx.send(from.read_to_end(&mut out).map(|_| out));
+        });
+        loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(out) => return Ok(out?),
+                Err(_) if !go() => return Err(Fail::Stop),
+                Err(_) => {}
+            }
+        }
+    }
     fn signal(&self, s: i32) {
         unsafe { libc::killpg(self.child.id() as i32, s) };
     }
@@ -98,17 +114,14 @@ fn why(said: &str, password: Option<&str>) -> Fail {
     }
 }
 
-pub(super) fn head(file: &Path, password: Option<&str>) -> Result<Head, Fail> {
+pub(super) fn head(file: &Path, password: Option<&str>, go: &dyn Fn() -> bool) -> Result<Head, Fail> {
     let mut start = [0; 7];
     let _ = std::fs::File::open(file).and_then(|mut f| f.read_exact(&mut start));
     // The old rar, and zip, have the time of the place where they were made.
     let here = &start == b"Rar!\x1A\x07\0" || start.starts_with(b"PK");
     let read = |password| {
         let mut r = Running::reading(&["l", "-slt", "-bd"], file, &[], password)?;
-        let mut out = vec![];
-        if let Some(mut o) = r.child.stdout.take() {
-            o.read_to_end(&mut out)?;
-        }
+        let out = r.output(go)?;
         let items = items(&String::from_utf8_lossy(&out), here);
         match r.end(password)? {
             // Something is wrong with it, but this much can be read.
@@ -262,5 +275,14 @@ mod tests {
         let Fail::Say(s) = why("bwrap: No permissions to create a new namespace\n", None) else { panic!() };
         assert_eq!(s, "bwrap: No permissions to create a new namespace");
         assert!(matches!(why("ERROR: Data Error", None), Fail::Part(_)));
+    }
+    #[test]
+    fn a_program_that_hangs_ends_when_nobody_waits_for_it() {
+        let child = Command::new("sleep").arg("20").process_group(0).stdout(Stdio::piped()).spawn().unwrap();
+        let (pid, t) = (child.id(), std::time::Instant::now());
+        let mut r = Running { child, said: None };
+        assert!(matches!(r.output(&|| t.elapsed() < Duration::from_millis(100)), Err(Fail::Stop)));
+        drop(r);
+        assert!(t.elapsed() < Duration::from_secs(10) && !Path::new(&format!("/proc/{pid}")).exists());
     }
 }
