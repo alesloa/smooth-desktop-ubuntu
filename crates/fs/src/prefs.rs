@@ -144,7 +144,9 @@ impl Kept {
         }
     }
     fn set_everywhere(&mut self, look: &Look) {
-        self.everywhere = Folder { view: Some((look.view, look.zoom)), order: Some(look.order), group: Some(look.group), ..Folder::default() };
+        // Only the trash knows when something was deleted. Folders would be in an order that no title shows.
+        let order = Some(look.order).filter(|o| o.by != SortBy::Deleted);
+        self.everywhere = Folder { view: Some((look.view, look.zoom)), order, group: Some(look.group), ..Folder::default() };
         // The trash and its like keep what they have.
         for (_, f) in self.folders.iter_mut().filter(|(k, _)| !k.ends_with(':')) {
             (f.view, f.order, f.group) = (None, None, None);
@@ -392,5 +394,13 @@ mod tests {
         (0..4).for_each(|_| k.visit("/old", 0));
         (0..3).for_each(|_| k.visit("/new", 60));
         assert_eq!(k.frequent(60), [(&"/new".to_string(), 3.0), (&"/old".to_string(), 1.0)]);
+    }
+    #[test]
+    fn the_order_of_the_trash_is_none_for_folders() {
+        let (trash, dir) = (usual(&Location::Trash), Location::Folder("/srv/x".into()));
+        let mut k = Kept::default();
+        k.set_everywhere(&Look { view: View::List, ..trash });
+        let look = k.look(&dir, usual(&dir));
+        assert_eq!((look.view, look.order), (View::List, Order::default()), "no folder knows when its files were deleted");
     }
 }
