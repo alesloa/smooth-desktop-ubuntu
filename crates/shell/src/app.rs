@@ -1009,6 +1009,8 @@ impl App {
                 self.save();
             }
             Ev::Call(Call::Quit) => self.quit(),
+            // Whoever starts it twice at the beginning still gets to read the welcome.
+            Ev::Call(Call::Show) if matches!(self.panel(), Some(What::Welcome(_))) => {}
             Ev::Call(Call::Show) => self.open(What::Settings(Page::General), None, None),
             Ev::Drop(h, files, text) => self.dropped(h, files, text),
             Ev::Drag(h, at, app) => self.dragged(h, at, app),
