@@ -97,6 +97,7 @@ sudo apt install libgtk-4-media-gstreamer gstreamer1.0-plugins-good ffmpegthumbn
 ```
 
 They are for films and music in the quick look, thumbnails of films and PDF files, more kinds of archives, and photos from iPhones.
+For most RAR files you also need `7zip-rar`.
 
 ## Quit, and it is gone
 
