@@ -181,11 +181,10 @@ pub fn signal(pid: u32, started: i64, s: Signal, admin: bool) -> Result<()> {
     if s != Signal::Go && protected(pid) {
         return Err(refused());
     }
-    let p = Held::new(pid, started)?;
-    if !admin {
-        return p.signal(s);
+    if admin {
+        return Deed::Signal(s).one_by_root(pid, started);
     }
-    root(&by_root(s), &[pid.to_string(), p.ticks.to_string()])
+    Held::new(pid, started)?.signal(s)
 }
 /// Asks it to end, and ends it if it has not after `ms`. For processes that are not to be talked to.
 pub fn end_or_kill(pid: u32, at: i64, ms: u64) -> Result<()> {
@@ -204,21 +203,62 @@ pub fn end_or_kill(pid: u32, at: i64, ms: u64) -> Result<()> {
     Ok(())
 }
 
-/// For a shell: `$1` is still the process that was started `$2` ticks after the computer. Typing a password takes a while.
-const SAME: &str = r#"s=$(sed 's/.*) //' "/proc/$1/stat" | cut -d' ' -f20) && [ "$s" = "$2" ]"#;
-/// What `Held::signal` does, for a shell.
-fn by_root(s: Signal) -> String {
-    let then = if s == Signal::End { format!(" && {{ kill -s {} \"$1\" 2>/dev/null || true; }}", Signal::Go.number()) } else { String::new() };
-    format!("{SAME} && kill -s {} \"$1\"{then}", s.number())
+/// What can be done to several processes at once.
+#[derive(Clone, Debug)]
+pub enum Deed {
+    Signal(Signal),
+    Nice(i32),
+    Cores(Vec<usize>),
 }
-/// Runs a short script with the rights of an administrator.
-pub(super) fn root(script: &str, args: &[String]) -> Result<()> {
+impl Deed {
+    /// To one, without a password.
+    pub fn to(&self, pid: u32, started: i64) -> Result<()> {
+        match self {
+            Deed::Signal(s) => signal(pid, started, *s, false),
+            Deed::Nice(n) => set_nice(pid, started, *n, false),
+            Deed::Cores(c) => set_cores(pid, started, c),
+        }
+    }
+    /// To all of these, with one password. Those it was done to come back.
+    pub fn by_root(&self, all: &[(u32, i64)]) -> Result<Vec<u32>> {
+        let stops = matches!(self, Deed::Signal(s) if *s != Signal::Go);
+        let meant = all.iter().filter(|p| !stops || !protected(p.0)).filter_map(|p| Held::new(p.0, p.1).ok());
+        let args: Vec<String> = meant.flat_map(|p| [p.pid.to_string(), p.ticks.to_string()]).collect();
+        if args.is_empty() {
+            return Err(gone());
+        }
+        let out = root(&self.script(), &args)?;
+        let done: Vec<u32> = out.lines().filter_map(|l| l.parse().ok()).collect();
+        if matches!(self, Deed::Nice(_)) {
+            done.iter().for_each(|p| weigh(*p));
+        }
+        Ok(done)
+    }
+    fn one_by_root(&self, pid: u32, started: i64) -> Result<()> {
+        self.by_root(&[(pid, started)])?.first().map(|_| ()).ok_or_else(gone)
+    }
+    /// For a shell, with pairs: a process, and how many ticks after the computer it was started. Typing a password takes a
+    /// while, so this is looked at again. It says which ones it was done to.
+    fn script(&self) -> String {
+        let deed = match self {
+            // As `Held::signal` does it.
+            Deed::Signal(Signal::End) => format!("kill -s {} \"$1\" && {{ kill -s {} \"$1\" 2>/dev/null || true; }}", Signal::End.number(), Signal::Go.number()),
+            Deed::Signal(s) => format!("kill -s {} \"$1\"", s.number()),
+            // `renice` does one thread only, as the kernel does.
+            Deed::Nice(n) => format!("(cd \"/proc/$1/task\" && renice -n {n} -p * >/dev/null)"),
+            Deed::Cores(c) => format!("taskset -a -c -p {} \"$1\" >/dev/null", c.iter().map(usize::to_string).collect::<Vec<_>>().join(",")),
+        };
+        format!(r#"while [ $# -gt 1 ]; do s=$(sed 's/.*) //' "/proc/$1/stat" | cut -d' ' -f20) && [ "$s" = "$2" ] && {deed} && echo "$1"; shift 2; done; true"#)
+    }
+}
+/// Runs a short script with the rights of an administrator, and gives back what it says.
+pub(super) fn root(script: &str, args: &[String]) -> Result<String> {
     asked(Command::new("pkexec").args(["/bin/sh", "-c", script, "sh"]).args(args))
 }
-fn asked(c: &mut Command) -> Result<()> {
-    let out = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output()?;
+fn asked(c: &mut Command) -> Result<String> {
+    let out = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).output()?;
     match out.status.code() {
-        Some(0) => Ok(()),
+        Some(0) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
         // Nobody typed a password.
         Some(126) => Err(Error::new(t!("Отменено", "Cancelled", de: "Abgebrochen", es: "Cancelado", fr: "Annulé", pl: "Anulowano", ja: "キャンセルしました", zh: "已取消"))),
         Some(127) => Err(Error { text: super::bus::no_rights(), denied: true }),
@@ -258,13 +298,10 @@ pub fn nice(pid: u32) -> Option<i32> {
     }
 }
 pub fn set_nice(pid: u32, started: i64, nice: i32, admin: bool) -> Result<()> {
-    let p = Held::new(pid, started)?;
     if admin {
-        // `renice` does one thread only, as the kernel does.
-        root(&format!("{} && cd \"/proc/$1/task\" && exec renice -n \"$3\" -p *", SAME), &[pid.to_string(), p.ticks.to_string(), nice.to_string()])?;
-    } else {
-        p.each_thread(|t| unsafe { libc::setpriority(libc::PRIO_PROCESS, t as libc::id_t, nice) })?;
+        return Deed::Nice(nice).one_by_root(pid, started);
     }
+    Held::new(pid, started)?.each_thread(|t| unsafe { libc::setpriority(libc::PRIO_PROCESS, t as libc::id_t, nice) })?;
     weigh(pid);
     Ok(())
 }
@@ -429,7 +466,7 @@ fn launch(argv: &[String], admin: bool) -> Result<()> {
     c.arg(format!("--working-directory={}", if admin { PathBuf::from("/root") } else { glib::home_dir() }.display()));
     // `$` and `%` have a meaning for systemd too.
     c.args(["--expand-environment=no", "--"]).args(argv);
-    asked(&mut c)
+    asked(&mut c).map(|_| ())
 }
 
 #[cfg(test)]
@@ -491,8 +528,7 @@ mod tests {
         // The same for an administrator.
         let c = Child::new();
         signal(c.pid(), started(c.pid()).unwrap(), Signal::Stop, false).unwrap();
-        let ticks = Stat::of(c.pid()).unwrap().started;
-        assert!(Command::new("sh").args(["-c", &by_root(Signal::End), "sh", &c.pid().to_string(), &ticks.to_string()]).status().unwrap().success());
+        assert_eq!(by_hand(Deed::Signal(Signal::End), &[(&c, 0)]), [c.pid()]);
         assert!(c.becomes('Z'));
     }
     #[test]
@@ -504,10 +540,25 @@ mod tests {
         assert_eq!(set_cores(c.pid(), 0, &[0]), Err(gone()));
         assert!(c.becomes('S'));
         // The same for an administrator: the script looks again after the password.
-        let as_root = |ticks: u64| Command::new("sh").args(["-c", &by_root(Signal::End), "sh", &c.pid().to_string(), &ticks.to_string()]).status().unwrap().success();
-        let ticks = Stat::of(c.pid()).unwrap().started;
-        assert!(!as_root(ticks + 1) && c.state() == 'S');
-        assert!(as_root(ticks) && c.becomes('Z'));
+        assert!(by_hand(Deed::Signal(Signal::End), &[(&c, 1)]).is_empty() && c.state() == 'S');
+        assert!(!by_hand(Deed::Signal(Signal::End), &[(&c, 0)]).is_empty() && c.becomes('Z'));
+    }
+    /// What the shell of an administrator does, without one: to all of these, with so many ticks added.
+    fn by_hand(d: Deed, all: &[(&Child, u64)]) -> Vec<u32> {
+        let args = all.iter().flat_map(|(c, more)| [c.pid().to_string(), (Stat::of(c.pid()).unwrap().started + more).to_string()]);
+        let out = Command::new("sh").args(["-c", &d.script(), "sh"]).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().lines().map(|l| l.parse().unwrap()).collect()
+    }
+    #[test]
+    fn one_password_does_for_all_of_them() {
+        let (a, b, c) = (Child::new(), Child::new(), Child::new());
+        // The one in the middle is another process by now, and the last one still gets its turn.
+        assert_eq!(by_hand(Deed::Nice(7), &[(&a, 0), (&b, 1), (&c, 0)]), [a.pid(), c.pid()]);
+        assert_eq!([&a, &b, &c].map(|c| nice(c.pid())), [Some(7), Some(0), Some(7)]);
+        assert_eq!(by_hand(Deed::Cores(vec![0]), &[(&a, 0), (&b, 0)]), [a.pid(), b.pid()]);
+        assert_eq!(by_hand(Deed::Signal(Signal::Kill), &[(&a, 0), (&b, 1), (&c, 0)]), [a.pid(), c.pid()]);
+        assert!(a.becomes('Z') && c.becomes('Z') && b.state() == 'S');
     }
     #[test]
     fn a_clock_that_is_set_ends_no_process() {

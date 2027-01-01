@@ -2,7 +2,7 @@
 use super::*;
 use crate::data::{Proc, State};
 use crate::store::Rule;
-use crate::sys::process::{self, Signal};
+use crate::sys::process::{self, Deed, Signal};
 use crate::sys::services::{Do, Service};
 use crate::sys::startup::Item;
 use crate::sys::users::Session;
@@ -140,7 +140,7 @@ impl App {
                     if on && !a.sure_of_vital(&procs).await {
                         return;
                     }
-                    a.each(if on { t!("Приостановка", "Suspending", ar: "جارٍ التعليق", ja: "中断中", pt: "Suspendendo", zh: "正在挂起", es: "Suspendiendo", de: "Anhalten", fr: "Suspension en cours", tr: "Askıya alınıyor", tw: "正在暫停", uk: "Призупинення", pl: "Wstrzymywanie") } else { t!("Возобновление", "Resuming", ar: "جارٍ الاستئناف", ja: "再開中", pt: "Retomando", zh: "正在继续", es: "Reanudando", de: "Fortsetzen", fr: "Reprise en cours", tr: "Devam ettiriliyor", tw: "正在繼續", uk: "Продовження", pl: "Wznawianie") }, procs, move |p, admin| process::signal(p.pid, p.started, sig, admin)).await;
+                    a.each(if on { t!("Приостановка", "Suspending", ar: "جارٍ التعليق", ja: "中断中", pt: "Suspendendo", zh: "正在挂起", es: "Suspendiendo", de: "Anhalten", fr: "Suspension en cours", tr: "Askıya alınıyor", tw: "正在暫停", uk: "Призупинення", pl: "Wstrzymywanie") } else { t!("Возобновление", "Resuming", ar: "جارٍ الاستئناف", ja: "再開中", pt: "Retomando", zh: "正在继续", es: "Reanudando", de: "Fortsetzen", fr: "Reprise en cours", tr: "Devam ettiriliyor", tw: "正在繼續", uk: "Продовження", pl: "Wznawianie") }, procs, Deed::Signal(sig)).await;
                 });
             }
             Act::Efficiency => {
@@ -185,14 +185,14 @@ impl App {
     fn rank(&self, what: &'static str, procs: Vec<Proc>, nice: i32) {
         let a = self.rc();
         task::spawn(async move {
-            a.each(what, procs, move |p, admin| process::set_nice(p.pid, p.started, nice, admin)).await;
+            a.each(what, procs, Deed::Nice(nice)).await;
         });
     }
 
     pub(super) fn pin(&self, procs: Vec<Proc>, cores: Vec<usize>) {
         let a = self.rc();
         task::spawn(async move {
-            a.each(t!("Привязка к ядрам", "Core affinity", ar: "تقارب الأنوية", ja: "コア アフィニティ", pt: "Afinidade de núcleos", zh: "CPU 相关性", es: "Afinidad de núcleos", de: "Kernaffinität", fr: "Affinité des cœurs", tr: "Çekirdek ataması", tw: "核心親和性", uk: "Прив'язка до ядер", pl: "Koligacja rdzeni"), procs, move |p, _| process::set_cores(p.pid, p.started, &cores)).await;
+            a.each(t!("Привязка к ядрам", "Core affinity", ar: "تقارب الأنوية", ja: "コア アフィニティ", pt: "Afinidade de núcleos", zh: "CPU 相关性", es: "Afinidad de núcleos", de: "Kernaffinität", fr: "Affinité des cœurs", tr: "Çekirdek ataması", tw: "核心親和性", uk: "Прив'язка до ядер", pl: "Koligacja rdzeni"), procs, Deed::Cores(cores)).await;
         });
     }
 
@@ -215,7 +215,7 @@ impl App {
                     return;
                 }
             }
-            let asked = a.each(t!("Завершение", "Ending", ja: "終了中", pt: "Finalizando", zh: "正在结束", es: "Finalizando", de: "Beenden", fr: "Arrêt en cours", tr: "Sonlandırılıyor", tw: "正在結束", uk: "Завершення", ar: "جارٍ الإنهاء", pl: "Kończenie"), procs, move |p, admin| process::signal(p.pid, p.started, sig, admin)).await;
+            let asked = a.each(t!("Завершение", "Ending", ja: "終了中", pt: "Finalizando", zh: "正在结束", es: "Finalizando", de: "Beenden", fr: "Arrêt en cours", tr: "Sonlandırılıyor", tw: "正在結束", uk: "Завершення", ar: "جارٍ الإنهاء", pl: "Kończenie"), procs, Deed::Signal(sig)).await;
             if sig == Signal::Kill || asked.is_empty() {
                 return;
             }
@@ -241,7 +241,7 @@ impl App {
             .await
                 == Some(1)
             {
-                a.each(t!("Завершение", "Ending", ja: "終了中", pt: "Finalizando", zh: "正在结束", es: "Finalizando", de: "Beenden", fr: "Arrêt en cours", tr: "Sonlandırılıyor", tw: "正在結束", uk: "Завершення", ar: "جارٍ الإنهاء", pl: "Kończenie"), left, |p, admin| process::signal(p.pid, p.started, Signal::Kill, admin)).await;
+                a.each(t!("Завершение", "Ending", ja: "終了中", pt: "Finalizando", zh: "正在结束", es: "Finalizando", de: "Beenden", fr: "Arrêt en cours", tr: "Sonlandırılıyor", tw: "正在結束", uk: "Завершення", ar: "جارٍ الإنهاء", pl: "Kończenie"), left, Deed::Signal(Signal::Kill)).await;
             }
         });
     }
@@ -258,32 +258,27 @@ impl App {
     }
     /// Does it to each and says how it went. Those that were refused can be tried again as administrator.
     /// Gives back where it worked.
-    async fn each(&self, what: &'static str, procs: Vec<Proc>, f: impl Fn(&Proc, bool) -> sys::Result<()> + Clone + Send + 'static) -> Vec<Proc> {
+    async fn each(&self, what: &'static str, procs: Vec<Proc>, deed: Deed) -> Vec<Proc> {
         let n = procs.len();
-        let run = |procs: Vec<Proc>, admin: bool| {
-            let f = f.clone();
-            task::background(move || {
-                let (mut done, mut denied, mut wrong) = (vec![], vec![], None);
-                for p in procs {
-                    match f(&p, admin) {
-                        Ok(()) => done.push(p),
-                        // The password was not given: not one question for each that is left.
-                        Err(e) if admin => {
-                            wrong = Some(e.text);
-                            break;
-                        }
-                        Err(e) if e.denied => denied.push(p),
-                        Err(e) => wrong = Some(e.text),
-                    }
+        let d = deed.clone();
+        let first = task::background(move || {
+            let (mut done, mut denied, mut wrong) = (vec![], vec![], None);
+            for p in procs {
+                match d.to(p.pid, p.started) {
+                    Ok(()) => done.push(p),
+                    Err(e) if e.denied => denied.push(p),
+                    Err(e) => wrong = Some(e.text),
                 }
-                (done, denied, wrong)
-            })
-        };
-        let Ok((mut done, denied, mut wrong)) = run(procs, false).await else { return vec![] };
+            }
+            (done, denied, wrong)
+        });
+        let Ok((mut done, denied, mut wrong)) = first.await else { return vec![] };
         if !denied.is_empty() && sure(&self.w.win, needs_admin(), &format!("{what}: {}", names(&denied)), &[(cancel(), Kind::Plain), (as_admin(), Kind::Primary)]).await == Some(1) {
-            if let Ok((more, _, e)) = run(denied, true).await {
-                done.extend(more);
-                wrong = e.or(wrong);
+            let all: Vec<_> = denied.iter().map(|p| (p.pid, p.started)).collect();
+            match task::background(move || deed.by_root(&all)).await {
+                Ok(Ok(pids)) => done.extend(denied.into_iter().filter(|p| pids.contains(&p.pid))),
+                Ok(Err(e)) => wrong = Some(e.text),
+                Err(_) => {}
             }
         }
         let ok = done.len();
