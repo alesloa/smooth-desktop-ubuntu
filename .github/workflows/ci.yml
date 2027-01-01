@@ -33,7 +33,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked --keep-going
       # Some tests skip themselves without these.
       - run: sudo apt-get install --yes 7zip fonts-noto-cjk fonts-noto-color-emoji fonts-noto-core xdg-utils zstd
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
 
   release:
     runs-on: ubuntu-26.04
