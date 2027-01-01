@@ -26,7 +26,7 @@ jobs:
           awk -v v="$v" '/^## /{on = ($2 == v && !n++)} on && !/^## /' CHANGELOG.md > notes.md
           grep -q '[^[:space:]]' notes.md
       - run: sudo apt-get update && xargs -a dev/packages sudo apt-get install --yes
-      - run: rustup update stable --no-self-update && rustup default stable
+      - run: rustup toolchain install 1.95.0 --no-self-update --profile minimal && rustup default 1.95.0
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked -p smooth-shell -p smooth-files -p smooth-tasks
       - name: It says what it should

@@ -40,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && xargs -a dev/packages sudo apt-get install --yes
-      - run: rustup update stable --no-self-update && rustup default stable
+      - run: rustup toolchain install 1.95.0 --no-self-update --profile minimal && rustup default 1.95.0
       - run: cargo build --release --locked -p smooth-shell -p smooth-files -p smooth-tasks
       - run: target/release/smooth --version
       - run: mkdir out && for p in smooth smooth-files smooth-tasks; do mv target/release/$p out/$p-x86_64-linux; done
