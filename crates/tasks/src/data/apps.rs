@@ -15,6 +15,8 @@ pub struct App {
     pub icon: Option<String>,
     /// Menus show it: a program of its own, not a helper.
     pub shown: bool,
+    /// Another app has opened it: it runs in the group of that one.
+    pub guest: bool,
     exec: String,
 }
 #[derive(Default)]
@@ -175,8 +177,11 @@ impl Apps {
     }
     /// `words` is the command line. For an AppImage `exe` is the file of the image.
     pub fn find(&self, place: &Place, exe: Option<&Path>, words: &[String]) -> Option<App> {
+        let own = self.by_program(exe, words);
         if let Some(a) = place.ids.iter().find_map(|id| self.by_id(id)) {
-            return Some(a.clone());
+            // A chat opens a link in a browser, and that stays in the group of the chat. Ending the chat must not end it.
+            let guest = own.filter(|o| o.shown && program(&a.exec).is_some_and(|p| program(&o.exec) != Some(p)));
+            return Some(guest.map_or_else(|| a.clone(), |o| App { guest: true, ..o.clone() }));
         }
         if place.boxed == Some("Snap") {
             let of = format!("{}_", place.ids.first()?.split('_').next()?);
@@ -184,6 +189,14 @@ impl Apps {
                 return Some(a.clone());
             }
         }
+        if let Some(a) = own {
+            return Some(a.clone());
+        }
+        let id = exe.and(place.ids.first()).filter(|_| place.sure)?;
+        Some(App { id: id.clone(), ..Default::default() })
+    }
+    /// The app whose program this is, wherever it runs.
+    fn by_program(&self, exe: Option<&Path>, words: &[String]) -> Option<&App> {
         let mut exe = exe?.to_path_buf();
         if let Some(there) = exe.to_str().and_then(|e| e.strip_suffix(" (deleted)")) {
             exe = there.into();
@@ -194,11 +207,7 @@ impl Apps {
             exe = script.and_then(|s| std::fs::canonicalize(s).ok()).unwrap_or_default();
         }
         let by_file = self.programs.get(&exe).or_else(|| exe.ancestors().skip(1).find_map(|d| self.folders.get(d)));
-        if let Some(i) = by_file {
-            return Some(self.all[*i].clone());
-        }
-        let id = place.ids.first().filter(|_| place.sure)?;
-        Some(App { id: id.clone(), ..Default::default() })
+        by_file.map(|i| &self.all[*i])
     }
 }
 
@@ -367,7 +376,7 @@ mod tests {
     }
     #[test]
     fn a_process_finds_its_app() {
-        let app = |id: &str, name: &str, exec: &str, shown| App { id: id.into(), name: name.into(), icon: None, shown, exec: exec.into() };
+        let app = |id: &str, name: &str, exec: &str, shown| App { id: id.into(), name: name.into(), shown, exec: exec.into(), ..Default::default() };
         let all = Apps::of(vec![
             app("mail", "Mail", "/opt/maker/web/start --app=https://example.org", true),
             app("link", "Links of Web", "/opt/only/links --open %u", false),
@@ -384,5 +393,9 @@ mod tests {
         assert_eq!(id(&at("app-gnome-gone-7.scope"), "/x").as_deref(), Some("gone"), "without a file it is an app still");
         assert_eq!(id(&at("gone.service"), "/usr/bin/gone"), None);
         assert_eq!(id(&Place::default(), "/opt/only/links"), None, "a helper that only opens links");
+        // A browser that a program has opened is not a part of it, and the page of a browser that is an app is no browser.
+        assert_eq!(id(&at("app-gnome-notes-7.scope"), "/opt/maker/web/lib/helper").as_deref(), Some("the-web"));
+        assert_eq!(id(&at("app-gnome-notes-7.scope"), "/usr/bin/helper").as_deref(), Some("notes"));
+        assert_eq!(id(&at("app-gnome-mail-7.scope"), "/opt/maker/web/start").as_deref(), Some("mail"));
     }
 }
