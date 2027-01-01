@@ -1,7 +1,11 @@
 //! The file manager. Its parts do not know each other: each gets a `Host`, asks it where the window is, and tells it what
 //! the user wants. The window puts them together and carries the commands out.
 mod drops;
+pub mod extras;
+#[cfg(test)]
+mod home;
 pub mod host;
+pub mod labels;
 mod packed;
 // The window: tabs, tools, address, status, two sides, keys, and what commands do.
 pub mod window;

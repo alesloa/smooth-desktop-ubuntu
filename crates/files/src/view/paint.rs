@@ -2,7 +2,7 @@
 use super::columns::{self, TITLES};
 use super::geom::Rect;
 use super::model::{shown_name, Item, Section};
-use super::{Inner, State};
+use super::{extra, Inner, State};
 use smooth_fs::listing::SortBy;
 use smooth_fs::prefs::View;
 use smooth_fs::{clip, icons, thumbs, Location};
@@ -155,6 +155,7 @@ impl Inner {
         let was = self.made.glow.take();
         let mut wanted = vec![];
         let widths = self.widths.borrow();
+        let extras = self.extras.get();
         plan.each_in(&seen, false, |i| {
             let Some(item) = shown.items.get(i) else { return };
             let hot = self.hot.get() == Some(item.id) && self.band.borrow().is_none();
@@ -168,6 +169,9 @@ impl Inner {
             glow.insert(item.id, g);
             let place = plan.rect(i);
             let c = plan.card(i);
+            if let Some(odd) = extra::stripe(&p, i).filter(|_| extras.stripes && plan.form.view == View::Details) {
+                fill(s, &place, odd, 0.0);
+            }
             if g != (0.0, 0.0) {
                 fill(s, &c, card(&p, focus || self.lit.get() == Some(item.id), ease(g.0), ease(g.1)), 10.0);
             }
@@ -185,6 +189,9 @@ impl Inner {
             }
             if cut {
                 s.pop();
+            }
+            if let Some(r) = self.box_of(i).filter(|_| hot || on) {
+                self.paint_box(s, &p, &r, on);
             }
         });
         *self.made.glow.borrow_mut() = glow;
@@ -243,7 +250,7 @@ impl Inner {
         text(s, &l, r.x + 36.0, mid - f64::from(l.pixel_size().1) / 2.0, p.dim.mix(p.text, 0.45));
     }
     /// The text of a file, made once. `k` is which one.
-    fn made(&self, id: u64, k: u8, make: impl FnOnce() -> pango::Layout) -> pango::Layout {
+    pub(super) fn made(&self, id: u64, k: u8, make: impl FnOnce() -> pango::Layout) -> pango::Layout {
         let mut all = self.made.texts.borrow_mut();
         if all.len() > 6000 {
             all.clear();
@@ -341,6 +348,7 @@ impl Inner {
         if bare {
             self.paint_sign(s, p, item, x, y, zoom);
         }
+        self.paint_badge(s, p, item, &Rect::new(x, y, zoom, zoom));
         if self.renaming(item.id) {
             return moves;
         }
@@ -357,10 +365,11 @@ impl Inner {
     }
     fn paint_line(&self, s: &gtk::Snapshot, p: &Pal, item: &Item, c: &Rect) {
         let mid = c.y + c.h / 2.0;
-        self.paint_sign(s, p, item, c.x + 7.0, (mid - 8.0).floor(), 16.0);
+        let left = c.x + self.aside();
+        self.paint_sign(s, p, item, left + 7.0, (mid - 8.0).floor(), 16.0);
         if !self.renaming(item.id) {
-            let l = self.made(item.id, 1, || line(&self.canvas, self.name_of(item), 0.0, c.w - 31.0 - 6.0, pango::EllipsizeMode::Middle));
-            text(s, &l, c.x + 31.0, mid - f64::from(l.pixel_size().1) / 2.0, p.text);
+            let l = self.made(item.id, 1, || line(&self.canvas, self.name_of(item), 0.0, c.right() - left - 31.0 - 6.0, pango::EllipsizeMode::Middle));
+            text(s, &l, left + 31.0, mid - f64::from(l.pixel_size().1) / 2.0, p.text);
         }
     }
     fn paint_row(&self, s: &gtk::Snapshot, p: &Pal, item: &Item, c: &Rect, widths: &[f64], chosen: f32) {
@@ -373,7 +382,7 @@ impl Inner {
                 continue;
             }
             if *by == SortBy::Name {
-                let x = left + name_x(left);
+                let x = left + self.icon_x(left);
                 self.paint_sign(s, p, item, x, (mid - 8.0).floor(), 16.0);
                 if !self.renaming(item.id) {
                     let l = self.made(item.id, 2, || line(&self.canvas, self.name_of(item), 0.0, left + w - 8.0 - x - 26.0, pango::EllipsizeMode::Middle));
@@ -480,7 +489,7 @@ impl Inner {
                 fill(s, &Rect::new(left + 2.0, 3.0, w - 4.0, TITLES - 8.0), p.list.mix(p.text, 0.055), 8.0);
             }
             let sorted = look.order.by == *by;
-            let x = left + if *by == SortBy::Name { name_x(left) } else { 10.0 };
+            let x = left + if *by == SortBy::Name { self.icon_x(left) } else { 10.0 };
             let l = line(&self.head, columns::title(*by), 12.0, left + w - x - 6.0, pango::EllipsizeMode::End);
             let (tw, th) = l.pixel_size();
             text(s, &l, x, ((TITLES - 2.0 - f64::from(th)) / 2.0).round() + 1.0, if sorted || hot { p.text } else { p.dim });
@@ -489,10 +498,13 @@ impl Inner {
                 text(s, &m, x + (f64::from(tw) - f64::from(m.pixel_size().0)) / 2.0, 0.0, p.dim);
             }
             left += w;
-            if left + 0.5 < all {
+            if left + 0.5 < all || self.fitted() {
                 let lit = self.hot_title.get() == Some(columns::Spot::Divider(k));
                 fill(s, &Rect::new(left - 1.0, 9.0, if lit { 2.0 } else { 1.0 }, TITLES - 20.0), if lit { p.accent } else { p.line }, 0.0);
             }
+        }
+        if let Some(r) = self.box_of_all() {
+            self.paint_box(s, &p, &r, self.all_chosen());
         }
         if let Some(d) = drag.as_ref().filter(|d| d.moving && matches!(d.spot, columns::Spot::Title(_))) {
             let x: f64 = widths[..d.gap.min(widths.len())].iter().sum();

@@ -6,12 +6,14 @@ mod a11y;
 mod canvas;
 mod columns;
 mod drag;
+pub(crate) mod extra;
 mod geom;
 mod input;
 mod model;
 mod paint;
 mod rename;
 
+use crate::extras::{self, Extras};
 use crate::{Cmd, Host};
 use canvas::Canvas;
 use geom::{Form, Plan, Rect};
@@ -88,6 +90,7 @@ struct Inner {
     at: RefCell<Location>,
     look: RefCell<Look>,
     settings: RefCell<Settings>,
+    extras: Cell<Extras>,
     state: Cell<State>,
     trouble: RefCell<String>,
     filter: RefCell<String>,
@@ -96,6 +99,8 @@ struct Inner {
     plan: RefCell<Plan>,
     widths: RefCell<Vec<f64>>,
     list_w: Cell<f64>,
+    /// How wide the names are while the columns fit them, and whether somebody has dragged that.
+    name_w: Cell<(f64, bool)>,
     line: Cell<f64>,
     /// What the folders hold, and nothing for those that cannot be read.
     sizes: RefCell<HashMap<u64, Option<u64>>>,
@@ -171,6 +176,7 @@ impl FolderView {
             at: RefCell::new(Location::Home),
             look: RefCell::default(),
             settings: RefCell::new(prefs::settings()),
+            extras: Cell::new(extras::extras()),
             state: Cell::default(),
             trouble: RefCell::default(),
             filter: RefCell::default(),
@@ -179,6 +185,7 @@ impl FolderView {
             plan: RefCell::new(Plan::new(form, &[], false)),
             widths: RefCell::default(),
             list_w: Cell::new(220.0),
+            name_w: Cell::default(),
             line: Cell::new(0.0),
             sizes: RefCell::default(),
             measuring: Cell::default(),
@@ -326,6 +333,8 @@ impl Inner {
                 me.settings_changed(s)
             }
         });
+        let me = Rc::downgrade(self);
+        extras::on_change(move |e| me.upgrade().iter().for_each(|me| me.extras_changed(e)));
         let look = with(|me| {
             // Not in the middle of dragging the edge of a column here.
             if me.title_drag.borrow().is_none() && me.state.get() == State::Ready {
@@ -363,6 +372,7 @@ impl Inner {
         self.chosen.take();
         self.sizes.borrow_mut().clear();
         self.made.forget();
+        self.name_w.set((0.0, false));
         self.shown.take();
         self.hot.set(None);
         self.hot_heading.set(None);
@@ -501,6 +511,7 @@ impl Inner {
         self.measure_folders();
         self.rows.soon(self);
         self.canvas.queue_draw();
+        self.head.queue_draw();
         self.tell();
     }
     fn changed(self: &Rc<Self>, c: Change) {
@@ -612,13 +623,17 @@ impl Inner {
         if self.line.get() == 0.0 {
             self.line.set(f64::from(self.canvas.create_pango_layout(Some("Ag")).pixel_size().1).max(10.0));
         }
-        let form = Form { view: look.view, zoom: f64::from(look.zoom), w, h, list_w: self.list_w.get(), line: self.line.get(), compact: self.settings.borrow().compact };
+        let mut widths = columns::fit(w, &look.columns);
+        if self.fitted() {
+            extra::snug(&mut widths, look.columns.iter().position(|c| c.0 == SortBy::Name), self.name_w.get().0);
+        }
+        let wide = if look.view == View::Details { widths.iter().sum::<f64>().clamp(1.0, w) } else { w };
+        let form = Form { view: look.view, zoom: f64::from(look.zoom), w: wide, h, list_w: self.list_w.get(), line: self.line.get(), compact: self.settings.borrow().compact };
         let plan = {
             let shown = self.shown.borrow();
             let lens: Vec<usize> = if shown.sections.is_empty() { vec![shown.items.len()] } else { shown.sections.iter().map(|s| s.len).collect() };
             Plan::new(form, &lens, !shown.sections.is_empty())
         };
-        let widths = columns::fit(w, &look.columns);
         if *self.widths.borrow() != widths {
             self.widths.replace(widths);
             self.made.forget_texts();
@@ -667,12 +682,13 @@ impl Inner {
     }
     /// How wide a column of the list has to be. Only the longest names are measured.
     fn measure_names(&self) {
+        self.measure_fitted();
         if self.look.borrow().view != View::List {
             return;
         }
         let shown = self.shown.borrow();
         let most = self.widest(shown.items.iter().map(|i| self.name_of(i)), 0.0);
-        self.list_w.set((most + 50.0).clamp(140.0, 340.0));
+        self.list_w.set((most + 50.0 + self.aside()).clamp(140.0, 340.0));
     }
     /// The width of the widest of these texts, which is one of those with the most letters.
     fn widest<'a>(&self, all: impl Iterator<Item = &'a str>, px: f64) -> f64 {
@@ -793,6 +809,9 @@ impl Inner {
     }
     fn chosen_changed(self: &Rc<Self>) {
         self.canvas.queue_draw();
+        if self.extras.get().boxes {
+            self.head.queue_draw();
+        }
         self.rows.soon(self);
         self.tell();
     }
