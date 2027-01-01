@@ -56,3 +56,7 @@ codegen-units = 16
 opt-level = 1
 strip = false
 incremental = true
+
+# Traces still name file and line, and building takes half the time and space.
+[profile.dev]
+debug = "line-tables-only"
