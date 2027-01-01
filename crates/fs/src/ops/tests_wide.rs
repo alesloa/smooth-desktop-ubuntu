@@ -782,10 +782,12 @@ fn archives_give_back_what_went_in() {
                     fs::create_dir_all(&from).unwrap();
                     let mut dice = Dice(seed * 1000 + n as u64);
                     grow(&mut dice, &from, 3, &mut 0);
-                    // Folders stay open for their owner, and times are kept to the second.
+                    // Folders stay open for their owner, nobody gets more than a new folder gives them, and times are
+                    // kept to the second.
+                    let may = libc::S_IFMT | fs::metadata(&from).unwrap().mode();
                     let what = |w: What| {
                         let (file, folder) = (w.mode & libc::S_IFMT == libc::S_IFREG, w.data.is_none());
-                        (w.data, if folder { w.mode | 0o700 } else { w.mode }, w.time.filter(|_| file).map(|t| t.0))
+                        (w.data, if folder { w.mode | 0o700 } else { w.mode } & may, w.time.filter(|_| file).map(|t| t.0))
                     };
                     let whole = |at: &Path| seen(&[at]).into_iter().map(|(p, w)| (p.strip_prefix(at).unwrap().to_path_buf(), what(w))).collect::<Vec<_>>();
                     let file = d.join(format!("x.{end}"));
