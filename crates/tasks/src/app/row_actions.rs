@@ -300,8 +300,12 @@ impl App {
 
     fn act_services(&self, what: Do) {
         let all = self.chosen_services();
+        let vital = if matches!(what, Do::Stop | Do::Restart) { model::held_up_by(&self.data.borrow().snap.procs, &all) } else { vec![] };
         let a = self.rc();
         task::spawn(async move {
+            if !a.sure_of_vital(&vital).await {
+                return;
+            }
             let done = task::background(move || all.into_iter().map(|s| (sys::services::act(&s, what), s.id)).collect::<Vec<_>>()).await;
             for (r, n) in done.unwrap_or_default() {
                 a.toast(&match r {

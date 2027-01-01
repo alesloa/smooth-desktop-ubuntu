@@ -2,6 +2,7 @@
 use super::{fmt_cpu, fmt_disk, fmt_gpu, fmt_mem, fmt_net, Data, Row};
 use crate::data::{Proc, State};
 use crate::suspect::Reason;
+use crate::sys::services::Service;
 use smooth_kit::{t, tf};
 use std::collections::{HashMap, HashSet};
 
@@ -305,6 +306,11 @@ pub fn tree(procs: &[Proc], roots: &[u32]) -> Vec<u32> {
     out
 }
 
+/// What the session or the computer cannot do without, of what these services run.
+pub fn held_up_by(procs: &[Proc], services: &[Service]) -> Vec<Proc> {
+    procs.iter().filter(|p| p.vital && services.iter().any(|s| s.pid == p.pid)).cloned().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +362,15 @@ mod tests {
         assert_eq!(got, [1, 2, 3]);
         assert_eq!(tree(&procs, &[99]), [99]);
         assert_eq!(tree(&procs, &[1, 2]).len(), 3, "none of them twice");
+    }
+    #[test]
+    fn a_service_that_holds_up_the_session_is_known() {
+        let p = |pid, vital| Proc { pid, vital, ..Default::default() };
+        let s = |pid| Service { pid, ..Default::default() };
+        let procs = [p(1, true), p(20, true), p(30, false), p(40, true)];
+        let of = |all: &[Service]| held_up_by(&procs, all).iter().map(|p| p.pid).collect::<Vec<_>>();
+        assert_eq!(of(&[s(20), s(30), s(0)]), [20]);
+        assert!(of(&[s(30), s(0)]).is_empty(), "one that can go, and one that does not run");
     }
     #[test]
     fn ranks_between_the_known_ones_have_their_number() {

@@ -16,7 +16,7 @@ pub mod typeahead;
 pub use build::{build_rows, BuildCtx};
 pub(crate) use build::{core_text, service_key};
 pub(crate) use rows::LOW;
-pub use rows::{keep_order, rank_name, severity, severity_word, skip_header, state_name, tree};
+pub use rows::{held_up_by, keep_order, rank_name, severity, severity_word, skip_header, state_name, tree};
 pub use search::find_marks;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
