@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 /// What a program that has panicked ends with.
 pub const PANIC: u32 = 101;
+/// Ends a copy that hangs. Nobody else sends it, so the guard knows that it was no crash, and it leaves no dump behind.
+const ENOUGH: i32 = libc::SIGUSR1;
 
 /// A program that goes on without us: in a session of its own, so closing a terminal does not take it along,
 /// and not writing to that terminal, which may be gone by then.
@@ -73,7 +75,7 @@ pub fn watch(pid: u32) {
 /// Whether a process that ended like this did not mean to, and neither did the user.
 fn crashed(status: i32) -> bool {
     if libc::WIFSIGNALED(status) {
-        !matches!(libc::WTERMSIG(status), libc::SIGHUP | libc::SIGINT | libc::SIGQUIT | libc::SIGTERM)
+        !matches!(libc::WTERMSIG(status), libc::SIGHUP | libc::SIGINT | libc::SIGQUIT | libc::SIGTERM | ENOUGH)
     } else {
         libc::WEXITSTATUS(status) as u32 == PANIC
     }
@@ -157,6 +159,19 @@ pub fn alone() -> bool {
 pub fn ended(pid: u32, time: Duration) -> bool {
     open(pid).is_none_or(|p| wait(&p, Some(time)))
 }
+/// The same for a copy that was asked to end, and may hang: after that time it has to.
+pub fn dismiss(pid: u32, time: Duration) -> bool {
+    let Some(p) = open(pid) else { return true };
+    if wait(&p, Some(time)) {
+        return true;
+    }
+    // One that was stopped hears the first of them only when it goes on.
+    for s in [ENOUGH, libc::SIGCONT] {
+        // SAFETY: a descriptor that is open, a number, and nothing else to say.
+        unsafe { libc::syscall(libc::SYS_pidfd_send_signal, p.as_raw_fd(), s, std::ptr::null::<libc::siginfo_t>(), 0) };
+    }
+    wait(&p, Some(time))
+}
 
 #[cfg(test)]
 mod tests {
@@ -182,8 +197,20 @@ mod tests {
     fn only_a_crash_brings_it_back() {
         let signal = |s| crashed(s);
         assert!([libc::SIGSEGV, libc::SIGABRT, libc::SIGKILL, libc::SIGBUS].into_iter().all(signal));
-        assert!(![libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT].into_iter().any(signal));
+        assert!(![libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT, ENOUGH].into_iter().any(signal));
         assert!(crashed((PANIC as i32) << 8) && !crashed(0) && !crashed(1 << 8));
+    }
+    /// Its guard takes that for the wish of the user.
+    #[test]
+    fn one_that_hangs_is_ended_for_good() {
+        let mut c = Command::new("sleep").arg("30").spawn().unwrap();
+        let p = open(c.id()).unwrap();
+        // SAFETY: a process of our own.
+        unsafe { libc::kill(c.id() as i32, libc::SIGSTOP) };
+        assert!(dismiss(c.id(), Duration::from_millis(300)));
+        assert!(status(&p, c.id()).is_some_and(|s| !crashed(s)));
+        c.wait().unwrap();
+        assert!(dismiss(c.id(), Duration::ZERO));
     }
     #[test]
     fn waits_no_longer_than_told() {

@@ -45,7 +45,14 @@ fn program() -> PathBuf {
 }
 /// Whether this is the copy that was installed.
 pub fn installed() -> bool {
-    exe() == program() && menu().exists()
+    is_program(&exe()) && menu().exists()
+}
+fn is_program(exe: &Path) -> bool {
+    lies_in(exe, &home()) && exe.file_name() == program().file_name()
+}
+/// The system names a running program without any links on the way to it, and the home folder may be behind one.
+fn lies_in(exe: &Path, dir: &Path) -> bool {
+    exe.parent().is_some_and(|d| d == dir || dir.canonicalize().is_ok_and(|real| d == real))
 }
 /// The entry in the list of apps, and the one that starts with the desktop.
 fn menu() -> PathBuf {
@@ -128,6 +135,9 @@ fn write(to: &Path, bytes: &[u8]) -> Done {
 /// Delete a file, and the folders above it if nothing else is in them. Those that every user has stay.
 fn erase(f: &Path) {
     let _ = std::fs::remove_file(f);
+    erase_above(f);
+}
+fn erase_above(f: &Path) {
     let stay = [glib::home_dir(), glib::user_data_dir(), glib::user_config_dir()];
     let above = f.ancestors().skip(1).take_while(|d| !stay.iter().any(|s| s.starts_with(d)));
     // Only goes if it is empty.
@@ -154,16 +164,25 @@ fn extension_is_ours() -> bool {
     written().iter().all(|(name, b)| std::fs::read(extension().join(name)).is_ok_and(|f| f == *b))
 }
 fn write_extension() -> Done {
-    let dir = extension();
-    // Somebody who works on the extension may have a link to its source there. That is not ours to write to.
-    if dir.is_symlink() {
-        std::fs::remove_file(&dir).map_err(wrong)?;
+    if extension_is_ours() && !extension().is_symlink() {
+        return Ok(());
     }
-    if !extension_is_ours() {
-        // Nothing of another version may stay between them.
-        let _ = std::fs::remove_dir_all(&dir);
+    put_folder(&extension(), &written())
+}
+/// A folder with these files and nothing else in it. Until all of them are written, what was there stays: the disk may be full.
+fn put_folder(dir: &Path, files: &[(&str, Vec<u8>)]) -> Done {
+    // Beside it, for only there it is sure to be on the same disk. GNOME looks for extensions only at the login.
+    let new = dir.with_file_name(".smooth.new");
+    let _ = std::fs::remove_dir_all(&new);
+    let done = files.iter().try_for_each(|(name, b)| write(&new.join(name), b)).and_then(|_| {
+        // Somebody who works on the extension may have a link to its source there. That is not ours to write to.
+        let _ = if dir.is_symlink() { std::fs::remove_file(dir) } else { std::fs::remove_dir_all(dir) };
+        std::fs::rename(&new, dir).map_err(|e| wrong(format!("{}: {e}", dir.display())))
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_dir_all(&new);
     }
-    written().iter().try_for_each(|(name, b)| write(&dir.join(name), b))
+    done
 }
 fn erase_extension() {
     let dir = extension();
@@ -238,11 +257,11 @@ fn loaded() -> bool {
     false
 }
 
-/// Ask the running copy to leave, and wait until it has.
-fn stop() -> Done {
+/// Ask the running copy to leave, and wait until it has. Says whether there was one.
+pub fn stop() -> Result<bool, Error> {
     match call(Call::Quit) {
-        Some(pid) if !guard::ended(pid, Duration::from_secs(6)) => Err(wrong(tr("Smooth is still running"))),
-        _ => Ok(()),
+        Some(pid) if !guard::ended(pid, Duration::from_secs(10)) => Err(wrong(tr("Smooth is still running"))),
+        pid => Ok(pid.is_some()),
     }
 }
 
@@ -280,20 +299,22 @@ pub fn install() -> Done {
     }
     let (from, to) = (exe(), program());
     let first = !menu().exists();
-    if from != to {
+    let other = !is_program(&from);
+    let mut ran = false;
+    if other {
         for f in update::all(&from) {
             if !f.is_file() {
                 return Err(wrong(tr("This file belongs to Smooth and is missing: {}").replace("{}", &f.to_string_lossy())));
             }
         }
-        stop()?;
-        std::fs::create_dir_all(home()).map_err(wrong)?;
-        let copied = update::copy(&from, &to).map_err(|e| wrong(format!("{}: {e}", home().display())));
-        update::clean_beside(&to);
-        copied?;
+        ran = stop()?;
     }
-    write_beside()?;
-    enable(true)?;
+    let done = put(&from, &to, other);
+    if done.is_err() && ran {
+        // The disk is full, for example. Whoever had a bar still has one: the programs there are all new or all old.
+        let _ = guard::apart(&to).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    }
+    done?;
     let there = loaded();
     // From now on the desktop starts the installed copy, not the downloaded one.
     if first || !there || autostart() {
@@ -301,7 +322,7 @@ pub fn install() -> Done {
     }
     if !there {
         say(tr(AGAIN));
-    } else if from != to {
+    } else if other {
         // Whoever reads what we say here waits until nobody can say anything more.
         guard::apart(&to).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(wrong)?;
     }
@@ -311,9 +332,21 @@ pub fn install() -> Done {
     Ok(())
 }
 
+/// Everything that an install writes before the bar can start.
+fn put(from: &Path, to: &Path, other: bool) -> Done {
+    if other {
+        std::fs::create_dir_all(home()).map_err(wrong)?;
+        let copied = update::copy(from, to).map_err(|e| wrong(format!("{}: {e}", home().display())));
+        update::clean_beside(to);
+        copied?;
+    }
+    write_beside()?;
+    enable(true)
+}
+
 /// After an update: what lies outside the data folder should be of the version that is there now.
 pub fn refresh() {
-    if exe() != program() || !menu().exists() {
+    if !installed() {
         return;
     }
     if let Err(e) = write_beside() {
@@ -361,6 +394,8 @@ pub fn uninstall() -> Done {
     stop()?;
     // While the programs are still there, should anything go wrong.
     instead::give_back();
+    // The file there may be somebody else's.
+    erase_above(&instead::service_file());
     if claude_undo().is_ok() {
         // Both were only there to give the status line back.
         for f in [earlier_line(), before_us(&claude_settings())] {
@@ -580,6 +615,57 @@ mod tests {
         ] {
             assert_eq!(copy(own), None, "{own}");
         }
+    }
+    #[test]
+    fn a_home_behind_a_link_is_the_same_home() {
+        let dir = std::env::temp_dir().join(format!("smooth-link-{}", std::process::id())).join("x");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        std::fs::create_dir_all(dir.join("real/bin")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let exe = dir.join("real/bin/smooth");
+        assert!(lies_in(&exe, &dir.join("link/bin")) && lies_in(&exe, &dir.join("real/bin")));
+        assert!(!lies_in(&exe, &dir.join("link")) && !lies_in(&exe, &dir.join("none")));
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn the_extension_before_stays_until_the_new_one_is_whole() {
+        let top = std::env::temp_dir().join(format!("smooth-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let dir = top.join("extensions/it");
+        let names = |d: &Path| {
+            let mut v: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            v.sort();
+            v
+        };
+        let file = |name: &'static str| (name, b"new".to_vec());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("old.js"), "old").unwrap();
+        // The second one cannot be written: there is a file where its folder would have to be.
+        assert!(put_folder(&dir, &[file("a"), file("a/b")]).is_err());
+        assert_eq!((names(&dir), names(&top.join("extensions"))), (vec!["old.js".to_string()], vec!["it".to_string()]));
+        put_folder(&dir, &[file("a"), file("c/b")]).unwrap();
+        assert_eq!((names(&dir), names(&top.join("extensions"))), (vec!["a".to_string(), "c".to_string()], vec!["it".to_string()]));
+        // A link to the source goes, and the source stays.
+        std::fs::rename(&dir, top.join("source")).unwrap();
+        std::os::unix::fs::symlink(top.join("source"), &dir).unwrap();
+        put_folder(&dir, &[file("d")]).unwrap();
+        assert!(!dir.is_symlink() && names(&dir) == ["d"] && names(&top.join("source")) == ["a", "c"]);
+        std::fs::remove_dir_all(top).unwrap();
+    }
+    #[test]
+    fn folders_go_only_when_they_are_empty() {
+        let dir = std::env::temp_dir().join(format!("smooth-erase-{}", std::process::id()));
+        let f = dir.join("dbus-1/services/x.service");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        for p in [&f, &dir.join("other")] {
+            std::fs::write(p, "x").unwrap();
+        }
+        erase_above(&f);
+        assert!(f.is_file());
+        erase(&f);
+        assert!(!dir.join("dbus-1").exists() && dir.join("other").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn a_shell_reads_the_path_as_it_is() {

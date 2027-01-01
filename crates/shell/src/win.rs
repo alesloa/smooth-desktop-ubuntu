@@ -9,9 +9,9 @@ use smooth_platform::{bridge, wins, Result};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::os::fd::IntoRawFd;
+use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -412,31 +412,47 @@ fn answer_calls() -> Result<()> {
     if let Err(e) = wins::serve(&windows_door()) {
         eprintln!("the task manager will not know the windows: {e}");
     }
-    util::thread("calls", move || {
-        for mut s in l.incoming().flatten() {
-            let mut what = [0u8; 1];
-            // Who only looks whether somebody is there says nothing.
-            if s.read_exact(&mut what).is_err() {
-                continue;
-            }
-            let _ = s.write_all(&std::process::id().to_le_bytes());
-            push(Ev::Call(if what[0] == Call::Quit as u8 { Call::Quit } else { Call::Show }));
-        }
-    });
+    util::thread("calls", move || answer(&l, |c| push(Ev::Call(c))));
     Ok(())
+}
+fn answer(l: &UnixListener, heard: impl Fn(Call)) {
+    for mut s in l.incoming().flatten() {
+        let mut what = [0u8; 1];
+        // Who only looks whether somebody is there says nothing. Who says nothing and stays must not keep out the others.
+        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+        if s.read_exact(&mut what).is_err() {
+            continue;
+        }
+        let _ = s.write_all(&std::process::id().to_le_bytes());
+        heard(if what[0] == Call::Quit as u8 { Call::Quit } else { Call::Show });
+    }
 }
 /// Whether an instance is running and has come far enough to be spoken to.
 pub fn there() -> bool {
     UnixStream::connect(door()).is_ok()
 }
-/// Send a request to the instance that is already running, and get the number of its process.
+/// Send a request to the instance that is already running, and get the number of its process. One that hangs does not
+/// answer, but the system knows whose door it is.
 pub fn call(c: Call) -> Option<u32> {
-    let mut s = UnixStream::connect(door()).ok()?;
+    call_at(&door(), c)
+}
+fn call_at(door: &Path, c: Call) -> Option<u32> {
+    let mut s = UnixStream::connect(door).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     s.write_all(&[c as u8]).ok()?;
     let mut pid = [0u8; 4];
-    s.read_exact(&mut pid).ok()?;
-    Some(u32::from_le_bytes(pid))
+    match s.read_exact(&mut pid) {
+        Ok(()) => Some(u32::from_le_bytes(pid)),
+        Err(_) => owner(&s),
+    }
+}
+/// The process that listens at the other end.
+fn owner(s: &UnixStream) -> Option<u32> {
+    let mut who = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut size = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the system writes at most `size` bytes into a structure of that size.
+    let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut who).cast(), &mut size) };
+    (r == 0 && who.pid > 0).then_some(who.pid as u32)
 }
 
 #[cfg(test)]
@@ -446,6 +462,31 @@ mod tests {
         let mut v = heard(name, &p);
         assert_eq!(v.len(), 1, "{name}");
         v.remove(0)
+    }
+    #[test]
+    fn one_that_hangs_still_says_who_it_is() {
+        let at = std::env::temp_dir().join(format!("smooth-door-hangs-{}", std::process::id()));
+        let _ = std::fs::remove_file(&at);
+        assert_eq!(call_at(&at, Call::Quit), None);
+        let _door = UnixListener::bind(&at).unwrap();
+        assert_eq!(call_at(&at, Call::Quit), Some(std::process::id()));
+        std::fs::remove_file(at).unwrap();
+    }
+    #[test]
+    fn who_says_nothing_keeps_nobody_out() {
+        let at = std::env::temp_dir().join(format!("smooth-door-silent-{}", std::process::id()));
+        let _ = std::fs::remove_file(&at);
+        let l = UnixListener::bind(&at).unwrap();
+        let _silent = UnixStream::connect(&at).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            answer(&l, |c| {
+                let _ = tx.send(c);
+            })
+        });
+        assert_eq!(call_at(&at, Call::Quit), Some(std::process::id()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(Call::Quit));
+        std::fs::remove_file(at).unwrap();
     }
     #[test]
     fn events_of_the_pointer() {

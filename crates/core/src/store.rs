@@ -50,11 +50,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let tmp = path.with_extension("tmp");
     let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(bytes)?;
     // Or a power cut could leave the new name with nothing behind it.
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, path)
+    let done = f.write_all(bytes).and_then(|_| f.sync_all()).and_then(|_| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        // The disk is full, for example. Half a file is of no use to anybody.
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
 }
 
 /// A timer that outlives a restart of the program.
@@ -126,6 +128,15 @@ pub fn forget(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn what_cannot_be_written_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("smooth-half-{}", std::process::id()));
+        // A folder with something in it is in the way.
+        std::fs::create_dir_all(dir.join("list/x")).unwrap();
+        assert!(write_atomic(&dir.join("list"), b"new").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn a_timer_goes_on() {
         let t = KeptTimer { total: 600, left: 90_000, at: 1000, paused: false, focus: true };

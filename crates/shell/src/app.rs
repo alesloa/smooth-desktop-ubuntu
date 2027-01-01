@@ -2837,6 +2837,10 @@ pub fn start(run: Run) -> Result<Option<u32>> {
     if again && short > CIRCLES {
         return Err(Error::new(tr("GNOME has ended the connection right away")));
     }
+    if again && !run.trial {
+        // That may take for ever: somebody has switched the extension off. Until then folders are none of our business.
+        crate::instead::ended();
+    }
     // Whoever comes next has to find somebody to talk to. An open door is not enough: it may be about to close.
     Ok((again && wait_for(None, || bridge::connect(who.clone()).is_ok())).then_some(short))
 }
