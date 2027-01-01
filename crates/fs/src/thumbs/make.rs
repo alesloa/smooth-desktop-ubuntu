@@ -178,11 +178,12 @@ pub fn page(path: &Path, page: usize, px: u32, stop: &Cancel) -> Option<Pic> {
 pub struct Patient {
     file: File,
     left: usize,
+    until: std::time::Instant,
 }
 impl Read for Patient {
     fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
         let n = self.file.read(to)?;
-        self.left = self.left.checked_sub(n).ok_or_else(|| std::io::Error::other("too much to read"))?;
+        self.left = self.left.checked_sub(n).filter(|_| std::time::Instant::now() < self.until).ok_or_else(|| std::io::Error::other("too much to read"))?;
         Ok(n)
     }
 }
@@ -193,7 +194,7 @@ impl std::io::Seek for Patient {
 }
 /// A piece of music, to read its tags.
 pub fn sound(path: &Path, options: lofty::config::ParseOptions) -> Option<lofty::file::TaggedFile> {
-    let from = std::io::BufReader::new(Patient { file: File::open(path).ok()?, left: 96 << 20 });
+    let from = std::io::BufReader::new(Patient { file: File::open(path).ok()?, left: 96 << 20, until: std::time::Instant::now() + std::time::Duration::from_secs(10) });
     let mut probe = lofty::probe::Probe::new(from).guess_file_type().ok()?;
     if probe.file_type().is_none() {
         probe = probe.set_file_type(lofty::file::FileType::from_path(path)?);
