@@ -189,7 +189,7 @@ impl Inner {
         let Some(k) = look.columns.iter().position(|c| c.0 == SortBy::Name) else { return false };
         let left: f64 = widths.iter().take(k).sum();
         let text = super::paint::line(&self.canvas, self.name_of(item), 0.0, -1.0, gtk::pango::EllipsizeMode::None).pixel_size().0;
-        let end = left + super::paint::name_x(left) + 26.0 + f64::from(text) + 8.0;
+        let end = left + self.icon_x(left) + 26.0 + f64::from(text) + 8.0;
         x > end && x < left + widths.get(k).copied().unwrap_or(0.0)
     }
     fn is_cut_short(&self, item: &model::Item) -> bool {
@@ -202,8 +202,8 @@ impl Inner {
             return zoom > 0.0 && l.is_ellipsized();
         }
         let room = match view {
-            View::List => self.plan.borrow().cw - 6.0 - 37.0,
-            _ => self.look.borrow().columns.iter().zip(self.widths.borrow().iter()).find(|c| c.0 .0 == SortBy::Name).map_or(0.0, |c| c.1 - 50.0),
+            View::List => self.plan.borrow().cw - 6.0 - 37.0 - self.aside(),
+            _ => self.look.borrow().columns.iter().zip(self.widths.borrow().iter()).find(|c| c.0 .0 == SortBy::Name).map_or(0.0, |c| c.1 - 50.0 - self.aside()),
         };
         f64::from(super::paint::line(&self.canvas, self.name_of(item), 0.0, -1.0, gtk::pango::EllipsizeMode::None).pixel_size().0) > room
     }
@@ -239,6 +239,10 @@ impl Inner {
             Hit::Item(i) => {
                 let Some(item) = self.shown.borrow().items.get(i).cloned() else { return };
                 let id = item.id;
+                let (inx, iny) = self.inside(x, y);
+                if button == gdk::BUTTON_PRIMARY && self.press_box(i, inx, iny) {
+                    return;
+                }
                 let chosen = self.chosen.borrow().has(id);
                 press.on = Some(id);
                 press.band = button == gdk::BUTTON_PRIMARY && self.behind_name(self.inside(x, y).0, &item);
@@ -312,7 +316,7 @@ impl Inner {
     fn band_to(self: &Rc<Self>, x: f64, y: f64) {
         let (x, y) = self.inside(x, y);
         let plan = self.plan.borrow();
-        let (w, h) = (if plan.sideways() { plan.w.max(plan.form.w) } else { plan.form.w }, if plan.sideways() { plan.form.h } else { plan.h.max(plan.form.h) });
+        let (w, h) = (if plan.sideways() { plan.w.max(plan.form.w) } else { f64::from(self.canvas.width()) }, if plan.sideways() { plan.form.h } else { plan.h.max(plan.form.h) });
         let (rect, mut ids) = {
             let mut b = self.band.borrow_mut();
             let Some(b) = b.as_mut() else { return };
@@ -412,7 +416,12 @@ impl Inner {
         let to = self.hands.roll.to.get().unwrap_or(a.value());
         // Turned back, it does not finish the way it was on.
         let to = if (to - a.value()) * by < 0.0 { a.value() } else { to };
-        self.roll_to(&a, to + by * step);
+        if self.extras.get().smooth {
+            self.roll_to(&a, to + by * step);
+        } else {
+            self.roll_stop();
+            a.set_value(a.value() + by * step);
+        }
         if let Some((x, y)) = self.hands.pointer.get() {
             self.band_to(x, y);
         }
@@ -630,7 +639,7 @@ impl Inner {
         if self.title_drag.borrow().is_some() {
             return;
         }
-        let spot = x.and_then(|x| columns::spot(x, &self.widths.borrow()));
+        let spot = x.and_then(|x| self.title_spot(x));
         if self.hot_title.replace(spot) != spot {
             self.head.set_cursor_from_name(matches!(spot, Some(Spot::Divider(_))).then_some("col-resize"));
             self.head.queue_draw();
@@ -641,9 +650,15 @@ impl Inner {
         if button == gdk::BUTTON_SECONDARY {
             return self.title_menu(x, y);
         }
-        let Some(spot) = columns::spot(x, &self.widths.borrow()).filter(|_| button == gdk::BUTTON_PRIMARY) else { return };
+        let Some(spot) = self.title_spot(x).filter(|_| button == gdk::BUTTON_PRIMARY) else { return };
+        if self.press_box_of_all(x, y) {
+            return;
+        }
         if let (Spot::Divider(k), 2) = (spot, n) {
             self.title_drag.take();
+            if self.fitted() {
+                return self.fit_one(k);
+            }
             return self.fit_column(k);
         }
         self.title_drag.replace(Some(TitleDrag { spot, x, widths: self.widths.borrow().clone(), moving: false, gap: 0 }));
@@ -653,6 +668,7 @@ impl Inner {
         let Some(d) = d.as_mut() else { return };
         d.moving |= dx.abs() >= FAR;
         match d.spot {
+            Spot::Divider(k) if self.fitted() => self.drag_fitted(k, &d.widths, d.widths[k] + dx),
             Spot::Divider(k) => {
                 let least: Vec<f64> = self.look.borrow().columns.iter().zip(&d.widths).map(|(c, w)| if *w > 0.0 { columns::least(c.0) } else { 0.0 }).collect();
                 // The next one that can be seen gives the room.
@@ -663,7 +679,7 @@ impl Inner {
         }
         self.head.queue_draw();
     }
-    fn set_widths(&self, w: &[f64]) {
+    pub(super) fn set_widths(&self, w: &[f64]) {
         for (c, w) in self.look.borrow_mut().columns.iter_mut().zip(w) {
             // A column without room keeps the width it will have again.
             if *w > 0.0 {
@@ -748,6 +764,18 @@ impl Inner {
                 }
             }
         });
+    }
+    /// While the columns fit, each has its width for itself.
+    fn fit_one(self: &Rc<Self>, k: usize) {
+        if self.look.borrow().columns.get(k).is_some_and(|c| c.0 != SortBy::Name) {
+            return self.fit_alone(k);
+        }
+        self.name_w.set((0.0, false));
+        self.made.forget_texts();
+        self.measure_names();
+        self.relayout();
+        self.canvas.queue_draw();
+        self.head.queue_draw();
     }
     /// The same for one column of many: the name gives or takes the room, not the next one.
     fn fit_alone(self: &Rc<Self>, k: usize) {

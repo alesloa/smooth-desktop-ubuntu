@@ -1,7 +1,7 @@
 //! A new name, typed where the old one stands.
 use super::geom::Rect;
 use super::model;
-use super::paint::{line, name_x};
+use super::paint::line;
 use super::Inner;
 use crate::Cmd;
 use smooth_fs::listing::SortBy;
@@ -165,12 +165,12 @@ impl Inner {
                 let x = full.x + (full.w - w) / 2.0 - ox;
                 Rect::new(x.clamp(4.0, (most - w - 4.0).max(4.0)), full.y + 5.0 + f64::from(look.zoom) - oy, w, TALL)
             }
-            View::List => Rect::new(c.x + 31.0 - PAD - ox, c.y + (c.h - TALL) / 2.0 + 0.6 - oy, wide.max(60.0), TALL),
+            View::List => Rect::new(c.x + self.aside() + 31.0 - PAD - ox, c.y + (c.h - TALL) / 2.0 + 0.6 - oy, wide.max(60.0), TALL),
             View::Details => {
                 let widths = self.widths.borrow();
                 let k = look.columns.iter().position(|c| c.0 == SortBy::Name).unwrap_or(0);
                 let left: f64 = widths.iter().take(k).sum();
-                let x = left + name_x(left) + 26.0 - PAD;
+                let x = left + self.icon_x(left) + 26.0 - PAD;
                 Rect::new(x, c.y + (c.h - TALL) / 2.0 + 0.6 - oy, wide.clamp(60.0, (left + widths.get(k).copied().unwrap_or(0.0) - 4.0 - x).max(60.0)), TALL)
             }
         };

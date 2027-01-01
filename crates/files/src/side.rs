@@ -1,6 +1,8 @@
 //! The pane on the left: places, pinned folders, drives with how full they are.
+mod favorites;
+
 use crate::window::names;
-use crate::{drops, menu, Cmd, Host, How};
+use crate::{drops, labels, menu, Cmd, Host, How};
 use smooth_fs::drives::{self, Drive};
 use smooth_fs::places::{self, Place};
 use smooth_fs::{prefs, Location};
@@ -33,12 +35,13 @@ struct Inner {
     host: Rc<dyn Host>,
     rows: RefCell<Vec<(Location, gtk::Widget)>>,
     at: RefCell<Location>,
-    shown: RefCell<(Vec<Place>, Vec<Drive>)>,
+    shown: RefCell<(Vec<Place>, Vec<Drive>, favorites::More)>,
     compact: Cell<bool>,
 }
 impl SidePane {
     pub fn new(host: Rc<dyn Host>) -> SidePane {
         theme::add_css(css);
+        theme::add_css(labels::css);
         let list = gtk::Box::builder().orientation(gtk::Orientation::Vertical).margin_top(6).margin_bottom(8).build();
         let root = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&list).build();
         root.add_css_class("pane");
@@ -76,7 +79,7 @@ impl Inner {
         }
     }
     fn fill(self: &Rc<Self>) {
-        let now = (places::all(), drives::all());
+        let now = (places::all(), drives::all(), favorites::now());
         let compact = prefs::settings().compact;
         // The free room changes all the time; a row under the pointer stays the same one for as long as it can.
         if *self.shown.borrow() == now && self.compact.replace(compact) == compact && self.list.first_child().is_some() {
@@ -93,6 +96,9 @@ impl Inner {
         self.rows.borrow_mut().clear();
         let b = self.section("quick", names::quick_access());
         for (i, p) in now.0.iter().enumerate() {
+            if p.at == Location::Trash {
+                self.favorites(&b);
+            }
             b.append(&self.place(i, p));
         }
         let b = self.section("drives", names::drives());
@@ -104,7 +110,9 @@ impl Inner {
             b.append(&self.drive(d));
         }
         let all = Location::Uri("network:///".into());
-        b.append(&self.go_row("globe", names::network_computers(), &all));
+        let computers = self.go_row("globe", names::network_computers(), &all);
+        self.dress(&computers, &all, None, false);
+        b.append(&computers);
         let connect = row("plug_connected", names::connect());
         let host = self.host.clone();
         connect.connect_clicked(move |_| {
@@ -167,6 +175,7 @@ impl Inner {
     }
     fn place(&self, i: usize, p: &Place) -> gtk::Button {
         let b = self.go_row(p.sign, &p.name, &p.at);
+        self.dress(&b, &p.at, None, p.own);
         b.set_tooltip_text(p.at.folder().map(|f| f.to_string_lossy().into_owned()).as_deref());
         let (host, it) = (self.host.clone(), p.clone());
         on_menu(&b, move |w, x, y| menu::place(&host, w, x, y, &it));
@@ -255,7 +264,12 @@ impl Inner {
     }
     fn drive(&self, d: &Drive) -> gtk::Widget {
         let b = match &d.root {
-            Some(r) => self.go_row(d.sign, &d.name, &Location::Folder(r.clone())),
+            Some(r) => {
+                let at = Location::Folder(r.clone());
+                let b = self.go_row(d.sign, &d.name, &at);
+                self.dress(&b, &at, Some(d), false);
+                b
+            }
             None => {
                 let b = row(d.sign, &d.name);
                 b.add_css_class("asleep");
@@ -359,6 +373,7 @@ pub(crate) fn follow(w: &impl IsA<gtk::Widget>, f: impl Fn() + 'static) {
         };
         places::on_change(tell);
         drives::on_change(tell);
+        favorites::follow(tell);
         prefs::on_change(move |_| tell());
     }
     let weak = glib::WeakRef::new();

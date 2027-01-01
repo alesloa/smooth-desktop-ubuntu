@@ -2,7 +2,7 @@
 //! one would go.
 use super::lay::{put, Lay};
 use super::names;
-use crate::{drops, Host};
+use crate::{drops, labels, Host};
 use smooth_fs::Location;
 use smooth_kit::anim::Glide;
 use smooth_kit::gtk::{self, gdk, prelude::*};
@@ -30,6 +30,9 @@ pub enum Act {
 struct Chip {
     id: u64,
     root: gtk::Box,
+    /// The colour of the folder in it.
+    spot: gtk::Box,
+    color: Cell<Option<usize>>,
     label: gtk::Label,
     close: gtk::Button,
     /// Left edge and width: where it comes from and where it goes.
@@ -113,6 +116,7 @@ impl Strip {
     /// `shows`: what is in a tab, and who sees to the files that are dropped on it.
     pub fn new(act: impl Fn(Act) + 'static, shows: impl Fn(u64) -> Option<(Rc<dyn Host>, Location)> + 'static) -> Rc<Strip> {
         theme::add_css(css);
+        theme::add_css(labels::css);
         let root = Lay::high(HIGH);
         root.add_css_class("strip");
         let small = |sign: &str, tip: &str| {
@@ -179,6 +183,7 @@ impl Strip {
         });
         me.root.add_controller(click);
         me.root.add_controller(me.takes());
+        labels::on_change(move || weak.upgrade().iter().for_each(|m| m.colours()));
         me
     }
     /// Tabs that are dropped between the others.
@@ -255,6 +260,7 @@ impl Strip {
         }
         let same = was == chips.len() && !gone;
         *self.chips.borrow_mut() = chips;
+        self.colours();
         self.lone.set(lone);
         self.active.set(active);
         let n = tabs.len();
@@ -263,6 +269,22 @@ impl Strip {
             self.animate();
         }
         self.root.queue_allocate();
+    }
+    fn colours(&self) {
+        // What is in a tab is asked for first: the window may look at the tabs for it.
+        let all: Vec<Rc<Chip>> = self.chips.borrow().clone();
+        for c in all {
+            let color = (self.shows)(c.id).and_then(|(_, at)| labels::of(at.folder()?));
+            if c.color.replace(color) != color {
+                labels::paint_spot(&c.spot, color);
+                if color.is_some() {
+                    c.root.add_css_class("labelled")
+                } else {
+                    c.root.remove_css_class("labelled")
+                }
+                self.root.queue_allocate();
+            }
+        }
     }
     fn animate(&self) {
         let g = self.glide.borrow().clone();
@@ -294,6 +316,7 @@ impl Strip {
             let shown = i >= first && i < first + r.visible;
             put(&c.root, x.round() as i32, TOP, if shown { wide.round() as i32 } else { 0 }, TAB);
             c.close.set_visible(!self.lone.get() && (r.wide >= 72 || i == self.active.get()));
+            c.spot.set_visible(c.color.get().is_some() && r.wide >= 72);
         }
         let y = TOP + (TAB - ARROW) / 2;
         let (prev, next) = r.arrows.unwrap_or((0, 0));
@@ -325,6 +348,8 @@ impl Strip {
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         root.add_css_class("tab");
         root.set_overflow(gtk::Overflow::Hidden);
+        let spot = labels::spot(None);
+        root.append(&spot);
         root.append(&label);
         root.append(&close);
         self.root.add(&root);
@@ -376,7 +401,7 @@ impl Strip {
             }
         });
         drops::accept(&root, move || (weak.upgrade()?.shows)(id));
-        Rc::new(Chip { id, root, label, close, from: Cell::default(), to: Cell::default() })
+        Rc::new(Chip { id, root, spot, color: Cell::new(None), label, close, from: Cell::default(), to: Cell::default() })
     }
 }
 fn between(a: (f64, f64), b: (f64, f64), t: f64) -> (f64, f64) {
@@ -385,6 +410,8 @@ fn between(a: (f64, f64), b: (f64, f64), t: f64) -> (f64, f64) {
 fn css(p: &theme::Pal) -> String {
     format!(
         ".smooth .tab {{ border-radius: 6px; padding: 0 6px 0 14px; color: {dim}; transition: background 120ms; }}
+.smooth .tab.labelled {{ padding-left: 12px; }}
+.smooth .tab.labelled > label {{ margin-left: 2px; }}
 .smooth .tab:hover {{ background: {hover}; }}
 .smooth .tab.active {{ background: {active}; color: {text}; }}
 .smooth .tab button.x {{ min-width: 20px; min-height: 20px; border-radius: 5px; }}

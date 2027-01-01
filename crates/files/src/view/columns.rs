@@ -7,7 +7,7 @@ use smooth_kit::{fmt, t};
 pub const TITLES: f64 = 34.0;
 pub const ALL: [SortBy; 7] = [SortBy::Name, SortBy::Modified, SortBy::Type, SortBy::Size, SortBy::Created, SortBy::Place, SortBy::Deleted];
 /// How close to a divider counts as on it.
-const GRIP: f64 = 5.0;
+pub const GRIP: f64 = 5.0;
 
 pub fn title(by: SortBy) -> &'static str {
     match by {
