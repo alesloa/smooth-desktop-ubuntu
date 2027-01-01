@@ -143,13 +143,19 @@ pub(crate) fn ask(ctl: &Ctl, steps: &[Step]) -> Result<Bad, Fail> {
     c.arg("--disable-internal-agent").arg(program).arg("--as-admin");
     through(ctl, steps, c)
 }
-/// `c` gets the job file as its last argument.
+/// Other programs of the user can write to the job file too, while the password is being typed. What `pkexec` was started
+/// with they cannot change.
+fn seal(text: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(text).iter().map(|b| format!("{b:02x}")).collect()
+}
+/// `c` gets the job file as its last argument but one, and what has to be in it as the last.
 pub(crate) fn through(ctl: &Ctl, steps: &[Step], mut c: Command) -> Result<Bad, Fail> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
     let job = sys::Temp(sys::temp(&dir));
     let text = serde_json::to_vec(steps).map_err(std::io::Error::from)?;
     sys::create(&job.0)?.write_all(&text)?;
-    let mut child = c.arg(&job.0).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut child = c.arg(&job.0).arg(seal(&text)).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     // It stops when this end of the pipe is closed, also when we are no longer there.
     let mut hold = child.stdin.take();
     let (mut bad, mut done) = (vec![], false);
@@ -176,15 +182,15 @@ pub(crate) fn through(ctl: &Ctl, steps: &[Step], mut c: Command) -> Result<Bad, 
     Ok(bad)
 }
 
-/// `smooth-files --as-admin <job file>`: what `main` runs before anything else when it is started like this. Gives back
+/// `smooth-files --as-admin <job file> <its SHA-256>`: what `main` runs before anything else when it is started like this. Gives back
 /// the code to exit with.
-pub fn as_admin(job: &Path) -> i32 {
+pub fn as_admin(job: &Path, sum: &str) -> i32 {
     let uid = std::env::var("PKEXEC_UID").ok().and_then(|u| u.parse().ok());
     let Some(uid) = uid.filter(|_| unsafe { libc::geteuid() } == 0) else {
         eprintln!("this is started by pkexec alone");
         return 2;
     };
-    match read(job, uid).and_then(|s| s.iter().try_for_each(check).map(|_| s)) {
+    match read(job, uid, sum).and_then(|s| s.iter().try_for_each(check).map(|_| s)) {
         Ok(steps) => {
             // What the program itself writes is not for everybody.
             unsafe { libc::umask(0o022) };
@@ -197,8 +203,8 @@ pub fn as_admin(job: &Path) -> i32 {
         }
     }
 }
-/// The file has to be one that only the user who gave the password can have written.
-fn read(job: &Path, uid: u32) -> Result<Vec<Step>, String> {
+/// The file has to be one that only the user who gave the password can have written, and as it was when it was asked for.
+fn read(job: &Path, uid: u32, sum: &str) -> Result<Vec<Step>, String> {
     let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(job).map_err(|e| e.to_string())?;
     let m = f.metadata().map_err(|e| e.to_string())?;
     if !m.is_file() || m.uid() != uid || m.mode() & 0o077 != 0 || m.len() > 64 << 20 {
@@ -206,6 +212,9 @@ fn read(job: &Path, uid: u32) -> Result<Vec<Step>, String> {
     }
     let mut text = vec![];
     f.take(64 << 20).read_to_end(&mut text).map_err(|e| e.to_string())?;
+    if seal(&text) != sum {
+        return Err("the job is not the one the password was given for".into());
+    }
     serde_json::from_slice(&text).map_err(|e| e.to_string())
 }
 /// Paths have to be plain, and the folders the system is made of stay where they are.

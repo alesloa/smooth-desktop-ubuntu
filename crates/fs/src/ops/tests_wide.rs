@@ -432,14 +432,14 @@ fn the_helper_and_what_it_refuses() {
     let helper = |before: &str| {
         let mut c = Command::new("sh");
         c.arg("-c")
-            .arg(format!("exec {before} env SMOOTH_TEST_JOB=\"$2\" PKEXEC_UID=$(id -u) \"$1\" --exact ops::tests_wide::as_the_helper --ignored --nocapture"))
+            .arg(format!("{before} env SMOOTH_TEST_JOB=\"$2\" SMOOTH_TEST_SUM=\"$3\" PKEXEC_UID=$(id -u) \"$1\" --exact ops::tests_wide::as_the_helper --ignored --nocapture"))
             .arg("sh")
             .arg(std::env::current_exe().unwrap());
         c
     };
     // Without the rights it does nothing.
     let steps = [copy(&a, &d.join("b"), Over::Ask)];
-    let Err(run::Fail::Say(s)) = through(&ctl, &steps, helper("")) else { panic!() };
+    let Err(run::Fail::Say(s)) = through(&ctl, &steps, helper("exec")) else { panic!() };
     assert!(s.contains("not given") && !d.join("b").exists());
     if unsafe { libc::geteuid() } == 0 || std::env::var_os("SMOOTH_TEST_SUDO").is_none() {
         return;
@@ -459,16 +459,20 @@ fn the_helper_and_what_it_refuses() {
         Step::Rename { from: root.join("deep"), to: root.join("deeper") },
         Step::File { at: root.join("empty"), like: None },
     ];
-    let bad = through(&ctl, &steps, helper("sudo -n")).unwrap();
+    let bad = through(&ctl, &steps, helper("exec sudo -n")).unwrap();
     assert!(bad.len() == 1 && bad[0].0 == a && bad[0].1.contains("Already exists"), "{bad:?}");
     let one = [Step::Delete { at: "/usr".into() }, Step::Delete { at: root.join("moved") }];
-    assert!(through(&ctl, &one, helper("sudo -n")).is_err(), "one bad step, and nothing is done");
+    assert!(through(&ctl, &one, helper("exec sudo -n")).is_err(), "one bad step, and nothing is done");
     sudo("chmod 755 \"$1\"");
     assert_eq!(all(&root), ["a", "deeper", "empty", "folder", "link", "moved"]);
     assert_eq!((text(root.join("a")), text(root.join("moved")), root.join("moved").metadata().unwrap().uid()), ("old\n".into(), "a".into(), 0));
+    // Another program of the user writes a job of its own while the password is being typed.
+    let other = serde_json::to_string(&[Step::Delete { at: root.join("deeper") }]).unwrap();
+    assert!(through(&ctl, &[Step::Folder { at: root.join("more") }], helper(&format!("printf %s '{other}' > \"$2\"; exec sudo -n"))).is_err());
+    assert_eq!(all(&root), ["a", "deeper", "empty", "folder", "link", "moved"]);
     // The same through a question: a folder that only the administrator may change.
     let steps = [copy(&a, &root.join("a"), Over::Replace)];
-    assert!(through(&ctl, &steps, helper("sudo -n")).unwrap().is_empty());
+    assert!(through(&ctl, &steps, helper("exec sudo -n")).unwrap().is_empty());
     assert_eq!(text(root.join("a")), "a");
     sudo("rm -r \"$1\"");
 }
@@ -478,7 +482,7 @@ fn the_helper_and_what_it_refuses() {
 fn as_the_helper() {
     let Some(job) = std::env::var_os("SMOOTH_TEST_JOB") else { return };
     println!();
-    std::process::exit(as_admin(Path::new(&job)));
+    std::process::exit(as_admin(Path::new(&job), &std::env::var("SMOOTH_TEST_SUM").unwrap_or_default()));
 }
 #[test]
 fn a_drive_that_goes_away() {
