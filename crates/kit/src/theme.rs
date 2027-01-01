@@ -127,13 +127,17 @@ pub fn config() -> Config {
 fn read() -> Pal {
     let look = config().look;
     let system = gtk::gio::Settings::new("org.gnome.desktop.interface");
-    let dark = match look.theme {
-        Theme::Dark => true,
-        Theme::Light => false,
-        Theme::Auto => system.string("color-scheme") != "prefer-light",
-    };
+    let dark = is_dark(look.theme, &system.string("color-scheme"));
     let accent = Color::parse(&look.accent).unwrap_or_else(|| gnome_accent(&system.string("accent-color")));
     Pal::new(dark, accent)
+}
+/// As the bar has it. `default` is what Ubuntu begins with, and it is light.
+fn is_dark(theme: Theme, system: &str) -> bool {
+    match theme {
+        Theme::Dark => true,
+        Theme::Light => false,
+        Theme::Auto => system == "prefer-dark",
+    }
 }
 fn gnome_accent(name: &str) -> Color {
     rgb(match name {
@@ -244,11 +248,25 @@ window.smooth:not(.maximized) button.caption.close {{ border-top-right-radius: 1
 .smooth progressbar trough {{ background: {active}; min-height: 4px; border-radius: 2px; border: none; }}
 .smooth progressbar progress {{ background: {accent}; min-width: 0; min-height: 4px; margin: 0; border-radius: 2px; border: none; }}
 popover.smooth > contents, tooltip.background {{ background: {card}; color: {text}; border: 1px solid {edge}; border-radius: 12px; padding: 5px; box-shadow: 0 10px 30px rgba(0,0,0,0.35); font-family: Selawik, sans-serif; font-size: 13px; }}
-tooltip.background {{ border-radius: 8px; padding: 4px 8px; }}
+/* Its window is no larger than itself: of a shadow only the corners would be seen. */
+tooltip.background {{ border-radius: 8px; padding: 4px 8px; box-shadow: none; }}
 popover.smooth > arrow {{ background: transparent; border: none; }}
 popover.smooth button.row {{ background: transparent; border-radius: 7px; min-height: 30px; padding: 0 10px; }}
 popover.smooth button.row:hover, popover.smooth button.row:focus {{ background: {press}; box-shadow: none; }}
 popover.smooth button.row.danger {{ color: {bad}; background: transparent; }}
 "
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn like_the_system_is_dark_only_when_the_system_is() {
+        for (system, dark) in [("default", false), ("prefer-light", false), ("prefer-dark", true)] {
+            assert_eq!(is_dark(Theme::Auto, system), dark, "{system}");
+            assert!(is_dark(Theme::Dark, system) && !is_dark(Theme::Light, system), "{system}");
+        }
+    }
 }

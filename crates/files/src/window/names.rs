@@ -158,6 +158,13 @@ pub fn no_folder(p: &str) -> String {
 pub fn not_opened(what: &str, why: &str) -> String {
     tf!("Не удалось открыть {}. {}", "{} could not be opened. {}", de: "{} ließ sich nicht öffnen. {}", es: "No se pudo abrir {}. {}", fr: "Impossible d’ouvrir {}. {}", pl: "Nie można otworzyć {}. {}", what, why)
 }
+/// What a job could not do. Without a name it is about the job itself, such as an undo that is not possible.
+pub fn failed(p: &std::path::Path, why: &str) -> String {
+    match p.file_name() {
+        Some(name) => format!("{}: {why}", name.to_string_lossy()),
+        None => why.into(),
+    }
+}
 pub fn files() -> &'static str {
     t!("Файлы", "Files", ja: "ファイル", pt: "Arquivos", zh: "文件", tw: "檔案", ko: "파일", uk: "Файли", es: "Archivos", de: "Dateien", fr: "Fichiers", tr: "Dosyalar", pl: "Pliki", it: "File")
 }
@@ -228,5 +235,10 @@ mod tests {
     #[test]
     fn one_item_is_not_items() {
         assert_eq!((super::items(1), super::items(0), super::items(21)), ("1 item".into(), "0 items".into(), "21 items".into()));
+    }
+    #[test]
+    fn a_failed_undo_does_not_speak_of_a_file_without_a_name() {
+        assert_eq!(super::failed("".as_ref(), "This action can't be undone"), "This action can't be undone");
+        assert_eq!(super::failed("/home/user/a.txt".as_ref(), "No space left"), "a.txt: No space left");
     }
 }

@@ -29,6 +29,8 @@ struct Unit {
     at: PathBuf,
     /// Of `log`. Empty: renamed, with no need to copy.
     log: std::ops::Range<usize>,
+    /// What had this name before is gone. This stays when the job is taken back, or there would be neither.
+    over: bool,
 }
 /// What other things of this job are called. Nobody is asked whether one of them may replace another: on many drives `a`
 /// and `A` are one name, and the first would be gone.
@@ -105,7 +107,7 @@ pub(crate) fn copy_to(run: &mut Run, pairs: &[(PathBuf, PathBuf)]) -> Result<(),
     // What was finished before a stop stays.
     let r = pairs.iter().try_for_each(|(f, at)| t.top(f, at));
     let (log, units) = (std::mem::take(&mut t.log), std::mem::take(&mut t.units));
-    let records = units.into_iter().map(|u| {
+    let records = units.into_iter().filter(|u| !u.over).map(|u| {
         let stamp = log[u.log].iter().filter_map(|m| Some(Stamp::part(m.at.strip_prefix(&u.at).ok()?, &m.id, m.folder))).collect();
         Record { from: Some(u.from), at: u.at, stamp }
     });
@@ -133,7 +135,7 @@ pub(crate) fn go(run: &mut Run, pairs: &[(PathBuf, PathBuf)], quiet: bool) -> Re
         t.top(from, to)
     });
     let (units, emptied) = (std::mem::take(&mut t.units), std::mem::take(&mut t.emptied));
-    run.act(Act::Moved(units.into_iter().map(|u| (u.from, u.at)).collect()));
+    run.act(Act::Moved(units.into_iter().filter(|u| !u.over).map(|u| (u.from, u.at)).collect()));
     run.act(Act::Emptied(emptied));
     r
 }
@@ -316,7 +318,7 @@ impl<'r, 'a> Tree<'r, 'a> {
                     self.run.ctl.did(0, 1);
                     self.run.barrier |= over;
                     self.taken.add(dst);
-                    self.units.push(Unit { from: src.into(), at: dst.into(), log: 0..0 });
+                    self.units.push(Unit { from: src.into(), at: dst.into(), log: 0..0, over });
                     return Ok(Some(true));
                 }
                 End::Done(Put::Taken) => return Ok(None),
@@ -347,7 +349,7 @@ impl<'r, 'a> Tree<'r, 'a> {
                     self.log.iter_mut().filter(|l| (l.id.dev, l.id.ino) == (made.id.dev, made.id.ino)).for_each(|l| l.id = made.id);
                 }
                 self.log.push(made);
-                self.units.push(Unit { from: src.into(), at: dst.into(), log: first..first + 1 });
+                self.units.push(Unit { from: src.into(), at: dst.into(), log: first..first + 1, over });
                 Ok(Some(true))
             }
             End::Done(_) => Ok(None),
@@ -374,7 +376,7 @@ impl<'r, 'a> Tree<'r, 'a> {
         self.run.ctl.did(0, 1);
         if whole || !self.moving {
             self.units.truncate(units);
-            self.units.push(Unit { from: src.into(), at: dst.into(), log: first..self.log.len() });
+            self.units.push(Unit { from: src.into(), at: dst.into(), log: first..self.log.len(), over: false });
         }
         Ok(Some(whole))
     }
