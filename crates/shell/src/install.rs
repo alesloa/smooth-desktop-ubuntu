@@ -164,16 +164,25 @@ fn extension_is_ours() -> bool {
     written().iter().all(|(name, b)| std::fs::read(extension().join(name)).is_ok_and(|f| f == *b))
 }
 fn write_extension() -> Done {
-    let dir = extension();
-    // Somebody who works on the extension may have a link to its source there. That is not ours to write to.
-    if dir.is_symlink() {
-        std::fs::remove_file(&dir).map_err(wrong)?;
+    if extension_is_ours() && !extension().is_symlink() {
+        return Ok(());
     }
-    if !extension_is_ours() {
-        // Nothing of another version may stay between them.
-        let _ = std::fs::remove_dir_all(&dir);
+    put_folder(&extension(), &written())
+}
+/// A folder with these files and nothing else in it. Until all of them are written, what was there stays: the disk may be full.
+fn put_folder(dir: &Path, files: &[(&str, Vec<u8>)]) -> Done {
+    // Beside it, for only there it is sure to be on the same disk. GNOME looks for extensions only at the login.
+    let new = dir.with_file_name(".smooth.new");
+    let _ = std::fs::remove_dir_all(&new);
+    let done = files.iter().try_for_each(|(name, b)| write(&new.join(name), b)).and_then(|_| {
+        // Somebody who works on the extension may have a link to its source there. That is not ours to write to.
+        let _ = if dir.is_symlink() { std::fs::remove_file(dir) } else { std::fs::remove_dir_all(dir) };
+        std::fs::rename(&new, dir).map_err(|e| wrong(format!("{}: {e}", dir.display())))
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_dir_all(&new);
     }
-    written().iter().try_for_each(|(name, b)| write(&dir.join(name), b))
+    done
 }
 fn erase_extension() {
     let dir = extension();
@@ -605,6 +614,31 @@ mod tests {
         assert!(lies_in(&exe, &dir.join("link/bin")) && lies_in(&exe, &dir.join("real/bin")));
         assert!(!lies_in(&exe, &dir.join("link")) && !lies_in(&exe, &dir.join("none")));
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn the_extension_before_stays_until_the_new_one_is_whole() {
+        let top = std::env::temp_dir().join(format!("smooth-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let dir = top.join("extensions/it");
+        let names = |d: &Path| {
+            let mut v: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            v.sort();
+            v
+        };
+        let file = |name: &'static str| (name, b"new".to_vec());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("old.js"), "old").unwrap();
+        // The second one cannot be written: there is a file where its folder would have to be.
+        assert!(put_folder(&dir, &[file("a"), file("a/b")]).is_err());
+        assert_eq!((names(&dir), names(&top.join("extensions"))), (vec!["old.js".to_string()], vec!["it".to_string()]));
+        put_folder(&dir, &[file("a"), file("c/b")]).unwrap();
+        assert_eq!((names(&dir), names(&top.join("extensions"))), (vec!["a".to_string(), "c".to_string()], vec!["it".to_string()]));
+        // A link to the source goes, and the source stays.
+        std::fs::rename(&dir, top.join("source")).unwrap();
+        std::os::unix::fs::symlink(top.join("source"), &dir).unwrap();
+        put_folder(&dir, &[file("d")]).unwrap();
+        assert!(!dir.is_symlink() && names(&dir) == ["d"] && names(&top.join("source")) == ["a", "c"]);
+        std::fs::remove_dir_all(top).unwrap();
     }
     #[test]
     fn folders_go_only_when_they_are_empty() {
