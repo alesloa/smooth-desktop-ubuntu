@@ -45,7 +45,14 @@ fn program() -> PathBuf {
 }
 /// Whether this is the copy that was installed.
 pub fn installed() -> bool {
-    exe() == program() && menu().exists()
+    is_program(&exe()) && menu().exists()
+}
+fn is_program(exe: &Path) -> bool {
+    lies_in(exe, &home()) && exe.file_name() == program().file_name()
+}
+/// The system names a running program without any links on the way to it, and the home folder may be behind one.
+fn lies_in(exe: &Path, dir: &Path) -> bool {
+    exe.parent().is_some_and(|d| d == dir || dir.canonicalize().is_ok_and(|real| d == real))
 }
 /// The entry in the list of apps, and the one that starts with the desktop.
 fn menu() -> PathBuf {
@@ -283,7 +290,8 @@ pub fn install() -> Done {
     }
     let (from, to) = (exe(), program());
     let first = !menu().exists();
-    if from != to {
+    let other = !is_program(&from);
+    if other {
         for f in update::all(&from) {
             if !f.is_file() {
                 return Err(wrong(tr("This file belongs to Smooth and is missing: {}").replace("{}", &f.to_string_lossy())));
@@ -304,7 +312,7 @@ pub fn install() -> Done {
     }
     if !there {
         say(tr(AGAIN));
-    } else if from != to {
+    } else if other {
         // Whoever reads what we say here waits until nobody can say anything more.
         guard::apart(&to).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(wrong)?;
     }
@@ -316,7 +324,7 @@ pub fn install() -> Done {
 
 /// After an update: what lies outside the data folder should be of the version that is there now.
 pub fn refresh() {
-    if exe() != program() || !menu().exists() {
+    if !installed() {
         return;
     }
     if let Err(e) = write_beside() {
@@ -585,6 +593,18 @@ mod tests {
         ] {
             assert_eq!(copy(own), None, "{own}");
         }
+    }
+    #[test]
+    fn a_home_behind_a_link_is_the_same_home() {
+        let dir = std::env::temp_dir().join(format!("smooth-link-{}", std::process::id())).join("x");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        std::fs::create_dir_all(dir.join("real/bin")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let exe = dir.join("real/bin/smooth");
+        assert!(lies_in(&exe, &dir.join("link/bin")) && lies_in(&exe, &dir.join("real/bin")));
+        assert!(!lies_in(&exe, &dir.join("link")) && !lies_in(&exe, &dir.join("none")));
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
     #[test]
     fn folders_go_only_when_they_are_empty() {
