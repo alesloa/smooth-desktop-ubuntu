@@ -674,6 +674,7 @@ Ubuntu notifications = Уведомления Ubuntu
 Look at your files and folders, and put them in order = Просматривайте файлы и папки и наводите в них порядок
 See what runs on this computer, and end what hangs = Смотрите, что работает на компьютере, и завершайте то, что зависло
 This file belongs to Smooth and is missing: {} = Этот файл принадлежит Smooth, но его нет: {}
+Another program has this name already: {} = Это имя уже занято другой программой: {}
 Logs = Журналы
 Disk usage = Использование диска
 Terminal = Терминал

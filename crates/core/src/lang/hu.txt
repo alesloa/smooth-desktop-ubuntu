@@ -675,6 +675,7 @@ Ubuntu notifications = Az Ubuntu értesítései
 Look at your files and folders, and put them in order = Nézd meg és rendezd a fájljaidat és mappáidat
 See what runs on this computer, and end what hangs = Nézd meg, mi fut a gépen, és zárd be, ami lefagyott
 This file belongs to Smooth and is missing: {} = Ez a fájl a Smooth része, és hiányzik: {}
+Another program has this name already: {} = Már van egy másik program ezen a néven: {}
 Logs = Naplók
 Disk usage = Lemezhasználat
 Terminal = Terminál

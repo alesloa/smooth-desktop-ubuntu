@@ -677,6 +677,7 @@ Ubuntu notifications = Ubuntuの通知
 Look at your files and folders, and put them in order = ファイルとフォルダーを見て整理します
 See what runs on this computer, and end what hangs = このコンピューターで動いているものを見て、応答しないものを終了します
 This file belongs to Smooth and is missing: {} = Smoothに必要なファイルがありません: {}
+Another program has this name already: {} = 同じ名前の別のプログラムがあります: {}
 Logs = ログ
 Disk usage = ディスクの使用状況
 Terminal = 端末

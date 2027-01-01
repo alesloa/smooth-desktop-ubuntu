@@ -677,6 +677,7 @@ Ubuntu notifications = Ubuntu bildirimleri
 Look at your files and folders, and put them in order = Dosyalarınıza ve klasörlerinize bakın, onları düzenleyin
 See what runs on this computer, and end what hangs = Bu bilgisayarda neyin çalıştığını görün, takılanı sonlandırın
 This file belongs to Smooth and is missing: {} = Bu dosya Smooth’a ait ve eksik: {}
+Another program has this name already: {} = Bu adda başka bir program zaten var: {}
 Logs = Günlükler
 Disk usage = Disk kullanımı
 Terminal = Uçbirim

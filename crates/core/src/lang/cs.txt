@@ -675,6 +675,7 @@ Ubuntu notifications = Oznámení Ubuntu
 Look at your files and folders, and put them in order = Prohlížejte a uspořádejte své soubory a složky
 See what runs on this computer, and end what hangs = Zjistěte, co na počítači běží, a ukončete, co se zaseklo
 This file belongs to Smooth and is missing: {} = Tento soubor patří ke Smooth a chybí: {}
+Another program has this name already: {} = Tento název už má jiný program: {}
 Logs = Záznamy
 Disk usage = Využití disku
 Terminal = Terminál

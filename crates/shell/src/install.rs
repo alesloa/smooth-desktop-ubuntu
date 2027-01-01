@@ -307,6 +307,9 @@ pub fn install() -> Done {
                 return Err(wrong(tr("This file belongs to Smooth and is missing: {}").replace("{}", &f.to_string_lossy())));
             }
         }
+        if let Some(f) = update::all(&to).iter().find(|f| somebody_elses(f)) {
+            return Err(wrong(tr("Another program has this name already: {}").replace("{}", &f.to_string_lossy())));
+        }
         ran = stop()?;
     }
     let done = put(&from, &to, other);
@@ -330,6 +333,16 @@ pub fn install() -> Done {
         println!("{}", tr(FINISH));
     }
     Ok(())
+}
+
+/// A program of this name that did not come from here. Ours all know what the app is called.
+/// An empty file is nobody's: a full disk leaves one.
+fn somebody_elses(f: &Path) -> bool {
+    let of_ours = |b: Vec<u8>| [&b"io.github.alesloa.Smooth"[..], b"smooth@alesloa.github.io"].iter().any(|n| holds(&b, n));
+    std::fs::read(f).is_ok_and(|b| !b.is_empty() && !of_ours(b))
+}
+fn holds(b: &[u8], what: &[u8]) -> bool {
+    b.windows(what.len()).any(|w| w == what)
 }
 
 /// Everything that an install writes before the bar can start.
@@ -414,7 +427,7 @@ pub fn uninstall() -> Done {
     }
     look_again();
     update::clean_beside(&to);
-    update::all(&to).iter().for_each(|f| erase(f));
+    update::all(&to).iter().filter(|f| !somebody_elses(f)).for_each(|f| erase(f));
     // What copies find each other by. It would go with the session.
     for f in [crate::win::door(), crate::win::windows_door(), guard::latch(), instead::lock_file()] {
         let _ = std::fs::remove_file(&f);
@@ -652,6 +665,19 @@ mod tests {
         put_folder(&dir, &[file("d")]).unwrap();
         assert!(!dir.is_symlink() && names(&dir) == ["d"] && names(&top.join("source")) == ["a", "c"]);
         std::fs::remove_dir_all(top).unwrap();
+    }
+    #[test]
+    fn a_program_of_somebody_else_is_known() {
+        let f = std::env::temp_dir().join(format!("smooth-else-{}", std::process::id()));
+        assert!(!somebody_elses(&f), "there is none");
+        std::fs::write(&f, "").unwrap();
+        assert!(!somebody_elses(&f), "what a full disk leaves");
+        std::fs::write(&f, "#!/bin/sh\necho smooth\n").unwrap();
+        assert!(somebody_elses(&f));
+        std::fs::write(&f, b"\x7fELF..io.github.alesloa.Smooth.Files..").unwrap();
+        assert!(!somebody_elses(&f));
+        std::fs::remove_file(f).unwrap();
+        assert!(!somebody_elses(&exe()));
     }
     #[test]
     fn folders_go_only_when_they_are_empty() {

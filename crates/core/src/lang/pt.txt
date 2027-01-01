@@ -678,6 +678,7 @@ Ubuntu notifications = Notificações do Ubuntu
 Look at your files and folders, and put them in order = Veja seus arquivos e pastas e coloque-os em ordem
 See what runs on this computer, and end what hangs = Veja o que está em execução neste computador e encerre o que travou
 This file belongs to Smooth and is missing: {} = Este arquivo faz parte do Smooth e está faltando: {}
+Another program has this name already: {} = Já existe outro programa com este nome: {}
 Logs = Registros
 Disk usage = Uso do disco
 Terminal = Terminal

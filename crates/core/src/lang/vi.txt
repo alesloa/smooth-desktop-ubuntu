@@ -678,6 +678,7 @@ Ubuntu notifications = Thông báo của Ubuntu
 Look at your files and folders, and put them in order = Xem và sắp xếp các tệp và thư mục của bạn
 See what runs on this computer, and end what hangs = Xem những gì đang chạy trên máy này và kết thúc thứ bị treo
 This file belongs to Smooth and is missing: {} = Tệp này thuộc về Smooth và đang bị thiếu: {}
+Another program has this name already: {} = Đã có chương trình khác mang tên này: {}
 Logs = Nhật ký
 Disk usage = Mức dùng đĩa
 Terminal = Cửa sổ dòng lệnh

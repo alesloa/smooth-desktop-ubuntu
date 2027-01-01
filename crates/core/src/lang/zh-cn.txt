@@ -677,6 +677,7 @@ Ubuntu notifications = Ubuntu 通知
 Look at your files and folders, and put them in order = 查看并整理您的文件和文件夹
 See what runs on this computer, and end what hangs = 查看这台电脑上正在运行什么，并结束卡住的程序
 This file belongs to Smooth and is missing: {} = 缺少 Smooth 的这个文件：{}
+Another program has this name already: {} = 已有其他程序使用此名称：{}
 Logs = 日志
 Disk usage = 磁盘用量
 Terminal = 终端
