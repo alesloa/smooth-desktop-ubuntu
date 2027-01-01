@@ -148,12 +148,7 @@ impl App {
                 self.rank(if on { t!("Режим эффективности включён", "Efficiency mode on", ar: "وضع الكفاءة يعمل", ja: "効率モードをオンにしました", pt: "Modo de eficiência ligado", zh: "能效模式已开启", es: "Modo de eficiencia activado", de: "Effizienzmodus an", fr: "Mode d’efficacité activé", tr: "Verimlilik modu açık", tw: "已開啟效率模式", uk: "Режим ефективності увімкнено", pl: "Tryb wydajności włączony") } else { t!("Режим эффективности выключен", "Efficiency mode off", ar: "وضع الكفاءة متوقف", ja: "効率モードをオフにしました", pt: "Modo de eficiência desligado", zh: "能效模式已关闭", es: "Modo de eficiencia desactivado", de: "Effizienzmodus aus", fr: "Mode d’efficacité désactivé", tr: "Verimlilik modu kapalı", tw: "已關閉效率模式", uk: "Режим ефективності вимкнено", pl: "Tryb wydajności wyłączony") }, procs, if on { EFFICIENT } else { 0 });
             }
             Act::Rank(nice) => self.rank(t!("Приоритет", "Priority", ar: "الأولوية", ja: "優先度", pt: "Prioridade", zh: "优先级", es: "Prioridad", de: "Priorität", fr: "Priorité", tr: "Öncelik", tw: "優先順序", uk: "Пріоритет", pl: "Priorytet"), procs, nice),
-            Act::Cores(Some(cores)) => {
-                let a = self.rc();
-                task::spawn(async move {
-                    a.each(t!("Привязка к ядрам", "Core affinity", ar: "تقارب الأنوية", ja: "コア アフィニティ", pt: "Afinidade de núcleos", zh: "CPU 相关性", es: "Afinidad de núcleos", de: "Kernaffinität", fr: "Affinité des cœurs", tr: "Çekirdek ataması", tw: "核心親和性", uk: "Прив'язка до ядер", pl: "Koligacja rdzeni"), procs, move |p, _| process::set_cores(p.pid, p.started, &cores)).await;
-                });
-            }
+            Act::Cores(Some(cores)) => self.pin(procs, cores),
             Act::Cores(None) => self.ask_cores(procs),
             Act::CopyCommand => {
                 let all: Vec<&str> = procs.iter().map(|p| p.cmd.as_str()).filter(|c| !c.is_empty()).collect();
@@ -194,6 +189,13 @@ impl App {
         });
     }
 
+    pub(super) fn pin(&self, procs: Vec<Proc>, cores: Vec<usize>) {
+        let a = self.rc();
+        task::spawn(async move {
+            a.each(t!("Привязка к ядрам", "Core affinity", ar: "تقارب الأنوية", ja: "コア アフィニティ", pt: "Afinidade de núcleos", zh: "CPU 相关性", es: "Afinidad de núcleos", de: "Kernaffinität", fr: "Affinité des cœurs", tr: "Çekirdek ataması", tw: "核心親和性", uk: "Прив'язка до ядер", pl: "Koligacja rdzeni"), procs, move |p, _| process::set_cores(p.pid, p.started, &cores)).await;
+        });
+    }
+
     /// Asks where something can be lost, and comes back to what is still there after a while.
     fn end(&self, procs: Vec<Proc>, sig: Signal, tree: bool) {
         let a = self.rc();
@@ -220,11 +222,7 @@ impl App {
             glib::timeout_future(PATIENCE).await;
             a.meter.borrow().iter().for_each(|m| m.now());
             glib::timeout_future(Duration::from_millis(600)).await;
-            let left: Vec<Proc> = {
-                let d = a.data.borrow();
-                let now: HashMap<u32, &Proc> = d.snap.procs.iter().map(|p| (p.pid, p)).collect();
-                asked.into_iter().filter(|p| now.get(&p.pid).is_some_and(|q| q.started == p.started && q.state != State::Zombie)).collect()
-            };
+            let left = model::still_there(asked, &a.data.borrow().snap.procs);
             if left.is_empty() || a.hidden() {
                 return;
             }

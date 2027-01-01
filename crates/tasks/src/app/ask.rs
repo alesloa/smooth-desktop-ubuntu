@@ -212,10 +212,10 @@ impl App {
             let ok = answer(&win, &body, &[(cancel(), Kind::Plain), (save(), Kind::Primary)]).await == Some(1);
             let on: Vec<usize> = (0..n).filter(|i| boxes[*i].is_active()).collect();
             if ok && !on.is_empty() {
-                // The rows may have gone on since, but these are the ones that were meant.
-                let keys: Vec<u32> = procs.iter().map(|p| p.pid).collect();
-                if a.chosen_procs().iter().map(|p| p.pid).collect::<Vec<_>>() == keys {
-                    a.act(Act::Cores(Some(on)));
+                // The rows may have gone on since, but these are the ones that were meant. Some can have ended.
+                let left = model::still_there(procs, &a.data.borrow().snap.procs);
+                if !left.is_empty() {
+                    a.pin(left, on);
                 }
             }
         });
