@@ -12,7 +12,7 @@ impl Dir {
         Dir::at(&base, name)
     }
     fn at(base: &Path, name: &str) -> Dir {
-        let d = base.join(format!("{name}-{}", std::process::id()));
+        let d = base.join(format!("{name}-{}", crate::entry::mine()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         Dir(d)

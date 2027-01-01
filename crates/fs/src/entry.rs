@@ -165,10 +165,16 @@ pub(crate) fn hidden_in(dir: &Path) -> HashSet<OsString> {
     text.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| OsString::from_vec(l.to_vec())).collect()
 }
 
+/// A number no other test has: two that run at once can have chosen the same name for their folder.
+#[cfg(test)]
+pub(crate) fn mine() -> String {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    format!("{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
 /// An empty folder for a test.
 #[cfg(test)]
 pub(crate) fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("smooth-fs-{name}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("smooth-fs-{name}-{}", mine()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
