@@ -157,7 +157,13 @@ fn bring_back(book: Book) -> crate::sys::Result<Back> {
 }
 /// For a terminal and for the removal of Smooth: what a profile has closed comes back without a window.
 pub fn undo() -> glib::ExitCode {
+    let there = profiles::BOOK.there();
     if profiles::BOOK.read().is_none() {
+        // One that makes no sense still says that something was closed.
+        if there {
+            eprintln!("cannot read {}", smooth_kit::store::dir().join(profiles::BOOK.0).display());
+            return glib::ExitCode::FAILURE;
+        }
         return glib::ExitCode::SUCCESS;
     }
     match bring_back(profiles::BOOK) {

@@ -407,7 +407,7 @@ pub fn uninstall() -> Done {
     stop()?;
     // While the programs are still there, should anything go wrong.
     instead::give_back();
-    undo_profile(&to);
+    undo_profile(&to).iter().for_each(|t| say(t));
     // The file there may be somebody else's.
     erase_above(&instead::service_file());
     if claude_undo().is_ok() {
@@ -447,10 +447,16 @@ pub fn uninstall() -> Done {
 }
 
 /// What the profile for games or for work has closed would never come back without the task manager.
-fn undo_profile(exe: &Path) {
+/// Gives back what there is to say if something is missing from now on.
+fn undo_profile(exe: &Path) -> Option<String> {
     let tasks = exe.with_file_name(TASKS);
-    if tasks.exists() && !somebody_elses(&tasks) {
-        let _ = Command::new(tasks).arg("--undo-profile").stdin(Stdio::null()).stdout(Stdio::null()).status();
+    if !tasks.exists() || somebody_elses(&tasks) {
+        return None;
+    }
+    match Command::new(tasks).arg("--undo-profile").stdin(Stdio::null()).output() {
+        Ok(o) if o.status.success() => None,
+        Ok(o) => Some([&o.stdout, &o.stderr].map(|t| String::from_utf8_lossy(t).trim().to_string()).join("\n").trim().into()),
+        Err(e) => Some(e.to_string()),
     }
 }
 
@@ -694,13 +700,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("smooth-profile-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (exe, tasks, told) = (dir.join("smooth"), dir.join(TASKS), dir.join("told"));
-        undo_profile(&exe);
+        assert_eq!(undo_profile(&exe), None);
         for (mark, ours) in [("", false), ("# io.github.alesloa.Smooth.Tasks", true)] {
             std::fs::write(&tasks, format!("#!/bin/sh\n{mark}\necho \"$@\" > '{}'\n", told.display())).unwrap();
             std::fs::set_permissions(&tasks, std::fs::Permissions::from_mode(0o755)).unwrap();
-            undo_profile(&exe);
+            assert_eq!(undo_profile(&exe), None);
             assert_eq!(std::fs::read_to_string(&told).unwrap_or_default(), if ours { "--undo-profile\n" } else { "" });
         }
+        std::fs::write(&tasks, "#!/bin/sh\n# io.github.alesloa.Smooth.Tasks\necho 'Did not start: Chat'\nexit 1\n").unwrap();
+        assert_eq!(undo_profile(&exe).as_deref(), Some("Did not start: Chat"), "nobody else would say it");
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
