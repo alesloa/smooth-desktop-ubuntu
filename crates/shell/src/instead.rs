@@ -228,7 +228,11 @@ fn with(text: &str, to: Option<&str>) -> String {
             }
         }
     }
-    lines.iter().map(|l| format!("{l}\n")).collect()
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let all = lines.join(end);
+    // Some editors write none after the last line, and that stays so.
+    let last = !all.is_empty() && (text.is_empty() || text.ends_with('\n'));
+    all + if last { end } else { "" }
 }
 
 /// A file with this in it, or none.
@@ -517,5 +521,14 @@ mod tests {
         assert_eq!(with("", Some("a")), format!("{GROUP}\n{KIND}=a\n"));
         assert_eq!(with(&with("[Default Applications]\na/b=c\n\n[X]\n", Some("a")), None), "[Default Applications]\na/b=c\n\n[X]\n");
         assert_eq!(with("[X]\na=b\n", None), "[X]\na=b\n");
+    }
+    /// Another editor may have written it, with other ends of its lines or with none after the last.
+    #[test]
+    fn the_ends_of_the_lines_stay() {
+        for text in [LIST.to_string(), LIST.replace('\n', "\r\n"), LIST.trim_end().into(), "[X]\na=b".into(), "[X]\r\na=b".into(), format!("{GROUP}\n{KIND}=a")] {
+            let was = value(&text);
+            let ours = with(&text, Some("b"));
+            assert_eq!((value(&ours).as_deref(), with(&ours, was.as_deref())), (Some("b"), text));
+        }
     }
 }
