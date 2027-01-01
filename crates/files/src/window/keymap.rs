@@ -80,7 +80,18 @@ pub fn of(id: &str) -> String {
     actions().iter().find(|a| a.id == id).and_then(|a| has(&own, a)).map(said).unwrap_or_default()
 }
 fn has(own: &Keys, a: &Action) -> Option<Press> {
-    own.get(a.id).map_or(a.usual, |w| read(w).or(a.usual))
+    own.get(a.id).map_or(a.usual, |w| own_key(w).or(a.usual))
+}
+
+/// What the file says, which somebody can have written by hand: a plain letter must not delete anything.
+fn own_key(word: &str) -> Option<Press> {
+    read(word).filter(|p| fits(*p))
+}
+/// Whether nobody needs these keys to type or to go through the files.
+fn fits((key, mods): Press) -> bool {
+    let alone = (Key::F1..=Key::F12).contains(&key) || matches!(key, Key::Delete | Key::Insert);
+    let walks = matches!(key, Key::Up | Key::Down | Key::Left | Key::Right | Key::Home | Key::End | Key::space) && !mods.contains(ALT);
+    (alone || mods.intersects(CTRL | ALT)) && !walks && key != Key::Escape
 }
 
 /// What a key does. An action with keys of its own no longer hears the usual ones.
@@ -90,7 +101,7 @@ pub fn cmd(own: &Keys, key: Key, mods: M, at: Focus) -> Option<Cmd> {
     }
     let all = actions();
     let got = clean(key, mods);
-    let changed = |a: &&Action| own.get(a.id).is_some_and(|w| read(w).is_some());
+    let changed = |a: &&Action| own.get(a.id).is_some_and(|w| own_key(w).is_some());
     if at != Focus::Typing || !keys::stays(got.0, got.1) {
         if let Some(a) = all.iter().filter(changed).find(|a| has(own, a) == Some(got)) {
             return Some(a.cmd.clone());
@@ -109,9 +120,7 @@ pub enum No {
 }
 pub fn may(own: &Keys, id: &str, p: Press) -> Result<(), No> {
     let (key, mods) = p;
-    let alone = (Key::F1..=Key::F12).contains(&key) || matches!(key, Key::Delete | Key::Insert);
-    let walks = matches!(key, Key::Up | Key::Down | Key::Left | Key::Right | Key::Home | Key::End | Key::space) && !mods.contains(ALT);
-    if !alone && !mods.intersects(CTRL | ALT) || walks || key == Key::Escape {
+    if !fits(p) {
         return Err(No::Unfit);
     }
     let all = actions();
@@ -195,6 +204,15 @@ mod tests {
         assert_eq!(does(Key::F2, PLAIN), Some(Cmd::Rename), "a line that makes no sense changes nothing");
         assert_eq!(does(Key::t, CTRL), Some(Cmd::NewTab));
         assert_eq!(cmd(&own(&[("search", "Ctrl+d")]), Key::d, CTRL, Focus::Typing), None, "a field keeps its own keys");
+    }
+    #[test]
+    fn a_plain_letter_in_the_file_deletes_nothing() {
+        for (word, key) in [("a", Key::a), ("Shift+a", Key::a), ("Escape", Key::Escape), ("Return", Key::Return), ("Down", Key::Down)] {
+            let o = own(&[("delete", word)]);
+            let mods = if word.starts_with("Shift") { SHIFT } else { PLAIN };
+            assert_ne!(cmd(&o, key, mods, Focus::Files), Some(Cmd::Trash), "{word}");
+            assert_eq!(cmd(&o, Key::Delete, PLAIN, Focus::Files), Some(Cmd::Trash), "{word}");
+        }
     }
     #[test]
     fn no_key_gets_lost() {
