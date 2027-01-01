@@ -9,7 +9,7 @@ use crate::undo::{Act, Record, Stamp};
 use smooth_kit::{t, tf};
 use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// One file or folder this job has made.
@@ -416,7 +416,11 @@ impl<'r, 'a> Tree<'r, 'a> {
 
     /// The job was stopped: what it has copied goes again, unless somebody has changed it, or it is the only one there is.
     fn take_back(&mut self, first: usize) {
-        for m in self.log.drain(first..).rev() {
+        let all: Vec<Made> = self.log.drain(first..).collect();
+        // A folder that was finished can be closed for writing by now, as the one it comes from.
+        let closed = |m: &&Made| m.folder && !m.over && m.at.symlink_metadata().is_ok_and(|n| (n.dev(), n.ino()) == (m.id.dev, m.id.ino));
+        all.iter().filter(closed).for_each(|m| _ = std::fs::set_permissions(&m.at, std::fs::Permissions::from_mode(0o700)));
+        for m in all.into_iter().rev() {
             if m.over || m.from.symlink_metadata().is_err() {
                 continue;
             }

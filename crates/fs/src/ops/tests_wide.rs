@@ -128,6 +128,27 @@ fn stopped_in_the_middle() {
     }
 }
 
+/// A folder that is closed for writing is finished before the rest is.
+#[test]
+fn stopped_after_closed_folders() {
+    let d = Dir::new("stopped-closed");
+    let Some(far) = Dir::far("stopped-closed") else { return };
+    for n in 0..12 {
+        let at = d.join(format!("from/{n:02}"));
+        put(&at.join("small"), "a");
+        fs::write(at.join("big"), vec![1u8; 4 << 20]).unwrap();
+        fs::set_permissions(at, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    for work in [copy(&[d.join("from")], &far), mv(&[d.join("from")], &far)] {
+        let (o, _) = job_with(work, vec![], |c, e| {
+            if matches!(e, Event::Progress(p) if p.bytes > 16 << 20) {
+                c.stop()
+            }
+        });
+        assert!(o.stopped && all(&far).is_empty(), "{o:?} {:?}", all(&far));
+        assert_eq!(all(&d.join("from")).len(), 36);
+    }
+}
 #[test]
 fn a_pause_and_what_it_says_on_the_way() {
     let d = Dir::new("pause");
