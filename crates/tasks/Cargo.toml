@@ -17,4 +17,5 @@ path = "src/main.rs"
 [dependencies]
 smooth-kit.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 libc.workspace = true

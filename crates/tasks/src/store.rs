@@ -1,5 +1,15 @@
 //! Settings, rules and the history, kept with `kit::store`.
+mod history;
+mod rules;
+
+pub use history::{forget, history, remember, Past};
+pub use rules::{enforce, rules, set_rules, Rule};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+const FILE: &str = "tasks.toml";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -9,7 +19,6 @@ pub struct Settings {
     pub last_page: String,
     /// Milliseconds between readings; 0 stands still.
     pub every: u64,
-    pub on_top: bool,
     /// Goes to the tray instead of the dock when it is minimized or closed.
     pub tray: bool,
     pub ask_before_end: bool,
@@ -31,7 +40,6 @@ impl Default for Settings {
             start_page: String::new(),
             last_page: "processes".into(),
             every: 1000,
-            on_top: false,
             tray: false,
             ask_before_end: true,
             sections: true,
@@ -45,60 +53,111 @@ impl Default for Settings {
         }
     }
 }
-/// Main thread, as are the two below.
+impl Settings {
+    /// Somebody can have written anything into the file.
+    fn sound(mut self) -> Settings {
+        if self.every > 0 {
+            self.every = self.every.clamp(200, 60_000);
+        }
+        self
+    }
+}
+
+static NOW: Mutex<Option<Settings>> = Mutex::new(None);
+type Listener = Rc<dyn Fn(&Settings)>;
+thread_local! {
+    static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(vec![]) };
+}
+/// What a thread has left behind when it failed is still good: nothing here is changed by halves.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// On any thread.
 pub fn settings() -> Settings {
-    smooth_kit::store::load("tasks.toml")
+    lock(&NOW).get_or_insert_with(|| smooth_kit::store::load::<Settings>(FILE).sound()).clone()
 }
+/// Main thread, as is the one below.
 pub fn change(f: impl FnOnce(&mut Settings)) {
-    let mut s = settings();
-    f(&mut s);
-    smooth_kit::store::save("tasks.toml", &s);
+    let old = settings();
+    let mut new = old.clone();
+    f(&mut new);
+    let new = new.sound();
+    if new == old {
+        return;
+    }
+    smooth_kit::store::save(FILE, &new);
+    *lock(&NOW) = Some(new);
+    let all = LISTENERS.with_borrow(|l| l.clone());
+    // One of them can change something itself, and the others are to hear the last word.
+    all.iter().for_each(|f| f(&settings()));
 }
-pub fn on_change(_f: impl Fn(&Settings) + 'static) {}
+/// Called after each change, for as long as the program runs: what belongs to a window is to be held weakly.
+pub fn on_change(f: impl Fn(&Settings) + 'static) {
+    LISTENERS.with_borrow_mut(|l| l.push(Rc::new(f)));
+}
+/// Writes down what waits for the next time. It also happens by itself when the program ends in the ordinary way.
+pub fn flush() {
+    rules::flush();
+    history::flush();
+}
+fn flush_at_end() {
+    extern "C" fn end() {
+        // Nobody would hear of a panic here, and it must not get into C.
+        let _ = std::panic::catch_unwind(flush);
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        unsafe { libc::atexit(end) };
+    });
+}
 
-/// What is done about a program whenever it runs.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Rule {
-    /// The name of the program, in small letters.
-    pub program: String,
-    pub enabled: bool,
-    /// Only above this percentage of the processor, for so many seconds. 0 is always.
-    pub above: f32,
-    pub secs: u32,
-    pub nice: Option<i32>,
-    pub cores: Option<Vec<usize>>,
-    pub end: bool,
-    /// How often it did something.
-    pub hits: u32,
-}
-pub fn rules() -> Vec<Rule> {
-    vec![]
-}
-pub fn set_rules(_r: Vec<Rule>) {}
-/// Carries the rules out on a reading. On the thread that measures; says what it did.
-pub fn enforce(_s: &crate::data::Snapshot) -> Vec<String> {
-    vec![]
+/// For tests: a data folder of their own, whoever starts them.
+#[cfg(test)]
+pub(crate) fn own_home() -> std::path::PathBuf {
+    static ONCE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("sdu-store-{}", std::process::id()));
+        std::env::set_var("SMOOTH_HOME", &dir);
+        extern "C" fn end() {
+            let _ = std::fs::remove_dir_all(own_home());
+        }
+        unsafe { libc::atexit(end) };
+        dir
+    })
+    .clone()
 }
 
-/// One line of the history: what an app took on a day.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Past {
-    pub app: String,
-    pub name: String,
-    pub icon: Option<String>,
-    /// Seconds of processor time.
-    pub cpu: f64,
-    /// Bytes.
-    pub disk: u64,
-    pub net: u64,
-    /// The most memory it had.
-    pub mem: u64,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_change_is_kept_and_told() {
+        let file = own_home().join("apps").join(FILE);
+        let heard: Rc<Cell<(u32, u64)>> = Rc::default();
+        // The first one changes something itself.
+        on_change(|s| {
+            if s.every == 500 {
+                change(|s| s.every = 4000)
+            }
+        });
+        let h = heard.clone();
+        on_change(move |s| h.set((h.get().0 + 1, s.every)));
+        change(|s| (s.every, s.tray) = (500, true));
+        assert_eq!(heard.get().1, 4000, "the last word");
+        assert_eq!((settings().every, settings().tray), (4000, true));
+        let n = heard.get().0;
+        change(|s| s.every = 4000);
+        assert_eq!(heard.get().0, n, "nothing has changed");
+        assert_eq!(smooth_kit::store::load::<Settings>(FILE), settings());
+        change(|s| s.every = 1);
+        assert_eq!(settings().every, 200);
+        change(|s| s.every = 0);
+        assert_eq!(settings().every, 0, "stands still");
+        // One from another version: what is missing is as it is at first.
+        std::fs::write(file, "tray = true\nnew_one = 3\n").unwrap();
+        assert_eq!(smooth_kit::store::load::<Settings>(FILE), Settings { tray: true, ..Default::default() });
+    }
 }
-/// Adds a reading. Written to the disk every few minutes and at the end.
-pub fn remember(_s: &crate::data::Snapshot) {}
-/// The sums of the last days.
-pub fn history(_days: u32) -> Vec<Past> {
-    vec![]
-}
-pub fn forget() {}

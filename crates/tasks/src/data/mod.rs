@@ -1,8 +1,25 @@
 //! Measured once in a while on a thread of its own, and handed to the window as one `Snapshot` that nobody changes any more.
-use smooth_kit::async_channel::Receiver;
+mod apps;
+mod beside;
+mod cpu;
+mod disks;
+mod file;
+mod gpus;
+mod mem;
+mod nets;
+mod nvml;
+mod opens;
+mod procs;
+mod sockets;
+mod titles;
+
+pub use procs::started;
+
+use smooth_kit::async_channel::{Receiver, Sender};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 /// Points of a graph: one for each reading, a minute at the usual speed.
 pub const CAP: usize = 60;
@@ -48,11 +65,15 @@ pub struct Proc {
     pub virt: u64,
     /// Bytes in a second, read and written. `None`: this one may not be looked at.
     pub disk: Option<f64>,
+    /// The same for the network, as far as the kernel counts it: `None` also for those that use UDP right now.
     pub net: Option<f64>,
+    /// Percent of the part of a card that is busiest with it.
     pub gpu: Option<f32>,
     /// The app it belongs to, from its cgroup or its desktop file: `org.mozilla.firefox`. Processes of one app are one row.
     pub app: Option<String>,
     pub app_name: Option<String>,
+    /// Menus show that app: a program with windows, no helper.
+    pub shown: bool,
     /// An icon name of the theme, or a path.
     pub icon: Option<String>,
     /// A title of one of its windows, if it has any.
@@ -80,6 +101,7 @@ pub struct Cpu {
     pub load: f32,
     pub kernel: f32,
     pub temp: Option<f32>,
+    /// Of the whole chip, with the graphics if they are in there.
     pub watts: Option<f32>,
     pub processes: u32,
     pub threads_all: u32,
@@ -115,6 +137,7 @@ pub struct Mem {
     pub speed: u32,
     pub slots: (u32, u32),
     pub form: String,
+    /// Percent of `total`.
     pub s_used: Series,
 }
 #[derive(Clone, Debug, Default)]
@@ -139,6 +162,7 @@ pub struct Disk {
     pub response: f32,
     pub temp: Option<f32>,
     pub s_active: Series,
+    /// Bytes in a second.
     pub s_read: Series,
     pub s_write: Series,
 }
@@ -163,6 +187,7 @@ pub struct Nic {
     pub up: f64,
     pub down_all: u64,
     pub up_all: u64,
+    /// Bytes in a second.
     pub s_down: Series,
     pub s_up: Series,
 }
@@ -176,6 +201,7 @@ pub struct Gpu {
     pub load: f32,
     /// Its parts, such as `3D`, `Copy`, `Video decode`, each with its own graph.
     pub engines: Vec<(String, f32, Series)>,
+    /// Its own memory, and what it may take from that of the computer.
     pub mem_used: u64,
     pub mem_total: u64,
     pub shared_used: u64,
@@ -183,8 +209,10 @@ pub struct Gpu {
     pub temp: Option<f32>,
     pub watts: Option<f32>,
     pub mhz: u32,
+    /// The slot, `0000:c4:00.0`.
     pub location: String,
     pub s_load: Series,
+    /// Percent of its own memory, or of the shared one if it has none.
     pub s_mem: Series,
 }
 /// Each reading, with the graphs so far.
@@ -195,6 +223,8 @@ pub struct Snapshot {
     /// Seconds since the one before.
     pub secs: f32,
     pub procs: Vec<Proc>,
+    /// The titles are known: a process without one has no window.
+    pub titles: bool,
     pub cpu: Cpu,
     pub mem: Mem,
     pub disks: Vec<Disk>,
@@ -205,18 +235,181 @@ pub struct Snapshot {
 /// Measures until it is dropped.
 pub struct Meter {
     pub snapshots: Receiver<Arc<Snapshot>>,
+    tell: mpsc::Sender<Tell>,
 }
+enum Tell {
+    Every(u64),
+    Now,
+    Resting(bool),
+}
+/// Between two readings while nobody looks, at least.
+const REST: Duration = Duration::from_secs(5);
+
 impl Meter {
     /// One at once, one half a second later so that there are speeds, and then one each `every` milliseconds.
-    pub fn start(_every: u64) -> Meter {
-        let (tx, snapshots) = smooth_kit::async_channel::unbounded();
-        let _ = tx.try_send(Arc::default());
-        Meter { snapshots }
+    pub fn start(every: u64) -> Meter {
+        // A window that is busy gets the newest ones later, not all of them.
+        let (to, snapshots) = smooth_kit::async_channel::bounded(3);
+        let (tell, told) = mpsc::channel();
+        let run = move || measure(every, &to, &told);
+        if let Err(e) = std::thread::Builder::new().name("meter".into()).spawn(run) {
+            eprintln!("cannot measure: {e}");
+        }
+        Meter { snapshots, tell }
     }
     /// 0 stands still.
-    pub fn set_every(&self, _ms: u64) {}
+    pub fn set_every(&self, ms: u64) {
+        let _ = self.tell.send(Tell::Every(ms));
+    }
     /// Now, whatever the time.
-    pub fn now(&self) {}
+    pub fn now(&self) {
+        let _ = self.tell.send(Tell::Now);
+    }
     /// Nobody looks at the window: only what the history and the tray need is measured.
-    pub fn set_resting(&self, _on: bool) {}
+    pub fn set_resting(&self, on: bool) {
+        let _ = self.tell.send(Tell::Resting(on));
+    }
+}
+
+fn measure(mut every: u64, to: &Sender<Arc<Snapshot>>, told: &mpsc::Receiver<Tell>) {
+    let mut all = Sources::new();
+    let (mut resting, mut asked) = (false, false);
+    let mut last = Instant::now();
+    let mut next = Some(last);
+    loop {
+        let wait = next.map(|t| t.saturating_duration_since(Instant::now()));
+        let word = match wait {
+            Some(w) => told.recv_timeout(w),
+            None => told.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        let pace = |every: u64, resting: bool| (every > 0).then(|| if resting { REST.max(Duration::from_millis(every)) } else { Duration::from_millis(every) });
+        match word {
+            Ok(Tell::Every(ms)) => {
+                every = ms;
+                next = pace(every, resting).map(|p| last + p);
+            }
+            Ok(Tell::Resting(on)) => {
+                resting = on;
+                next = pace(every, resting).map(|p| last + p);
+            }
+            Ok(Tell::Now) => (asked, next) = (true, Some(Instant::now())),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                last = Instant::now();
+                let s = all.read(resting, std::mem::take(&mut asked));
+                let first = s.number == 1;
+                if to.force_send(Arc::new(s)).is_err() {
+                    return;
+                }
+                next = if first { Some(last + Duration::from_millis(500)) } else { pace(every, resting).map(|p| last + p) };
+            }
+        }
+    }
+}
+
+/// Where the numbers come from, with what each has to remember.
+struct Sources {
+    number: u64,
+    last: Instant,
+    /// When the slow things were asked last.
+    slow: Option<Instant>,
+    buf: Vec<u8>,
+    procs: procs::Reader,
+    cpu: cpu::Reader,
+    mem: mem::Reader,
+    disks: disks::Reader,
+    nets: nets::Reader,
+    opens: opens::Reader,
+    sockets: sockets::Reader,
+    gpus: gpus::Reader,
+    titles: titles::Reader,
+}
+impl Sources {
+    fn new() -> Sources {
+        let cpu = cpu::Reader::new();
+        Sources {
+            number: 0,
+            last: Instant::now(),
+            slow: None,
+            buf: vec![],
+            procs: procs::Reader::new(cpu.threads()),
+            cpu,
+            mem: mem::Reader::new(),
+            disks: disks::Reader::new(),
+            nets: nets::Reader::new(),
+            opens: opens::Reader::default(),
+            sockets: sockets::Reader::new(),
+            gpus: gpus::Reader::new(),
+            titles: titles::Reader::new(),
+        }
+    }
+    /// `asked`: somebody has done something and wants to see it.
+    fn read(&mut self, resting: bool, asked: bool) -> Snapshot {
+        self.number += 1;
+        let first = self.number == 1;
+        let now = Instant::now();
+        let secs = if first { 0.0 } else { (now - self.last).as_secs_f64() };
+        self.last = now;
+        let slow = !resting && self.slow.is_none_or(|t| now - t >= Duration::from_secs(3));
+        if slow {
+            self.slow = Some(now);
+        }
+        let mut s = Snapshot { number: self.number, secs: secs as f32, ..Default::default() };
+        // Right after one another, so that the processes add up to the load of the processor.
+        s.cpu = self.cpu.read(&mut self.buf, secs, first, slow);
+        s.procs = self.procs.read(&mut self.buf, secs, resting, asked);
+        s.cpu.processes = s.procs.len() as u32;
+        s.mem = self.mem.read(&mut self.buf, first);
+        s.disks = self.disks.read(&mut self.buf, secs, resting);
+        s.nics = self.nets.read(&mut self.buf, secs, resting);
+        if !resting {
+            // The kernel goes through a big table for this, however few connections there are.
+            let traffic = if slow { self.sockets.read(&mut self.buf) } else { None };
+            self.opens.look(&s.procs, traffic.as_ref());
+            self.opens.share(&mut s.procs, traffic.as_ref());
+            let mut work = self.opens.cards(&mut self.buf, secs);
+            s.gpus = self.gpus.read(&mut work, secs, slow, s.mem.total);
+            for p in &mut s.procs {
+                p.gpu = work.procs.get(&p.pid).copied().or(p.disk.map(|_| 0.0));
+            }
+            s.cpu.watts = s.cpu.watts.or(self.gpus.chip());
+            s.titles = self.titles.read(&mut s.procs);
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn next(m: &Meter) -> Arc<Snapshot> {
+        m.snapshots.recv_blocking().unwrap()
+    }
+    #[test]
+    fn graphs_have_an_end() {
+        let mut q = Series::new();
+        (0..CAP + 30).for_each(|i| push(&mut q, i as f32));
+        assert_eq!((q.len(), q[0]), (CAP, 30.0));
+    }
+    #[test]
+    fn readings_come_by_themselves_and_when_asked() {
+        let m = Meter::start(0);
+        let (a, b) = (next(&m), next(&m));
+        assert_eq!((a.number, a.cpu.s_load.len(), b.number, b.cpu.s_load.len()), (1, 0, 2, 1));
+        assert!(b.cpu.threads > 0 && !b.cpu.name.is_empty() && b.cpu.each.len() == b.cpu.threads as usize);
+        assert!(b.mem.total > b.mem.used && b.mem.used > 0);
+        assert!(b.procs.iter().any(|p| p.pid == std::process::id()) && b.procs.iter().all(|p| (0.0..=100.0).contains(&p.cpu)));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(m.snapshots.is_empty(), "it stands still");
+        m.now();
+        assert_eq!(next(&m).number, 3);
+        m.set_every(100);
+        assert_eq!((next(&m).number, next(&m).number), (4, 5));
+        m.set_resting(true);
+        std::thread::sleep(Duration::from_millis(300));
+        while m.snapshots.try_recv().is_ok() {}
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(m.snapshots.is_empty(), "nobody looks");
+    }
 }
