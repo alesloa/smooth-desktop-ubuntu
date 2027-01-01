@@ -375,6 +375,7 @@ Remember what I copy = Mémoriser ce que je copie
 Passwords from password managers are always skipped = Les mots de passe des gestionnaires sont toujours ignorés
 What goes online = Ce qui accède au réseau
 GitHub is asked for new versions, unless you switch that off. The rest only if you switch it on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser. = GitHub est interrogé pour les mises à jour, sauf si vous le désactivez. Le reste uniquement sur activation : météo (Open-Meteo), calendriers ajoutés, profil public GitHub. Les recherches s'ouvrent dans votre navigateur.
+The cover of a song is loaded from the address its player names. AI limits are also read from the addresses you add. = La pochette d'un morceau est chargée depuis l'adresse indiquée par le lecteur. Les limites IA sont aussi lues aux adresses que vous ajoutez.
 Your data = Vos données
 Open folder = Ouvrir le dossier
 Version = Version

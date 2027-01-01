@@ -144,6 +144,7 @@ No telemetry and no account. It talks to the network only for this:
 | Weather | what you type to find your town, then its coordinates, to [Open-Meteo](https://open-meteo.com), once you switch it on |
 | GitHub activity | your public contributions page, once you enter a user name |
 | Calendars | the `.ics` addresses you add |
+| Covers of songs | the picture at the address the player names, such as one of Spotify |
 | AI plan limits | files that other programs keep on your computer, and the `https://` addresses you add, if any |
 
 The clipboard list is a folder on your computer and nothing else. It can be switched off, and leaves out what password managers mark as private.
