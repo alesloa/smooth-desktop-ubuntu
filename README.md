@@ -42,7 +42,8 @@ services of systemd, and rules that a program keeps after a restart.
 
 Colours follow the wallpaper. There is a dark and a light theme, keyboard control everywhere, and no movement when Ubuntu is told to show no animations.
 **16 languages:** English, Čeština, Deutsch, Español, Français, Italiano, Magyar, Polski, Português, Tiếng Việt, Türkçe, Русский, 日本語, 简体中文, 繁體中文, 한국어.
-The explorer is complete in English, Deutsch, Español, Français, Polski and Русский. In the other languages a part of it is still in English.
+The explorer and the task manager are translated into Deutsch, Español, Français, Polski and Русский. In the other languages a part of them is still in
+English: a small one in 日本語 and 简体中文, and most or all of it in Čeština, Italiano, Magyar, Tiếng Việt and 한국어.
 
 <details>
 <summary><b>All keys</b></summary>
@@ -60,6 +61,8 @@ The explorer is complete in English, Deutsch, Español, Français, Polski and Р
 | <kbd>Super</kbd>+<kbd>B</kbd> | the icons other programs keep in the background, with the arrows |
 | <kbd>Super</kbd>+<kbd>V</kbd> | what you copied; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> copies it without pasting, <kbd>Ctrl</kbd>+<kbd>P</kbd> keeps it |
 | <kbd>Alt</kbd>+<kbd>Tab</kbd> | windows |
+| middle click on an app | a new window, or close it: *Settings → Bar → Apps* |
+| <kbd>Shift</kbd>+right click on a background icon | pin it, unpin it or end its program |
 | drag a window's preview | move the window there, also to another screen; <kbd>Esc</kbd> puts it back |
 
 Each of these can be handed back to GNOME in the settings.
@@ -157,7 +160,9 @@ The clipboard list is a folder on your computer and nothing else. It can be swit
 - Where the original asks Windows, this one asks Ubuntu: systemd for services, the autostart folder for startup, the trash and bookmarks that
   Ubuntu's own file manager uses, too.
 - There is no *Permanent mode*. It replaces a part of Windows that Ubuntu does not have.
-- Workspaces, the overview, screenshots and the colour picker stay with GNOME.
+- Workspaces, the overview and the tool for screenshots stay with GNOME, and so do swipes on the touchpad.
+- The desktop itself stays with Ubuntu, with its icons and its menu.
+- Not here yet: coloured labels for files, striped rows, check boxes on files, *Share*, web pages shown as pages in the quick look, and a version for ARM64.
 - The typeface is Selawik and the icons are Fluent UI System Icons, because those of Windows may not be given away.
 
 ## Who made it
