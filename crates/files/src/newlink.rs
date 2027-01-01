@@ -33,6 +33,11 @@ fn plan(target: &str, args: &str, name: &str, program: impl Fn(&Path) -> Option<
     if !runs || args.is_empty() {
         return Some(Plan::Link { name: if name.is_empty() { own() } else { name.into() }, to: path });
     }
+    // With a quote that has no end, as in `it's`, nothing could be started: then the words are taken as they are.
+    let args = match glib::shell_parse_argv(args) {
+        Ok(_) => args.to_string(),
+        Err(_) => args.split_whitespace().map(|w| glib::shell_quote(w).to_string_lossy().into_owned()).collect::<Vec<_>>().join(" "),
+    };
     // `%` stands for files there.
     let line = format!("{} {args}", glib::shell_quote(&path).to_string_lossy()).replace('%', "%%");
     let dir = path.parent().unwrap_or(Path::new("/")).to_string_lossy();
@@ -231,6 +236,10 @@ mod tests {
         let Some(Plan::Starter { name, text }) = of("/opt/tool", "--say '50%'", "My tool") else { panic!() };
         assert_eq!(name, "My tool.desktop");
         assert!(text.contains("Exec='/opt/tool' --say '50%%'") && text.contains("Path=/opt") && text.contains("Type=Application"), "{text}");
+        let Some(Plan::Starter { text, .. }) = of("/opt/tool", "--say it's", "") else { panic!() };
+        let f = glib::KeyFile::new();
+        f.load_from_data(&text, glib::KeyFileFlags::NONE).unwrap();
+        assert_eq!(glib::shell_parse_argv(f.string("Desktop Entry", "Exec").unwrap()).unwrap(), ["/opt/tool", "--say", "it's"]);
         let Some(Plan::Starter { name, text }) = of("https://example.org/a?b=c", "", "") else { panic!() };
         assert_eq!(name, "example.org.desktop");
         assert!(text.contains("Type=Link") && text.contains("URL=https://example.org/a?b=c"), "{text}");
