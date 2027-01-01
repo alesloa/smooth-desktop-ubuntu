@@ -218,7 +218,7 @@ impl Half {
         if let Some(p) = tab.page.take() {
             tab.root.remove(&p);
         }
-        tab.count.set(Count::default());
+        tab.count.set(Count { busy: true, ..Count::default() });
         if let Some(p) = at.folder() {
             smooth_fs::places::used(p);
         }
@@ -274,12 +274,7 @@ impl Half {
         let Some(tab) = self.tab() else { return };
         let at = tab.place();
         let c = tab.count.get();
-        let text = match (tab.files().is_some(), c.chosen, c.bytes) {
-            (false, ..) => String::new(),
-            (_, 0, _) => names::items(c.all),
-            (_, n, 0) => format!("{}  ·  {}", names::items(c.all), names::selected(&n.to_string())),
-            (_, n, b) => format!("{}  ·  {}  ·  {}", names::items(c.all), names::selected(&n.to_string()), fmt::size(b)),
-        };
+        let text = tab.files().map(|_| foot(c)).unwrap_or_default();
         if self.status.text() != text {
             self.status.set_text(&text);
         }
@@ -320,4 +315,27 @@ pub fn line() -> gtk::Box {
 /// Reading what somebody typed can wait for a disk.
 pub async fn goal(text: String, base: PathBuf) -> super::trail::Goal {
     task::background(move || super::trail::goal(&text, &base)).await.unwrap_or(super::trail::Goal::Nothing)
+}
+
+/// How many there are, and what is chosen. While nothing has come yet, nobody knows that there is nothing.
+fn foot(c: Count) -> String {
+    match (c.chosen, c.bytes) {
+        _ if c.busy && c.all == 0 => String::new(),
+        (0, _) => names::items(c.all),
+        (n, 0) => format!("{}  ·  {}", names::items(c.all), names::selected(&n.to_string())),
+        (n, b) => format!("{}  ·  {}  ·  {}", names::items(c.all), names::selected(&n.to_string()), fmt::size(b)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{foot, Count};
+
+    #[test]
+    fn a_folder_that_is_still_read_does_not_say_it_is_empty() {
+        let of = |all, busy| foot(Count { all, busy, ..Count::default() });
+        assert_eq!((of(0, true), of(0, false)), (String::new(), "0 items".into()));
+        // The first ones are there, and more are on their way.
+        assert_eq!(of(7, true), "7 items");
+    }
 }

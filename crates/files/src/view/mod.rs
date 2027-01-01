@@ -908,20 +908,22 @@ impl Inner {
         }
         self.awaited.replace((rest, until, first && !any));
     }
-    /// The window hears of it once, when everything that happens now has happened.
+    /// The window hears of it once, when everything that happens now has happened, and before it is painted: a slow screen
+    /// that fades in the files has no time left after that.
     fn tell(&self) {
         if self.told.replace(true) {
             return;
         }
         let me = self.me.clone();
-        glib::idle_add_local_once(move || {
-            let Some(me) = me.upgrade() else { return };
+        glib::source::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+            let Some(me) = me.upgrade() else { return glib::ControlFlow::Break };
             me.told.set(false);
             let taken = me.taken();
             let bytes = taken.iter().map(|i| if i.e.folder { me.sizes.borrow().get(&i.id).copied().flatten().unwrap_or(0) } else { i.e.size }).sum();
             let n = Count { all: me.shown.borrow().count, chosen: taken.len(), bytes, busy: matches!(me.state.get(), State::Quiet | State::Reading) };
             let all = me.count.borrow().clone();
             all.iter().for_each(|f| f(n));
+            glib::ControlFlow::Break
         });
     }
 }
