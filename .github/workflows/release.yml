@@ -31,7 +31,7 @@ jobs:
       - run: cargo build --release --locked -p smooth-shell -p smooth-files -p smooth-tasks
       - name: It says what it should
         run: test "$(target/release/smooth --version)" = "Smooth ${TAG#v}"
-      - run: mkdir out && for p in smooth smooth-files smooth-tasks; do cp target/release/$p out/$p-x86_64-linux; done && cp notes.md out && cd out && sha256sum smooth*-x86_64-linux > SHA256SUMS.txt
+      - run: mkdir out && for p in smooth smooth-files smooth-tasks; do cp target/release/$p out/$p-x86_64-linux; done && cp notes.md out && dev/licences.py > out/LICENCES.txt && cd out && sha256sum smooth*-x86_64-linux > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: release
@@ -64,4 +64,4 @@ jobs:
         with:
           subject-path: out/smooth*-x86_64-linux
       # Running copies look for files of these names, and compare them with the sums GitHub keeps.
-      - run: gh release create "$TAG" out/smooth*-x86_64-linux out/SHA256SUMS.txt --verify-tag --title "Smooth ${TAG#v}" --notes-file out/notes.md
+      - run: gh release create "$TAG" out/smooth*-x86_64-linux out/SHA256SUMS.txt out/LICENCES.txt --verify-tag --title "Smooth ${TAG#v}" --notes-file out/notes.md

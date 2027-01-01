@@ -31,7 +31,8 @@ cutter.populate(unicodes=[c for _, c, _ in icons])
 cutter.subset(font)
 names = font["name"]
 names.names = []
-for i, text in ((1, "Smooth App Icons"), (2, "Regular"), (4, "Smooth App Icons"), (6, "SmoothAppIcons")):
+whose = "Copyright (c) 2020 Microsoft Corporation. A subset of Fluent UI System Icons, MIT License."
+for i, text in ((0, whose), (1, "Smooth App Icons"), (2, "Regular"), (4, "Smooth App Icons"), (6, "SmoothAppIcons")):
     names.setName(text, i, 3, 1, 0x409)
 font.save(root / "crates/kit/fonts/app-icons.ttf")
 icons.sort()

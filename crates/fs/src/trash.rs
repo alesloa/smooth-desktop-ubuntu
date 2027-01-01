@@ -1,4 +1,4 @@
-//! The trash of the desktop, on all drives, as <https://specifications.freedesktop.org/trash-spec/latest/> has it.
+//! The trash of the desktop, on all drives, as <https://specifications.freedesktop.org/trash/latest/> has it.
 use crate::{drives, Cancel, Entry};
 use smooth_kit::glib;
 use std::ffi::OsStr;

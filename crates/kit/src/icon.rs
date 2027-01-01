@@ -52,4 +52,9 @@ mod tests {
         assert!(SIGNS.windows(2).all(|w| w[0].0 < w[1].0), "in order");
         assert_ne!(sign("folder"), sign("delete"));
     }
+    #[test]
+    fn the_font_says_whose_it_is() {
+        let whose: Vec<u8> = "Microsoft Corporation. A subset of Fluent UI System Icons, MIT License.".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert!(include_bytes!("../fonts/app-icons.ttf").windows(whose.len()).any(|w| w == whose));
+    }
 }

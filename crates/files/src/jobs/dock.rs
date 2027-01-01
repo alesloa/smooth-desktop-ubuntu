@@ -1,4 +1,4 @@
-//! How far the work is, on the icon in the dock: <https://wiki.ubuntu.com/Unity/LauncherAPI>.
+//! How far the work is, on the icon in the dock: <https://web.archive.org/web/2024/https://wiki.ubuntu.com/Unity/LauncherAPI>.
 use smooth_kit::gio::prelude::*;
 use smooth_kit::glib::{Variant, VariantDict};
 use smooth_kit::gtk;

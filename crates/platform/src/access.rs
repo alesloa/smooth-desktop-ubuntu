@@ -580,7 +580,7 @@ impl Me {
             "GetMDIZOrder" => (0i16,).to_variant(),
             "GetAlpha" => (1f64,).to_variant(),
             "GrabFocus" => {
-                let to = if let Spot::Node(w, n) = s { Some((w.id, n.id, Ask::Focus)).filter(|_| n.kind != Kind::Group) } else { None };
+                let to = if let Spot::Node(w, n) = s { (n.kind != Kind::Group).then_some((w.id, n.id, Ask::Focus)) } else { None };
                 *asked = to;
                 (asked.is_some(),).to_variant()
             }

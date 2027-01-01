@@ -209,7 +209,7 @@ reaches it), whether the pointer called it back, whether something of it is open
 - The space between an island and the edge belongs to the island. The pointer that called the bar is right there, so it already points at something,
   and the edge is easy to hit.
 - To notice windows that come close, Smooth listens to the end of every move. On the way it hears of a dragged window only if it asked to, and at
-  most every 50 ms.
+  most every 30 ms.
 
 ## Moving windows
 
@@ -269,23 +269,25 @@ app counts as gone when its entry is, and only then do its pins go.
 `shell/update.rs` does it, `core/release.rs` reads what GitHub says. Smooth looks for a new version 40 seconds after it starts and every six hours, and tells about each
 version once. It never installs anything by itself.
 
-A release counts if it is neither a draft nor a preview, its number is higher, and it has a file `smooth-x86_64-linux` in the repository named in
-`core/release.rs`, with a SHA-256 sum. The sum is the one GitHub works out for every uploaded file, and nothing is run before it matches. It guards against a broken download, not
+A release counts if it is neither a draft nor a preview, its number is higher, and it has all three programs, `smooth-x86_64-linux`, `smooth-files-x86_64-linux`
+and `smooth-tasks-x86_64-linux`, in the repository named in `core/release.rs`, each with a SHA-256 sum. The sum is the one GitHub works out for every uploaded file, and nothing is run before it matches. It guards against a broken download, not
 against somebody who can publish releases here; that would take a signature.
 
 A running program cannot be overwritten, but it can be renamed. So:
 
-1. The download goes next to the program as `smooth.new`, and has to answer `--version` with `Smooth x.y.z`, the version it was announced as.
-   A file for another processor fails here, while nothing has changed yet.
-2. The program is renamed to `smooth.old`, the new one to `smooth`.
+1. The downloads go next to the programs as `smooth.new`, `smooth-files.new` and `smooth-tasks.new`. The first has to answer
+   `--version` with `Smooth x.y.z`, the version it was announced as, and the others have to start. A file for another processor fails here, while nothing
+   has changed yet.
+2. Each program is renamed to `….old`, and the new one takes its name. The bar is the first. If the computer goes off in between, the next start sees
+   how far it got and finishes it or takes it back (`repair`).
 3. `smooth.old --handover` waits for the running copy to end, starts the new one and watches it for 20 seconds. If it ends badly or has no
    windows by then, the names are changed back, the old version starts, and says what happened.
-4. The new copy deletes `smooth.old` once that is over.
+4. The new copy deletes the old ones once that is over.
 
 The extension is inside the program and is written out with it. GNOME Shell keeps the one it has loaded until the next login. Each knows a sum of
 its files, so the program notices when it talks to an older one, and asks the user to log out and in again.
 
-So two things have to stay as they are, because older versions rely on them: the name of the file in a release, and the answer to `--version`.
+So two things have to stay as they are, because older versions rely on them: the names of the files in a release, and the answer to `--version`.
 
 GitHub answers “not found” for a repository that is not public. In that case Smooth asks `gh`, GitHub's own command line tool, if it is installed;
 it signs in by itself, and Smooth never sees a token.
@@ -301,7 +303,11 @@ In `~/.local/share/smooth` (or the folder in `SMOOTH_HOME`):
 | `stash` | the pictures that were copied |
 | `timer.json` | there only during an update: the timer that was running |
 | `update.json` | which version ran last, and which one you have been told about |
-| `claude.json` | the last plan limits Claude Code reported |
+| `claude.json`, `claude-line.txt` | the last plan limits Claude Code reported, and the status line it had before Smooth |
+| `before.json` | what opened folders before Smooth |
+| `files.toml`, `files-….toml` | the explorer: its settings, tabs, side pane, and how each folder is shown |
+| `tasks.toml`, `tasks-….toml`, `history` | the task manager: its settings, tables and rules, and the app history, a file for each day |
+| `window-….toml` | how large the windows of both were |
 | `crash.txt` | the last panic, if there was one; it is not sent anywhere |
 
 Every file is written next to the old one and then swapped in, so a power cut leaves either the old or the new version.
@@ -310,10 +316,13 @@ What `--install` writes elsewhere, and `--uninstall` takes away again:
 
 | | |
 |---|---|
-| `~/.local/bin/smooth` | the program |
+| `~/.local/bin/smooth`, `smooth-files`, `smooth-tasks` | the programs |
 | `~/.local/share/gnome-shell/extensions/smooth@alesloa.github.io` | the extension |
-| `~/.local/share/applications/smooth.desktop`, `~/.local/share/icons/hicolor` | the entry in the list of apps, and its icon |
+| `~/.local/share/applications`, `~/.local/share/icons/hicolor` | their entries in the list of apps, and their icons |
 | `~/.config/autostart/smooth.desktop` | starting with Ubuntu |
+
+Two more are changed while Smooth runs and opens folders, and put back when it ends: the line for folders in `~/.config/mimeapps.list`, and
+`~/.local/share/dbus-1/services/org.freedesktop.FileManager1.service`.
 
 ## Trying things
 
@@ -331,6 +340,6 @@ What `--install` writes elsewhere, and `--uninstall` takes away again:
 
 ## Left out on purpose
 
-- An assistant to chat with: not before 1.0. It needs keys, a renderer for answers, and a good reason to be in a shell.
+- An assistant to chat with: it needs keys, a renderer for answers, and a good reason to be in a shell.
 - Updates that install themselves: a shell should not restart in the middle of something.
 - Replacing the overview and the workspaces: the original leaves Win+Tab and virtual desktops to Windows, so these stay with GNOME.

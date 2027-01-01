@@ -65,6 +65,7 @@ are placed in pixels from the corner of the window; the scene hangs its root in 
 | `win.place {id, x, y, w, h}`, `win.visible {id, on}`, `win.raise id`, `win.destroy id` | |
 | `win.region {id, boxes}` | where it takes the pointer: `[left, top, right, bottom, radius]` from its corner |
 | `win.focus id` | takes the keys; `true` unless a dialog of the system has them |
+| `win.focused` | the number of the one that has the keys, or 0 |
 | `win.give_back` | if a window of ours has the keys, the one in front gets them |
 | `win.capture id` or `null` | the pointer stays with a window from press to release anyway; this takes it again or lets go |
 | `win.cursor true` or `false` | the text cursor, or the arrow |

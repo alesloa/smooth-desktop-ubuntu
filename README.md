@@ -42,7 +42,8 @@ services of systemd, and rules that a program keeps after a restart.
 
 Colours follow the wallpaper. There is a dark and a light theme, keyboard control everywhere, and no movement when Ubuntu is told to show no animations.
 **16 languages:** English, Čeština, Deutsch, Español, Français, Italiano, Magyar, Polski, Português, Tiếng Việt, Türkçe, Русский, 日本語, 简体中文, 繁體中文, 한국어.
-The explorer is complete in English, Deutsch, Español, Français, Polski and Русский. In the other languages a part of it is still in English.
+The explorer and the task manager are translated into Deutsch, Español, Français, Polski and Русский. In the other languages a part of them is still in
+English: a small one in 日本語 and 简体中文, and most or all of it in Čeština, Italiano, Magyar, Tiếng Việt and 한국어.
 
 <details>
 <summary><b>All keys</b></summary>
@@ -60,6 +61,8 @@ The explorer is complete in English, Deutsch, Español, Français, Polski and Р
 | <kbd>Super</kbd>+<kbd>B</kbd> | the icons other programs keep in the background, with the arrows |
 | <kbd>Super</kbd>+<kbd>V</kbd> | what you copied; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> copies it without pasting, <kbd>Ctrl</kbd>+<kbd>P</kbd> keeps it |
 | <kbd>Alt</kbd>+<kbd>Tab</kbd> | windows |
+| middle click on an app | a new window, or close it: *Settings → Bar → Apps* |
+| <kbd>Shift</kbd>+right click on a background icon | pin it, unpin it or end its program |
 | drag a window's preview | move the window there, also to another screen; <kbd>Esc</kbd> puts it back |
 
 Each of these can be handed back to GNOME in the settings.
@@ -87,15 +90,18 @@ Each of these can be handed back to GNOME in the settings.
 
 ## Getting it
 
-You need **Ubuntu 26.04 with GNOME 50** on x64, and [Rust](https://rustup.rs) 1.92 or newer. Build it with this:
+You need **Ubuntu 26.04 with GNOME 50** on x64. Build it with this:
 
 ```sh
+sudo apt install git cargo
 git clone https://github.com/alesloa/smooth-desktop-ubuntu
 cd smooth-desktop-ubuntu
 xargs -a dev/packages sudo apt install
 cargo build --release
 target/release/smooth --install
 ```
+
+Rust from [rustup](https://rustup.rs) does as well, from version 1.92 on. Put `build-essential` in the place of `cargo` then.
 
 Then **log out and in once**. GNOME looks for new extensions only when you log in. After that, Smooth starts by itself.
 
@@ -115,7 +121,7 @@ Everything is in your home folder: the programs in `~/.local/bin`, the extension
 These packages are worth having. Everything works without them, only with less to see:
 
 ```sh
-sudo apt install libgtk-4-media-gstreamer gstreamer1.0-plugins-good ffmpegthumbnailer poppler-utils 7zip libheif-plugin-libde265
+sudo apt install gstreamer1.0-plugins-good ffmpegthumbnailer poppler-utils 7zip libheif-plugin-libde265
 ```
 
 They are for films and music in the quick look, thumbnails of films and PDF files, more kinds of archives, and photos from iPhones.
@@ -141,6 +147,7 @@ No telemetry and no account. It talks to the network only for this:
 | Weather | what you type to find your town, then its coordinates, to [Open-Meteo](https://open-meteo.com), once you switch it on |
 | GitHub activity | your public contributions page, once you enter a user name |
 | Calendars | the `.ics` addresses you add |
+| Covers of songs | the picture at the address the player names, such as one of Spotify |
 | AI plan limits | files that other programs keep on your computer, and the `https://` addresses you add, if any |
 
 The clipboard list is a folder on your computer and nothing else. It can be switched off, and leaves out what password managers mark as private.
@@ -153,14 +160,16 @@ The clipboard list is a folder on your computer and nothing else. It can be swit
 - Where the original asks Windows, this one asks Ubuntu: systemd for services, the autostart folder for startup, the trash and bookmarks that
   Ubuntu's own file manager uses, too.
 - There is no *Permanent mode*. It replaces a part of Windows that Ubuntu does not have.
-- Workspaces, the overview, screenshots and the colour picker stay with GNOME.
+- Workspaces, the overview and the tool for screenshots stay with GNOME, and so do swipes on the touchpad.
+- The desktop itself stays with Ubuntu, with its icons and its menu.
+- Not here yet: coloured labels for files, striped rows, check boxes on files, *Share*, web pages shown as pages in the quick look, and a version for ARM64.
 - The typeface is Selawik and the icons are Fluent UI System Icons, because those of Windows may not be given away.
 
 ## Who made it
 
 **[Smooth Desktop](https://github.com/laroping/smooth-desktop)** is the original, by **[laroping](https://github.com/laroping)**, with
-[AugustoOM](https://github.com/AugustoOM), [thexjacob](https://github.com/thexjacob), [virat2010](https://github.com/virat2010),
-[r1verie](https://github.com/r1verie), [lukasz26671](https://github.com/lukasz26671) and everybody who reported what was wrong. This project follows its version 1.0.13.
+[AugustoOM](https://github.com/AugustoOM), [thexjacob](https://github.com/thexjacob), [vrobot-2](https://github.com/vrobot-2),
+[r1verie](https://github.com/r1verie), [lukasz26671](https://github.com/lukasz26671), [PSYRJT](https://github.com/PSYRJT) and everybody who reported what was wrong. This project follows its version 1.0.13.
 
 It is built on the work of others, and so is this:
 
@@ -168,7 +177,7 @@ It is built on the work of others, and so is this:
 |---|---|
 | [Smooth](https://github.com/fursonek/smooth) by [fursonek](https://github.com/fursonek) and its contributors | the bar, Start and the panels |
 | [WinRust](https://github.com/HuhDept/WinRust) by Lemxy | the explorer and the task manager that Smooth Desktop has |
-| [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) and [Selawik](https://github.com/microsoft/Selawik) by Microsoft | icons and typeface |
+| [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons), [Fluent Emoji](https://github.com/microsoft/fluentui-emoji) and [Selawik](https://github.com/microsoft/Selawik) by Microsoft | icons, the signs of the weather, and typeface |
 | [Open-Meteo](https://open-meteo.com) | the weather, CC BY 4.0 |
 
 The version for Ubuntu is by [alesloa](https://github.com/alesloa). If you like the desktop, give [the original](https://github.com/laroping/smooth-desktop) a star.
