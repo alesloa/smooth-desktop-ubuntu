@@ -87,8 +87,16 @@ fn reorder(all: &mut Vec<Label>, from: usize, gap: usize) {
 
 /// An error: the file is there but cannot be read now, so it must not be replaced.
 fn read() -> io::Result<Vec<Label>> {
-    match std::fs::read_to_string(store::dir().join(FILE)) {
-        Ok(text) => Ok(parse(&text)),
+    let file = store::dir().join(FILE);
+    match std::fs::read(&file) {
+        Ok(bytes) => {
+            // A line that is no text says nothing about the others. The next change writes the file anew, so it is kept as `.bad`.
+            let good: Vec<&str> = bytes.split(|b| *b == b'\n').filter_map(|l| std::str::from_utf8(l).ok()).collect();
+            if std::str::from_utf8(&bytes).is_err() {
+                let _ = std::fs::write(file.with_extension("bad"), &bytes);
+            }
+            Ok(parse(&good.join("\n")))
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
         Err(e) => Err(e),
     }
@@ -255,6 +263,20 @@ mod tests {
             assert_eq!(ticked("/srv/Work").len(), 7, "nothing to take off");
             assert!(set(Path::new("/srv/a\nred\t/srv/b"), Some(1)).is_err(), "it would be two lines");
             assert_eq!(names(&all()), "0Films");
+        });
+    }
+    #[test]
+    fn a_broken_line_does_not_take_the_others_with_it() {
+        crate::home::with(|| {
+            NOW.set(None);
+            let (file, text) = (store::dir().join(FILE), b"red\t/srv/Films\ngr\xff\xfeen\t/srv/x\r\nblue\t/srv/Work\r\n");
+            std::fs::create_dir_all(store::dir()).unwrap();
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(names(&all()), "0Films 4Work");
+            set(Path::new("/srv/New"), Some(3)).unwrap();
+            NOW.set(None);
+            assert_eq!(names(&all()), "0Films 4Work 3New");
+            assert_eq!(std::fs::read(file.with_extension("bad")).unwrap(), text, "nothing is thrown away");
         });
     }
 }
