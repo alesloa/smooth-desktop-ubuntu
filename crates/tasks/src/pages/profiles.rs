@@ -127,6 +127,12 @@ fn returned(b: &Back) -> String {
 fn runs(s: &Snapshot, app: &str) -> bool {
     s.procs.iter().any(|p| p.app.as_deref() == Some(app) && process::parent(p.pid, p.started).is_some())
 }
+/// Of this user, and only what can be opened again: that is the promise.
+fn closable(s: &Snapshot, list: &List) -> Vec<Closable> {
+    let mut all = hints::closable(s, unsafe { libc::getuid() }, &list.apps);
+    all.retain(|c| runs(s, &c.app) && super::boost::installed(&c.app));
+    all
+}
 /// Brings back what a profile has closed. Waits: for a thread.
 fn bring_back(book: Book) -> crate::sys::Result<Back> {
     let all = services::all().unwrap_or_default();
@@ -238,12 +244,7 @@ impl Profiles {
         let wanted = list.services.clone();
         let running = move || services::all().unwrap_or_default().into_iter().filter(|s| s.running && wanted.contains(&(s.id.as_str(), s.user))).collect::<Vec<_>>();
         let stop: Vec<Service> = if list.services.is_empty() { vec![] } else { task::background(running).await.unwrap_or_default() };
-        let found = || {
-            let s = self.host.snapshot();
-            let mut all = hints::closable(&s, unsafe { libc::getuid() }, &list.apps);
-            all.retain(|c| runs(&s, &c.app));
-            all
-        };
+        let found = || closable(&self.host.snapshot(), &list);
         if found().is_empty() && stop.is_empty() {
             return t!("Закрывать нечего: ничего из этого не запущено", "There is nothing to close: none of it runs", de: "Nichts zu schließen: nichts davon läuft", es: "No hay nada que cerrar: nada de esto se está ejecutando", fr: "Rien à fermer : rien de tout cela n’est ouvert", pl: "Nie ma czego zamykać: nic z tego nie działa", ja: "閉じるものはありません。どれも実行されていません", zh: "没有需要关闭的程序：都没有在运行").into();
         }
@@ -379,6 +380,15 @@ mod tests {
         c.kill().unwrap();
         c.wait().unwrap();
         assert!(!runs(&s, "sduchat"), "or it would never come back");
+    }
+    #[test]
+    fn what_could_not_be_opened_again_is_left_alone() {
+        // Ourselves, under the name of a program that is there, and of one that only a start with the session knows.
+        let me = std::process::id();
+        let p = |app: &str| Proc { pid: me, app: Some(app.into()), uid: unsafe { libc::getuid() }, started: process::started(me).unwrap(), ..Default::default() };
+        let s = Snapshot { procs: vec![p("sleep"), p("sdu-gone")], ..Default::default() };
+        let list = List { apps: vec![("sleep", What::Chat), ("sdu-gone", What::Chat)], services: vec![] };
+        assert_eq!(closable(&s, &list).iter().map(|c| c.app.as_str()).collect::<Vec<_>>(), ["sleep"]);
     }
     #[test]
     fn a_choice_is_remembered_and_a_password_is_asked_for_only_by_choice() {
