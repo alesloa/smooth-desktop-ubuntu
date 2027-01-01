@@ -99,6 +99,8 @@ struct Inner {
     line: Cell<f64>,
     /// What the folders hold, and nothing for those that cannot be read.
     sizes: RefCell<HashMap<u64, Option<u64>>>,
+    /// Folders somebody wants to know the size of, also when the settings do not ask for it.
+    asked: RefCell<HashSet<u64>>,
     measuring: Cell<bool>,
     made: paint::Made,
 
@@ -179,6 +181,7 @@ impl FolderView {
             list_w: Cell::new(220.0),
             line: Cell::new(0.0),
             sizes: RefCell::default(),
+            asked: RefCell::default(),
             measuring: Cell::default(),
             made: Default::default(),
             chosen: RefCell::default(),
@@ -258,6 +261,16 @@ impl FolderView {
         self.0.set_look(look)
     }
     /// Bigger or smaller by steps: from the details over the list to the biggest pictures.
+    /// Counts what the chosen folders hold, or all of them if nothing is chosen.
+    pub fn measure(&self) {
+        let taken = self.0.taken();
+        let from = if taken.is_empty() { self.0.shown.borrow().items.to_vec() } else { taken };
+        let all: Vec<u64> = from.iter().filter(|i| i.e.folder).map(|i| i.id).collect();
+        // Once more for those that were counted before.
+        self.0.sizes.borrow_mut().retain(|id, _| !all.contains(id));
+        self.0.asked.borrow_mut().extend(all);
+        self.0.measure_folders();
+    }
     pub fn zoom(&self, by: i32) {
         self.0.zoom(by)
     }
@@ -359,6 +372,7 @@ impl Inner {
         self.folded.borrow_mut().clear();
         self.chosen.take();
         self.sizes.borrow_mut().clear();
+        self.asked.borrow_mut().clear();
         self.made.forget();
         self.shown.take();
         self.hot.set(None);
@@ -537,7 +551,8 @@ impl Inner {
     }
     /// What the folders hold, if the settings ask for it: those on the screen first, the others only when they decide the order.
     fn measure_folders(self: &Rc<Self>) {
-        if !self.settings.borrow().folder_sizes || self.look.borrow().view != View::Details || self.state.get() != State::Ready || self.measuring.replace(true) {
+        let wanted = self.counts_all() || !self.asked.borrow().is_empty();
+        if !wanted || self.state.get() != State::Ready || self.measuring.replace(true) {
             return;
         }
         let (me, stop) = (self.me.clone(), self.stop.borrow().clone());
@@ -551,6 +566,10 @@ impl Inner {
                 let Ok(sum) = sum.await else { return };
                 let Some(me) = me.upgrade().filter(|_| !stop.is()) else { return };
                 me.sizes.borrow_mut().insert(item.id, sum);
+                me.asked.borrow_mut().remove(&item.id);
+                if me.chosen.borrow().has(item.id) {
+                    me.tell();
+                }
                 me.made.forget_texts();
                 me.canvas.queue_draw();
                 some = true;
@@ -570,9 +589,17 @@ impl Inner {
             }
         });
     }
+    /// The settings want the sizes of all folders, and there is a column for them.
+    fn counts_all(&self) -> bool {
+        self.settings.borrow().folder_sizes && self.look.borrow().view == View::Details
+    }
     fn next_folder(&self) -> Option<Item> {
         let (shown, sizes, seen) = (self.shown.borrow(), self.sizes.borrow(), self.seen());
-        let open = |i: &&Item| i.e.folder && i.e.link.is_none() && !sizes.contains_key(&i.id);
+        let (asked, all) = (self.asked.borrow(), self.counts_all());
+        if let Some(i) = shown.items.iter().find(|i| asked.contains(&i.id) && !sizes.contains_key(&i.id)) {
+            return Some(i.clone());
+        }
+        let open = |i: &&Item| all && i.e.folder && i.e.link.is_none() && !sizes.contains_key(&i.id);
         let mut first = None;
         self.plan.borrow().each_in(&seen, false, |i| {
             if first.is_none() {

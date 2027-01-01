@@ -2,11 +2,11 @@
 use super::lay::{nice_width, put, Lay};
 use super::{names, trail};
 use crate::{drops, Host, How};
-use smooth_fs::{prefs, Location};
+use smooth_fs::{prefs, search, Location};
 use smooth_kit::gtk::{self, gdk, prelude::*};
 use smooth_kit::{glib, icon, t, task, theme};
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -18,13 +18,41 @@ pub enum Mode {
     Search,
     Filter,
 }
+/// Where a search looks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scope {
+    /// The folder and what is in it.
+    #[default]
+    Here,
+    /// The drive it is on.
+    Drive,
+    All,
+}
+impl Scope {
+    /// What the next click means. `drive`: there is more on it than the folder.
+    fn next(self, drive: bool) -> Scope {
+        match self {
+            Scope::Here if drive => Scope::Drive,
+            Scope::Here | Scope::Drive => Scope::All,
+            Scope::All => Scope::Here,
+        }
+    }
+    /// What a search is about that was begun in `folder`.
+    pub fn of(self, folder: &Path) -> Option<PathBuf> {
+        match self {
+            Scope::Here => Some(folder.into()),
+            Scope::Drive => Some(search::drive_of(folder).unwrap_or_else(|| folder.into())),
+            Scope::All => None,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
     Typed(String),
-    /// While it is typed. `all`: everywhere.
+    /// While it is typed.
     Search {
         text: String,
-        all: bool,
+        scope: Scope,
     },
     Filter(String),
     /// Escape.
@@ -46,7 +74,9 @@ pub struct Address {
     hidden: Cell<usize>,
     entry: gtk::Entry,
     scope: gtk::Button,
-    everywhere: Cell<bool>,
+    looks: Cell<Scope>,
+    /// The folder a search was begun in.
+    under: RefCell<Option<PathBuf>>,
     at: RefCell<Location>,
     mode: Cell<Mode>,
     /// What is set by the program is not typed.
@@ -103,7 +133,8 @@ impl Address {
             hidden: Cell::new(0),
             entry,
             scope,
-            everywhere: Cell::new(false),
+            looks: Cell::default(),
+            under: RefCell::default(),
             at: RefCell::new(Location::Home),
             mode: Cell::default(),
             quiet: Cell::new(false),
@@ -157,7 +188,7 @@ impl Address {
             let weak = weak.clone();
             move |_| {
                 let Some(m) = weak.upgrade() else { return };
-                m.everywhere.set(!m.everywhere.get());
+                m.looks.set(m.looks.get().next(m.drive().is_some()));
                 m.label_scope();
                 m.entry.grab_focus_without_selecting();
                 m.typed();
@@ -202,8 +233,9 @@ impl Address {
     pub fn has_keys(&self) -> bool {
         self.entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN)
     }
-    pub fn everywhere(&self) -> bool {
-        self.everywhere.get()
+    /// The drive of the folder, if that is not the one of the system: with it, it is the same as everywhere.
+    fn drive(&self) -> Option<PathBuf> {
+        self.under.borrow().as_deref().and_then(search::drive_of)
     }
 
     /// The window is here now.
@@ -211,7 +243,15 @@ impl Address {
         let same = *self.at.borrow() == *at;
         self.at.replace(at.clone());
         if let Location::Search(q) = at {
-            self.everywhere.set(q.folder.is_none());
+            let drive = self.drive();
+            self.looks.set(match &q.folder {
+                None => Scope::All,
+                f if *f == drive => Scope::Drive,
+                _ => Scope::Here,
+            });
+            if self.under.borrow().is_none() {
+                self.under.replace(q.folder.clone());
+            }
             if self.mode.get() != Mode::Search {
                 self.switch(Mode::Search, &q.text);
             } else if !self.has_keys() && self.entry.text() != q.text {
@@ -219,6 +259,7 @@ impl Address {
             }
             return;
         }
+        self.under.replace(at.folder().map(Into::into));
         if !same || self.parts.borrow().is_empty() {
             self.fill(at);
         }
@@ -284,15 +325,16 @@ impl Address {
         self.root.queue_allocate();
     }
     fn label_scope(&self) {
-        let here = match &*self.at.borrow() {
-            Location::Search(q) => q.folder.clone(),
-            at => at.folder().map(Into::into),
-        };
-        let all = self.everywhere.get() || here.is_none();
-        self.scope.set_label(if all { names::all_drives() } else { names::here() });
+        let here = self.under.borrow().clone();
+        let looks = if here.is_none() { Scope::All } else { self.looks.get() };
+        self.scope.set_label(match looks {
+            Scope::Here => names::here(),
+            Scope::Drive => names::this_drive(),
+            Scope::All => names::all_drives(),
+        });
         let hint = match (self.mode.get(), here.as_ref().and_then(|p| p.file_name())) {
             (Mode::Filter, _) => t!("Фильтр по имени", "Filter by name", de: "Nach Namen filtern", es: "Filtrar por nombre", fr: "Filtrer par nom", pl: "Filtruj według nazwy").into(),
-            (Mode::Search, Some(n)) if !all => names::search_in(&n.to_string_lossy()),
+            (Mode::Search, Some(n)) if looks == Scope::Here => names::search_in(&n.to_string_lossy()),
             (Mode::Search, _) => names::search().to_string(),
             _ => String::new(),
         };
@@ -315,7 +357,7 @@ impl Address {
                 let id = glib::timeout_add_local_once(Duration::from_millis(220), move || {
                     let Some(m) = weak.upgrade() else { return };
                     m.wait.take();
-                    (m.act)(Act::Search { text: m.entry.text().into(), all: m.everywhere.get() });
+                    (m.act)(Act::Search { text: m.entry.text().into(), scope: m.looks.get() });
                 });
                 self.wait.replace(Some(id));
             }
@@ -330,7 +372,7 @@ impl Address {
             }
             Mode::Search => {
                 self.stop_waiting();
-                (self.act)(Act::Search { text: self.entry.text().into(), all: self.everywhere.get() });
+                (self.act)(Act::Search { text: self.entry.text().into(), scope: self.looks.get() });
                 (self.act)(Act::Down);
             }
             Mode::Filter => (self.act)(Act::Down),
@@ -595,6 +637,14 @@ popover.smooth button.row.on {{ background: {active}; }}
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_scope_goes_round() {
+        let round = |drive| [Scope::Here, Scope::Drive, Scope::All].map(|s| s.next(drive));
+        assert_eq!(round(true), [Scope::Drive, Scope::All, Scope::Here]);
+        assert_eq!(round(false), [Scope::All, Scope::All, Scope::Here]);
+        let f = Path::new("/no such folder");
+        assert_eq!([Scope::Here, Scope::Drive, Scope::All].map(|s| s.of(f)), [Some(f.into()), Some(f.into()), None]);
+    }
     #[test]
     fn the_last_parts_stay_when_room_is_short() {
         assert_eq!(cut_off(&[50, 60, 70], 200, 20), 0);

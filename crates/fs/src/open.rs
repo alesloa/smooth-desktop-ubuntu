@@ -114,7 +114,12 @@ pub fn run(e: &Entry) -> Result<(), String> {
 }
 /// The same in the terminal, where a program can be read and answered.
 pub fn run_in_terminal(e: &Entry) -> Result<(), String> {
-    terminal_with(e.path.parent().unwrap_or(Path::new("/")), &[e.path.as_os_str()])
+    let end = t!("Готово. Enter закрывает окно.", "Done. Enter closes the window.", de: "Fertig. Enter schließt das Fenster.", es: "Listo. Enter cierra la ventana.", fr: "Terminé. Entrée ferme la fenêtre.", pt: "Pronto. Enter fecha a janela.", it: "Fatto. Invio chiude la finestra.", uk: "Готово. Enter закриває вікно.", pl: "Gotowe. Enter zamyka okno.", ja: "完了。Enter でウィンドウを閉じます。", zh: "完成。按 Enter 关闭窗口。");
+    terminal_with(e.path.parent().unwrap_or(Path::new("/")), &held(&e.path, end))
+}
+/// What it has written can be read after it has ended. The path is a word of its own, so that no name becomes a command.
+fn held<'a>(program: &'a Path, end: &'a str) -> [&'a std::ffi::OsStr; 6] {
+    ["sh", "-c", r#""$1"; printf '\n%s ' "$2"; read -r _"#, "sh"].map(std::ffi::OsStr::new).into_iter().chain([program.as_os_str(), end.as_ref()]).collect::<Vec<_>>().try_into().expect("six words")
 }
 /// On its own: it goes on when we end, and hears nothing of Ctrl+C in a terminal of ours.
 pub(crate) fn spawn(c: &mut Command) -> Result<(), String> {
@@ -234,6 +239,21 @@ mod tests {
         ] {
             assert_eq!((is_program(&f), can_run(&f)), (program, can), "{} {:o}", f.name, f.mode);
         }
+    }
+    #[test]
+    fn the_terminal_stays_until_it_was_read() {
+        let d = crate::entry::scratch("held");
+        let p = d.join("a $(b) 'c'/pwd");
+        std::fs::create_dir(p.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/pwd", &p).unwrap();
+        let words = held(&p, "the end");
+        let mut child = Command::new(words[0]).args(&words[1..]).current_dir(&d).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(child.try_wait().unwrap().is_none(), "it waits for Enter");
+        drop(child.stdin.take());
+        let said = child.wait_with_output().unwrap().stdout;
+        assert_eq!(String::from_utf8_lossy(&said), format!("{}\n\nthe end ", d.canonicalize().unwrap().display()));
+        std::fs::remove_dir_all(d).unwrap();
     }
     #[test]
     fn a_shortcut_from_somewhere_starts_nothing() {

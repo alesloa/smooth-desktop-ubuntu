@@ -804,3 +804,29 @@ fn archives_give_back_what_went_in() {
         }
     });
 }
+
+#[test]
+fn a_link_can_have_a_name_of_its_own() {
+    let d = Dir::new("link-as");
+    let to = put(&d.join("far/report.pdf"), "x");
+    let as_ = |name: &str| Work::LinkAs { from: to.clone(), to: d.to_path_buf(), name: name.into() };
+    assert_eq!(fine(as_("Mine")), [d.join("Mine")]);
+    assert_eq!(fs::read_link(d.join("Mine")).unwrap(), to);
+    assert_eq!(fine(as_("Mine")).len(), 1, "a taken name is never written over");
+    assert_eq!(fs::read_link(d.join("Mine")).unwrap(), to);
+    let (o, _) = job(as_("a/b"), vec![(Answer::Skip, NO)]);
+    assert_eq!(why(&o), ["That name is not possible"]);
+    fine(Work::Undo);
+    fine(Work::Undo);
+    assert_eq!(all(&d), ["far", "far/report.pdf"]);
+}
+#[test]
+fn a_template_that_may_be_run_gives_such_a_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Dir::new("template-runs");
+    let like = put(&d.join("like.sh"), "#!/bin/sh\n");
+    fs::set_permissions(&like, fs::Permissions::from_mode(0o700)).unwrap();
+    fine(Work::NewFile { at: d.to_path_buf(), name: "new.sh".into(), template: Some(like) });
+    let mode = d.join("new.sh").metadata().unwrap().mode();
+    assert_eq!((mode & 0o100, mode >> 2 & 0o111), (0o100, mode & 0o111), "{mode:o}: whoever reads it may run it");
+}

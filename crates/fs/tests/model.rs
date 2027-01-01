@@ -48,21 +48,21 @@ fn a_home_folder_of_its_own() {
     let marks = dir("config/gtk-3.0").join("bookmarks");
     let shared = format!("file://{}/Music\nfile://{}/work Job\n", home.display(), home.display());
     std::fs::write(&marks, &shared).unwrap();
-    assert_eq!(names(), ["Home", "Desktop", "Downloads", "Pictures", "Music", "Job", "Trash", "This PC"]);
+    assert_eq!(names(), ["Home", "Recent files", "Desktop", "Downloads", "Pictures", "Music", "Job", "Trash", "This PC"]);
     let heard = Rc::new(Cell::new(0));
     let h = heard.clone();
     places::on_change(move || h.set(h.get() + 1));
     let new = dir("new one");
-    places::pin(&new, Some(5));
+    places::pin(&new, Some(6));
     places::pin(&home.join("Downloads"), None);
-    assert_eq!(names(), ["Home", "Desktop", "Pictures", "Music", "new one", "Job", "Downloads", "Trash", "This PC"]);
+    assert_eq!(names(), ["Home", "Recent files", "Desktop", "Pictures", "Music", "new one", "Job", "Downloads", "Trash", "This PC"]);
     places::unpin(&home.join("Desktop"));
     places::unpin(&home.join("Music"));
     places::unpin(&new);
     assert!(!places::is_pinned(&new) && !places::is_pinned(&home.join("Music")) && places::is_pinned(&home.join("Pictures")));
-    assert_eq!(names(), ["Home", "Pictures", "Job", "Downloads", "Trash", "This PC"]);
+    assert_eq!(names(), ["Home", "Recent files", "Pictures", "Job", "Downloads", "Trash", "This PC"]);
     places::pin(&home.join("Desktop"), None);
-    assert_eq!(names()[4], "Desktop", "one that was taken away comes back");
+    assert_eq!(names()[5], "Desktop", "one that was taken away comes back");
     assert!(heard.get() >= 6);
     assert_eq!(std::fs::read_to_string(&marks).unwrap(), shared, "a test leaves the real bookmarks alone");
 

@@ -12,6 +12,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+mod extra;
+
 /// What a row does: nearly always a command of the window, and for the few things that are none of its business a call.
 #[derive(Clone)]
 enum Do {
@@ -114,6 +116,8 @@ fn under(on: &gtk::Widget) -> f64 {
 struct Disk {
     templates: Vec<PathBuf>,
     scripts: Vec<Script>,
+    /// Programs the user gives files to.
+    own: Vec<smooth_fs::share::Own>,
     /// A link leads here.
     target: Option<PathBuf>,
     /// The user cannot write here without an administrator.
@@ -136,6 +140,7 @@ fn with_disk(chosen: Vec<Entry>, at: Location, then: impl FnOnce(Vec<Entry>, Loc
             let disk = Disk {
                 templates: if chosen.is_empty() { inside(templates.as_deref().unwrap_or(Path::new(""))) } else { vec![] },
                 scripts: if at.folder().is_some() || one.is_some() { read_scripts(&scripts, 3) } else { vec![] },
+                own: if chosen.is_empty() { vec![] } else { smooth_fs::share::own() },
                 target: one.filter(|e| e.link.is_some() && !e.broken).and_then(|e| e.path.canonicalize().ok()),
                 guarded: place.is_some_and(|p| !may_write(p)),
                 program: one.is_some_and(|e| !e.folder && e.mode & 0o111 != 0 && runs(&e.path)),
@@ -196,6 +201,9 @@ fn open_tab_text() -> &'static str {
 fn copy_path_text() -> &'static str {
     t!("Копировать как путь", "Copy as path", ar: "نسخ كمسار", pt: "Copiar como caminho", zh: "复制文件地址", es: "Copiar como ruta", de: "Als Pfad kopieren", fr: "Copier en tant que chemin d’accès", tw: "複製為路徑", uk: "Копіювати як шлях", pl: "Kopiuj jako ścieżkę")
 }
+fn paste_text() -> &'static str {
+    t!("Вставить", "Paste", ar: "لصق", ja: "貼り付け", pt: "Colar", zh: "粘贴", es: "Pegar", de: "Einfügen", fr: "Coller", tr: "Yapıştır", tw: "貼上", uk: "Вставити", pl: "Wklej")
+}
 fn terminal_text() -> &'static str {
     t!("Открыть в Терминале", "Open in Terminal", ar: "فتح في Terminal", ja: "ターミナルで開く", pt: "Abrir no Terminal", zh: "在终端中打开", es: "Abrir en Terminal", de: "In Terminal öffnen", fr: "Ouvrir dans le terminal", tr: "Terminal'de aç", tw: "在終端機中開啟", uk: "Відкрити в Терміналі", pl: "Otwórz w Terminalu")
 }
@@ -233,6 +241,7 @@ fn items(all: &[Entry], at: &Location, disk: &Disk) -> Rows {
     } else if disk.guarded {
         m.push(admin(as_admin_text()).into());
     }
+    m.extend(file.and_then(extra::in_terminal));
     if file.is_some_and(|e| e.mime.contains("script") || e.mode & 0o111 != 0 && e.mime.starts_with("text/")) {
         if let Some(app) = open::apps("text/plain").into_iter().next() {
             m.push(run(t!("Изменить", "Edit", ar: "تحرير", ja: "編集", pt: "Editar", zh: "编辑", es: "Editar", de: "Bearbeiten", fr: "Modifier", tr: "Düzenle", tw: "編輯", ko: "편집", uk: "Змінити", pl: "Edytuj"), "edit", Cmd::OpenWith(Some(app))).into());
@@ -259,6 +268,7 @@ fn items(all: &[Entry], at: &Location, disk: &Disk) -> Rows {
             .into(),
     );
     m.push(run(t!("Копировать", "Copy", ar: "نسخ", ja: "コピー", pt: "Copiar", zh: "复制", es: "Copiar", de: "Kopieren", fr: "Copier", tr: "Kopyala", tw: "複製", ko: "복사", uk: "Копіювати", pl: "Kopiuj"), "copy", Cmd::Copy).into());
+    m.extend(extra::paste_into(folder));
     m.push(run(copy_path_text(), "link", Cmd::CopyPath).into());
     if at.folder().is_some() {
         m.push(run(t!("Создать ярлык", "Create link", ar: "إنشاء اختصار", ja: "ショートカットの作成", pt: "Criar atalho", zh: "创建快捷方式", cs: "Vytvořit zástupce", es: "Crear acceso directo", de: "Verknüpfung erstellen", fr: "Créer un raccourci", tr: "Kısayol oluştur", tw: "建立捷徑", ko: "바로 가기 만들기", uk: "Створити ярлик", pl: "Utwórz skrót"), "link", Cmd::LinkHere).into());
@@ -277,6 +287,7 @@ fn items(all: &[Entry], at: &Location, disk: &Disk) -> Rows {
         .into(),
     );
     m.push(Row::Line);
+    m.extend(extra::share(all, &disk.own));
     if all.iter().all(|e| !e.folder && archive::is(&e.name)) {
         m.push(run(extract_text(), "arrow_download", Cmd::Extract { here: true }).into());
         m.push(run(t!("Извлечь в папку…", "Extract to…", ja: "フォルダーに展開…", pt: "Extrair para…", zh: "解压到…", es: "Extraer en…", de: "Entpacken nach…", fr: "Extraire vers…", tr: "Şuraya çıkar…", tw: "解壓縮至…", uk: "Розпакувати до…", pl: "Wyodrębnij do…"), "arrow_export", Cmd::Extract { here: false }).into());
@@ -289,6 +300,7 @@ fn items(all: &[Entry], at: &Location, disk: &Disk) -> Rows {
     }
     m.extend(scripts(&disk.scripts, all, at));
     m.push(Row::Line);
+    m.extend(extra::sizes(all, None));
     if file.is_some() {
         m.push(run(t!("Контрольная сумма SHA-256", "Checksums", ar: "المجموع الاختباري SHA-256", ja: "SHA-256 チェックサム", pt: "Soma de verificação SHA-256", zh: "SHA-256 校验和", es: "Suma de comprobación SHA-256", de: "SHA-256-Prüfsumme", fr: "Somme de contrôle SHA-256", tr: "SHA-256 sağlama toplamı", tw: "SHA-256 總和檢查碼", ko: "SHA-256 체크섬", uk: "Контрольна сума SHA-256", pl: "Suma kontrolna SHA-256"), "number_symbol", Cmd::Checksum).into());
     }
@@ -430,7 +442,14 @@ fn trashed() -> Rows {
 }
 fn in_trash() -> Rows {
     let some = !trash::is_empty();
-    vec![run(empty_trash_text(), "delete", Cmd::EmptyTrash).enabled(some).into(), Row::Line, select_row(), run(refresh_text(), "arrow_clockwise", Cmd::Reload).into()]
+    let all = t!("Восстановить все", "Restore all", ar: "استعادة الكل", ja: "すべて元に戻す", pt: "Restaurar tudo", zh: "全部还原", es: "Restaurar todo", de: "Alle wiederherstellen", fr: "Tout restaurer", tr: "Hepsini geri yükle", tw: "全部還原", uk: "Відновити всі", pl: "Przywróć wszystko");
+    vec![
+        run(empty_trash_text(), "delete", Cmd::EmptyTrash).enabled(some).into(),
+        run(all, "arrow_undo", Cmd::RestoreAll).enabled(some).into(),
+        Row::Line,
+        select_row(),
+        run(refresh_text(), "arrow_clockwise", Cmd::Reload).into(),
+    ]
 }
 fn refresh_text() -> &'static str {
     t!("Обновить", "Refresh", ar: "التحديث", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理", uk: "Оновити", pl: "Odśwież")
@@ -455,12 +474,17 @@ fn fresh(templates: &[PathBuf]) -> Rows {
         run(label, "document", Cmd::NewFile(template)).picture(gtk::gdk::Display::default().map(|_| icons::of(&like, 16, 1)))
     };
     let mut m: Rows = vec![run(t!("Новая папка", "New folder", ar: "مجلد جديد", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾", ko: "새 폴더", uk: "Нова тека", pl: "Nowy folder"), "folder_add", Cmd::NewFolder).keys("Ctrl+Shift+N").into()];
+    m.push(run(t!("Ярлык…", "Shortcut…", ar: "اختصار…", ja: "ショートカット…", pt: "Atalho…", zh: "快捷方式…", es: "Acceso directo…", de: "Verknüpfung…", fr: "Raccourci…", tr: "Kısayol…", tw: "捷徑…", ko: "바로 가기…", uk: "Ярлик…", pl: "Skrót…"), "link", Cmd::NewLink).into());
     if !templates.iter().any(|p| p.extension().is_some_and(|e| e == "txt")) {
         m.push(file("a.txt", t!("Новый текстовый файл", "New text file", ar: "ملف نصي جديد", ja: "新しいテキスト ドキュメント", pt: "Novo arquivo de texto", zh: "新建文本文件", es: "Nuevo archivo de texto", de: "Neue Textdatei", fr: "Nouveau fichier texte", tr: "Yeni metin dosyası", tw: "新增文字檔", ko: "새 텍스트 파일", uk: "Новий текстовий файл", pl: "Nowy plik tekstowy").into(), None).into());
     }
     if !templates.is_empty() {
         m.push(Row::Line);
         m.extend(templates.iter().map(|p| file(&named(p), stem(p), Some(p.clone())).into()));
+    }
+    m.push(Row::Line);
+    if crate::newlink::templates().is_some() {
+        m.push(run(t!("Добавить тип файла…", "Add new file type…", ar: "إضافة نوع ملف جديد…", ja: "ファイルの種類を追加…", pt: "Adicionar tipo de arquivo…", zh: "新建文件类型…", es: "Agregar tipo de archivo…", de: "Dateityp hinzufügen…", fr: "Ajouter un type de fichier…", tr: "Dosya türü ekle…", tw: "新增檔案類型…", uk: "Додати новий тип файлу…", pl: "Dodaj nowy typ pliku…"), "document_add", Cmd::NewType).into());
     }
     m
 }
@@ -483,14 +507,7 @@ fn empty(at: &Location, look: &Look, disk: &Disk) -> Rows {
             .into(),
         );
         if clip::has_any() {
-            m.push(
-                run(
-                    t!("Вставить", "Paste", ar: "لصق", ja: "貼り付け", pt: "Colar", zh: "粘贴", es: "Pegar", de: "Einfügen", fr: "Coller", tr: "Yapıştır", tw: "貼上", uk: "Вставити", pl: "Wklej"),
-                    "clipboard_paste",
-                    Cmd::Paste,
-                )
-                .into(),
-            );
+            m.push(run(paste_text(), "clipboard_paste", Cmd::Paste).into());
             m.push(paste_link(dir.clone()));
         }
     }
@@ -506,6 +523,7 @@ fn empty(at: &Location, look: &Look, disk: &Disk) -> Rows {
         m.extend(code(vec![here]));
         if disk.guarded {
             m.push(admin(as_admin_text()).into());
+            m.push(extra::terminal_as_admin());
         }
         m.extend(scripts(&disk.scripts, &[], at));
     }
@@ -537,8 +555,10 @@ fn empty(at: &Location, look: &Look, disk: &Disk) -> Rows {
         let on = look.group == by;
         m.push(run(text, sign, Cmd::Group(if on { GroupBy::None } else { by })).checked(on).into());
     }
+    m.extend(extra::sizes(&[], Some(look)));
     m.push(switch(t!("Автовычисление размеров папок", "Auto-calculate folder sizes", ar: "حساب أحجام المجلدات تلقائيًا", ja: "フォルダーサイズを自動計算", pt: "Calcular tamanho das pastas automaticamente", zh: "自动计算文件夹大小", es: "Calcular tamaño de carpetas automáticamente", de: "Ordnergrößen automatisch berechnen", fr: "Calculer automatiquement la taille des dossiers", tr: "Klasör boyutlarını otomatik hesapla", tw: "自動計算資料夾大小", ko: "폴더 크기 자동 계산", cs: "Automaticky počítat velikost složek", uk: "Автоматично обчислювати розміри тек"), "data_area", set.folder_sizes, |s| s.folder_sizes = !s.folder_sizes).into());
     m.push(switch(ask_first_text(), "delete", set.ask_before_trash, |s| s.ask_before_trash = !s.ask_before_trash).into());
+    m.push(extra::start_folder(at));
     m.push(Row::Line);
     m.push(run(refresh_text(), "arrow_clockwise", Cmd::Reload).into());
     if let Some(dir) = dir {
@@ -602,6 +622,11 @@ fn sorts(at: &Location, look: &Look) -> Rows {
     let mut other = look.clone();
     other.order.folders_first = !o.folders_first;
     m.push(run(t!("Папки сверху", "Folders first", ar: "المجلدات أولًا", ja: "フォルダーを先頭に表示", pt: "Pastas primeiro", zh: "文件夹优先", es: "Carpetas primero", de: "Ordner zuerst", fr: "Dossiers en premier", tr: "Önce klasörler", tw: "資料夾優先", uk: "Теки зверху", pl: "Najpierw foldery"), "folder", Cmd::Look(other)).checked(o.folders_first).into());
+    // The trash and its like have an order of their own.
+    if at.folder().is_some() {
+        m.push(Row::Line);
+        m.push(extra::order_everywhere(o));
+    }
     m
 }
 
@@ -687,6 +712,7 @@ fn of_drive(d: &Drive) -> Rows {
     } else if d.can_unmount {
         m.insert(2, run(t!("Отключить", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接", es: "Desconectar", de: "Trennen", fr: "Déconnecter", tr: "Bağlantıyı kes", tw: "中斷連線", uk: "Від’єднати", pl: "Odłącz"), "plug_disconnected", Cmd::Eject(id)).into());
     }
+    m.extend(extra::usage(&root));
     let d = d.clone();
     m.push(call(properties_text(), "info", move |h| crate::props::open_drive(&h.window(), &d)).into());
     m
@@ -768,7 +794,10 @@ mod tests {
     #[test]
     fn a_drive_can_go_when_it_is_there() {
         let d = Drive { id: "x".into(), root: Some("/media/stick".into()), can_eject: true, ..Drive::default() };
-        assert_eq!(texts(&of_drive(&d)), ["Open", "Open in new tab", "Eject", "-", "Copy as path", "Open in Terminal", "Properties"]);
+        let mut rows = of_drive(&d);
+        // That one is there when its program is.
+        rows.retain(|r| !matches!(r, Row::Item(i) if i.text == "What takes up space"));
+        assert_eq!(texts(&rows), ["Open", "Open in new tab", "Eject", "-", "Copy as path", "Open in Terminal", "Properties"]);
         assert_eq!(texts(&of_drive(&Drive::default())), ["Open"]);
     }
     #[test]

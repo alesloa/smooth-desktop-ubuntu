@@ -7,6 +7,7 @@ use smooth_kit::{fmt, t, tf};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -235,7 +236,7 @@ impl<'a> Run<'a> {
     }
     fn part(&mut self, work: &Work) -> Result<(), Stopped> {
         let into = match work {
-            Work::Copy { to, .. } | Work::Move { to, .. } | Work::Link { to, .. } => Some(to.as_path()),
+            Work::Copy { to, .. } | Work::Move { to, .. } | Work::Link { to, .. } | Work::LinkAs { to, .. } => Some(to.as_path()),
             Work::NewFolder { at, .. } | Work::NewFile { at, .. } => Some(at.as_path()),
             Work::Pack { to, .. } => to.parent(),
             _ => None,
@@ -248,7 +249,8 @@ impl<'a> Run<'a> {
         match work {
             Work::Copy { from, to } => tree::copy(self, from, to),
             Work::Move { from, to } => tree::go(self, &from.iter().filter_map(|f| Some((f.clone(), to.join(f.file_name()?)))).collect::<Vec<_>>(), false),
-            Work::Link { from, to } => self.link(from, to),
+            Work::Link { from, to } => self.link(from, to, None),
+            Work::LinkAs { from, to, name } => self.link(std::slice::from_ref(from), to, Some(name)),
             Work::Trash(all) => remove::trash(self, all),
             Work::Delete(all) => remove::delete(self, all),
             Work::Restore(all) => remove::restore(self, all),
@@ -262,16 +264,18 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn link(&mut self, from: &[PathBuf], to: &Path) -> Result<(), Stopped> {
+    /// `name`: otherwise a link is called like what it leads to.
+    fn link(&mut self, from: &[PathBuf], to: &Path, name: Option<&str>) -> Result<(), Stopped> {
         self.many = from.len() > 1;
         self.ctl.more(0, from.len() as u64);
         let mut made = vec![];
         for f in from {
             self.ctl.path(f);
-            let Some(name) = f.file_name() else { continue };
+            let Some(name) = name.map(std::ffi::OsStr::new).or(f.file_name()) else { continue };
             let at = || to.join(sys::free(to, name, f.is_dir()));
             let step = || admin::Step::Link { to: f.clone(), at: at() };
             let r = self.attempt(f, Some(&step), |_| {
+                name.to_str().map_or(Ok(()), good_name)?;
                 let at = at();
                 std::os::unix::fs::symlink(f, &at)?;
                 Ok(at)
@@ -326,6 +330,13 @@ pub(crate) fn new_file(to: &Path, template: Option<&Path>) -> Result<(), Fail> {
     let temp = sys::Temp(sys::temp(to.parent().unwrap_or(to)));
     let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp.0)?;
     sys::copy(&from, &f, &from.metadata()?, false, &mut |_| Ok(()))?;
+    // A script as a template gives a script that may be run, by those who may read it.
+    let runs = from.metadata()?.mode() & 0o111;
+    if runs != 0 {
+        let mut may = f.metadata()?.permissions();
+        may.set_mode(may.mode() | (may.mode() >> 2 & 0o111));
+        f.set_permissions(may)?;
+    }
     sys::rename_new(&temp.0, to)?;
     temp.done();
     Ok(())

@@ -1,6 +1,6 @@
 //! The settings of the file manager.
 use crate::window::{names, Start, START};
-use smooth_fs::prefs::{self, Settings};
+use smooth_fs::prefs::{self, LookBy, Settings};
 use smooth_kit::gtk::{self, gio, prelude::*};
 use smooth_kit::{dialog, store, t};
 
@@ -61,6 +61,16 @@ fn switches() -> Vec<(&'static str, Vec<(&'static str, Get, Set)>)> {
                     |s, on| s.ask_before_trash = on,
                 ),
                 (
+                    t!("Открывать архивы приложением по умолчанию", "Open archives with the usual app", de: "Archive mit der Standard-App öffnen", es: "Abrir los archivos comprimidos con la aplicación habitual", fr: "Ouvrir les archives avec l’application par défaut", pl: "Otwieraj archiwa w domyślnej aplikacji"),
+                    |s| s.archives_outside,
+                    |s, on| s.archives_outside = on,
+                ),
+                (
+                    t!("Все папки в одном окне", "All folders in one window", ar: "كل المجلدات في نافذة واحدة", ja: "すべてのフォルダーを 1 つのウィンドウで", pt: "Todas as pastas em uma janela", zh: "所有文件夹使用同一窗口", es: "Todas las carpetas en una ventana", de: "Alle Ordner in einem Fenster", fr: "Tous les dossiers dans une seule fenêtre", tr: "Tüm klasörler tek pencerede", tw: "所有資料夾使用同一視窗", uk: "Усі теки в одному вікні", pl: "Wszystkie foldery w jednym oknie"),
+                    |s| s.one_window,
+                    |s, on| s.one_window = on,
+                ),
+                (
                     t!("Открывать вкладки прошлого раза", "Open the tabs of the last time", de: "Tabs vom letzten Mal öffnen", es: "Abrir las pestañas de la última vez", fr: "Rouvrir les onglets de la dernière fois", pl: "Otwieraj karty z ostatniego razu"),
                     |s| s.restore_tabs,
                     |s, on| s.restore_tabs = on,
@@ -71,6 +81,7 @@ fn switches() -> Vec<(&'static str, Vec<(&'static str, Get, Set)>)> {
 }
 
 pub fn open(parent: &gtk::Window) {
+    crate::jobs::parts::sheet();
     let (win, body) = dialog::window(parent, names::settings(), 460);
     let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
     let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).max_content_height(560).child(&list).build();
@@ -89,6 +100,17 @@ pub fn open(parent: &gtk::Window) {
             list.append(&row(name, &s));
         }
     }
+    let ways = [LookBy::Both, LookBy::Tap, LookBy::Hold];
+    let names = [
+        t!("Нажать или удерживать", "Tap or hold", de: "Tippen oder halten", es: "Pulsar o mantener", fr: "Appuyer ou maintenir", pl: "Naciśnij lub przytrzymaj"),
+        t!("Только нажать", "Only tap", de: "Nur tippen", es: "Solo pulsar", fr: "Appuyer seulement", pl: "Tylko naciśnij"),
+        t!("Только удерживать", "Only hold", de: "Nur halten", es: "Solo mantener", fr: "Maintenir seulement", pl: "Tylko przytrzymaj"),
+    ];
+    let pick = gtk::DropDown::from_strings(&names);
+    pick.set_valign(gtk::Align::Center);
+    pick.set_selected(ways.iter().position(|w| *w == now.look_by).unwrap_or(0) as u32);
+    pick.connect_selected_notify(move |p| prefs::change(|s| s.look_by = ways[p.selected() as usize % ways.len()]));
+    list.append(&row(t!("Просмотр файла пробелом", "Space bar shows a file", de: "Leertaste zeigt eine Datei", es: "La barra espaciadora muestra un archivo", fr: "La barre d’espace montre un fichier", pl: "Spacja pokazuje plik"), &pick));
     list.append(&head(t!("С чего начинать", "Where to begin", de: "Womit es beginnt", es: "Dónde empezar", fr: "Par où commencer", pl: "Od czego zacząć")));
     let start: Start = store::load(START);
     let entry = gtk::Entry::builder().text(&start.folder).placeholder_text("~").width_chars(22).valign(gtk::Align::Center).build();

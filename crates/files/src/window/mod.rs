@@ -111,12 +111,12 @@ pub(crate) struct Start {
 fn open_args(app: &gtk::Application, args: Args, cwd: PathBuf) {
     let wanted = !args.open.is_empty() || !args.select.is_empty();
     // The window comes first, and what has to be asked of the disk after it.
-    let old = if args.new_window || !wanted { None } else { all().last().cloned() };
+    let s = prefs::settings();
+    let old = if args.new_window || !wanted || !s.one_window { None } else { all().last().cloned() };
     let (w, fresh) = match old {
         Some(w) => (w, false),
         None => (Win::new(app), true),
     };
-    let s = prefs::settings();
     if fresh && !wanted {
         if !s.restore_tabs || all().len() > 1 {
             w.add(vec![Target::new(start())]);
@@ -684,7 +684,7 @@ impl Win {
                     h.focus();
                 });
             }
-            address::Act::Search { text, all } => self.search(h, &tab, &text, all),
+            address::Act::Search { text, scope } => self.search(h, &tab, &text, scope),
             address::Act::Filter(text) => {
                 if let Some(v) = tab.files() {
                     v.filter(&text)
@@ -695,7 +695,7 @@ impl Win {
             address::Act::Down => h.focus(),
         }
     }
-    fn search(self: &Rc<Self>, h: &Rc<Half>, tab: &Rc<Tab>, text: &str, all: bool) {
+    fn search(self: &Rc<Self>, h: &Rc<Half>, tab: &Rc<Tab>, text: &str, scope: address::Scope) {
         let under = tab.under.borrow().clone().unwrap_or_else(|| tab.place());
         if text.trim().is_empty() {
             if tab.under.take().is_some() {
@@ -708,11 +708,11 @@ impl Win {
             return;
         }
         let folder = match &under {
-            Location::Folder(p) if !all => Some(p.as_path()),
-            Location::Archive { file, .. } if !all => file.parent(),
+            Location::Folder(p) => scope.of(p),
+            Location::Archive { file, .. } => file.parent().and_then(|p| scope.of(p)),
             _ => None,
         };
-        let to = Location::Search(Box::new(Query::new(text, folder)));
+        let to = Location::Search(Box::new(Query::new(text, folder.as_deref())));
         if tab.place() != to {
             tab.under.replace(Some(under));
             h.show(tab, &to, vec![]);
