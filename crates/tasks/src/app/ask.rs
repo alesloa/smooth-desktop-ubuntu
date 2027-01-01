@@ -309,7 +309,7 @@ impl App {
             n.set_valign(gtk::Align::Start);
             n.set_wrap(false);
             let v = gtk::Label::builder()
-                .label(&value)
+                .label(one_paragraph(&value))
                 .selectable(true)
                 .xalign(0.0)
                 .wrap(true)
@@ -369,6 +369,10 @@ impl App {
     }
 }
 
+/// A label cuts each paragraph by itself. A script in a command line has many, and the window would be higher than the screen.
+fn one_paragraph(s: &str) -> String {
+    s.split(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join(" ")
+}
 /// `0-3, 8` as numbers. `Some(None)` are all of them: nothing, or a word. `None` cannot be read, or has no core that is here.
 fn parse_cores(s: &str) -> Option<Option<Vec<usize>>> {
     if !s.contains(|c: char| c.is_numeric()) {
@@ -388,7 +392,7 @@ fn parse_cores(s: &str) -> Option<Option<Vec<usize>>> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_cores;
+    use super::{one_paragraph, parse_cores};
 
     #[test]
     fn cores_are_read_as_they_are_written() {
@@ -397,6 +401,11 @@ mod tests {
         assert_eq!(of("2,0 0"), Some(vec![0, 2]));
         assert_eq!((of(""), of("all")), (None, None));
         assert_eq!(of(&crate::model::core_text(&[0, 1, 2, 5])), Some(vec![0, 1, 2, 5]));
+    }
+    #[test]
+    fn a_script_in_a_command_line_is_one_paragraph() {
+        assert_eq!(one_paragraph("sh -c if a\r\nthen\n\n  b\nfi"), "sh -c if a then   b fi");
+        assert_eq!(one_paragraph("/opt/a b/c  d"), "/opt/a b/c  d");
     }
     #[test]
     fn cores_that_cannot_be_read_are_not_all_of_them() {
