@@ -72,7 +72,10 @@ impl<C> From<Item<C>> for Row<C> {
 
 /// Opens the menu with its corner at a point of `on`. It goes away by itself when a row is chosen, on Escape and on a click elsewhere.
 pub fn show<C: Clone + 'static>(on: &impl IsA<gtk::Widget>, x: f64, y: f64, rows: Vec<Row<C>>, pick: impl Fn(C) + 'static) -> gtk::Popover {
-    let pop = gtk::Popover::builder().has_arrow(false).halign(gtk::Align::Start).position(gtk::PositionType::Bottom).build();
+    // To the right of the point and down from it. A menu that is opened this way may slide up where the screen ends; one that
+    // opens below its point may only turn over, and is not shown at all when there is too little room above as well.
+    let pop = gtk::Popover::builder().has_arrow(false).valign(gtk::Align::Start).position(gtk::PositionType::Right).build();
+    let focus = on.root().and_then(|r| r.focus());
     pop.add_css_class("smooth");
     pop.set_parent(on);
     pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
@@ -85,7 +88,11 @@ pub fn show<C: Clone + 'static>(on: &impl IsA<gtk::Widget>, x: f64, y: f64, rows
     });
     pop.set_child(Some(&fill(rows, &pick)));
     // Not in the signal itself: the row that was chosen is still at work.
-    pop.connect_closed(|p| {
+    pop.connect_closed(move |p| {
+        // Back to where it was. The system would take the first button of the window.
+        if let Some(f) = focus.as_ref().filter(|f| f.is_mapped()) {
+            f.grab_focus();
+        }
         let p = p.clone();
         glib::idle_add_local_once(move || p.unparent());
     });
