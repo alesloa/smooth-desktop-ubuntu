@@ -408,7 +408,8 @@ fn css(p: &theme::Pal) -> String {
 .smooth button.place {{ background: transparent; background-clip: padding-box; color: {dim}; padding: 0; min-height: 30px; margin: 0 8px; border: 0 solid transparent; border-width: 2px 0; border-radius: 12px; }}
 .smooth button.place:hover {{ background: {hover}; color: {text}; }}
 .smooth button.place.here {{ background: {active}; color: {text}; }}
-.smooth button.place.here .icon {{ color: {accent}; }}
+/* Not in the menu of the row, which hangs on it. */
+.smooth button.place.here > box .icon {{ color: {accent}; }}
 .smooth button.place.into, .smooth button.place:drop(active):not(.above):not(.below) {{ background: {chosen}; color: {text}; box-shadow: none; }}
 .smooth button.place.above {{ box-shadow: 0 -2px 0 -1px {accent}; }}
 .smooth button.place.below {{ box-shadow: 0 2px 0 -1px {accent}; }}
