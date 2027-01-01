@@ -17,37 +17,17 @@ pub enum Focus {
     Files,
     Elsewhere,
 }
-const PLAIN: M = M::empty();
-const CTRL: M = M::CONTROL_MASK;
-const ALT: M = M::ALT_MASK;
-const SHIFT: M = M::SHIFT_MASK;
+pub(super) const PLAIN: M = M::empty();
+pub(super) const CTRL: M = M::CONTROL_MASK;
+pub(super) const ALT: M = M::ALT_MASK;
+pub(super) const SHIFT: M = M::SHIFT_MASK;
 
 pub fn cmd(key: Key, mods: M, at: Focus) -> Option<Cmd> {
     let mods = mods & (CTRL | ALT | SHIFT);
     let (ctrl_shift, alt_shift) = (CTRL | SHIFT, ALT | SHIFT);
     let key = key.to_lower();
-    if at == Focus::Typing {
-        let own = match key {
-            Key::c | Key::x | Key::v | Key::a | Key::z | Key::y | Key::d | Key::i | Key::minus | Key::plus | Key::equal | Key::_0 | Key::backslash => !mods.contains(ALT),
-            Key::Left
-            | Key::Right
-            | Key::Up
-            | Key::Down
-            | Key::Home
-            | Key::End
-            | Key::Insert
-            | Key::Delete
-            | Key::BackSpace
-            | Key::Return
-            | Key::KP_Enter
-            | Key::space
-            | Key::slash
-            | Key::asciitilde => mods != ALT,
-            _ => mods == PLAIN || mods == SHIFT,
-        };
-        if own && !(Key::F1..=Key::F12).contains(&key) {
-            return None;
-        }
+    if at == Focus::Typing && stays(key, mods) {
+        return None;
     }
     let files = at == Focus::Files;
     Some(match (key, mods) {
@@ -113,6 +93,17 @@ pub fn cmd(key: Key, mods: M, at: Focus) -> Option<Cmd> {
         }
     })
 }
+/// Keys a field to type in has for itself.
+pub(super) fn stays(key: Key, mods: M) -> bool {
+    let own = match key {
+        Key::c | Key::x | Key::v | Key::a | Key::z | Key::y | Key::d | Key::i | Key::minus | Key::plus | Key::equal | Key::_0 | Key::backslash => !mods.contains(ALT),
+        Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End | Key::Insert | Key::Delete | Key::BackSpace | Key::Return | Key::KP_Enter | Key::space | Key::slash | Key::asciitilde => {
+            mods != ALT
+        }
+        _ => mods == PLAIN || mods == SHIFT,
+    };
+    own && !(Key::F1..=Key::F12).contains(&key)
+}
 /// Ctrl+Shift and a number of the number row: the views, as in Explorer.
 pub fn view(digit: u32) -> Option<(View, Option<u16>)> {
     Some(match digit {
@@ -162,7 +153,7 @@ fn press(win: &Rc<Win>, key: Key, code: u32, mods: M, phase: gtk::PropagationPha
             return Stop;
         }
     }
-    let Some(c) = cmd(key, mods, at) else { return Proceed };
+    let Some(c) = super::keymap::cmd(&super::keymap::now(), key, mods, at) else { return Proceed };
     super::acts::run(win, &half, &tab, c);
     Stop
 }

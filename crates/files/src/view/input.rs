@@ -209,6 +209,7 @@ impl Inner {
     }
 
     fn press(self: &Rc<Self>, button: u32, n: i32, x: f64, y: f64, mods: ModifierType) {
+        self.back_to.set(0.0);
         self.canvas.grab_focus();
         self.by_keys.set(false);
         self.roll_stop();
@@ -392,6 +393,7 @@ impl Inner {
         self.hands.drift.set((0.0, 0.0));
     }
     fn wheel(self: &Rc<Self>, c: &gtk::EventControllerScroll, dx: f64, dy: f64) -> glib::Propagation {
+        self.back_to.set(0.0);
         let mods = c.current_event_state();
         if mods.contains(ModifierType::CONTROL_MASK) {
             // A touchpad gives small parts of a step.
@@ -481,6 +483,13 @@ impl Inner {
             }
             (r, plan.sideways())
         };
+        self.reveal_at(r, side, glide);
+    }
+    pub(super) fn reveal_place(self: &Rc<Self>, r: Rect, glide: bool) {
+        let side = self.plan.borrow().sideways();
+        self.reveal_at(r, side, glide);
+    }
+    fn reveal_at(self: &Rc<Self>, r: Rect, side: bool, glide: bool) {
         let Some(a) = (if side { self.canvas.across() } else { self.canvas.down() }) else { return };
         let (from, to) = if side { (r.x, r.right()) } else { (r.y, r.bottom()) };
         let now = self.hands.roll.to.get().unwrap_or(a.value());
@@ -499,6 +508,7 @@ impl Inner {
     // --- keys ---
 
     fn key(self: &Rc<Self>, k: Key, mods: ModifierType) -> bool {
+        self.back_to.set(0.0);
         let (ctrl, shift, alt) =
             (mods.contains(ModifierType::CONTROL_MASK), mods.contains(ModifierType::SHIFT_MASK), mods.intersects(ModifierType::ALT_MASK | ModifierType::SUPER_MASK | ModifierType::META_MASK));
         if alt {
@@ -506,6 +516,9 @@ impl Inner {
         }
         let typing = self.hands.typed.borrow().as_ref().is_some_and(|t| t.1.elapsed() < PAUSE);
         let filtered = !self.filter.borrow().is_empty();
+        if !ctrl && !shift && self.heading_key(k) {
+            return true;
+        }
         let go = match k {
             Key::Up | Key::KP_Up => Go::Up,
             Key::Down | Key::KP_Down => Go::Down,

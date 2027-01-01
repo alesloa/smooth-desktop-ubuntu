@@ -31,10 +31,7 @@ pub fn long_menu<T: Clone + 'static>(on: &impl IsA<gtk::Widget>, all: Vec<(&'sta
         });
         list.append(&b);
     }
-    pop.connect_closed(|p| {
-        let p = p.clone();
-        smooth_kit::glib::idle_add_local_once(move || p.unparent());
-    });
+    menu::until_closed(&pop, on);
     pop.popup();
 }
 
@@ -98,14 +95,14 @@ pub fn tab(win: &Rc<Win>, h: &Rc<Half>, id: u64, x: f64, y: f64) {
     }
     let n = h.tabs.borrow().len();
     let rows = vec![
-        Item::new(names::new_tab(), Pick::New).sign("add").keys("Ctrl+T").into(),
-        Item::new(names::reopen_tab(), Pick::Reopen).sign("history").keys("Ctrl+Shift+T").enabled(!win.closed.borrow().is_empty()).into(),
+        Item::new(names::new_tab(), Pick::New).sign("add").keys(super::keymap::of("new_tab")).into(),
+        Item::new(names::reopen_tab(), Pick::Reopen).sign("history").keys(super::keymap::of("reopen_tab")).enabled(!win.closed.borrow().is_empty()).into(),
         Row::Line,
         Item::new(names::open_side(), Pick::Side).sign("layout_column_two").into(),
         Item::new(names::move_window(), Pick::Window).sign("window_new").enabled(n > 1).into(),
         Row::Line,
         Item::new(names::close_others(), Pick::Others).enabled(n > 1).into(),
-        Item::new(names::close_tab(), Pick::Close).sign("dismiss").keys("Ctrl+W").into(),
+        Item::new(names::close_tab(), Pick::Close).sign("dismiss").keys(super::keymap::of("close_tab")).into(),
     ];
     let (win, half) = (win.clone(), h.clone());
     menu::show(&h.strip.root, x, y, rows, move |p| {

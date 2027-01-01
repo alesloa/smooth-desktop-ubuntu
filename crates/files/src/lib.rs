@@ -20,6 +20,7 @@ pub mod look;
 // Menus, and the windows for choosing an app and for the settings.
 pub mod chooser;
 pub mod menu;
+mod newlink;
 pub mod settings;
 // Windows about work: progress and questions, many names at once, properties, sums.
 pub mod jobs;

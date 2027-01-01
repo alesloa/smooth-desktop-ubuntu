@@ -43,9 +43,16 @@ pub fn start(app: &gtk::Application) {
         });
     });
 }
+thread_local!(static ALL: RefCell<Option<Rc<Jobs>>> = const { RefCell::new(None) });
+/// Escape in a window of files: the same as in the window of the jobs. `false` if none can be seen.
+pub fn stop_shown(win: &gtk::Window) -> bool {
+    let Some(all) = ALL.with_borrow(|a| a.clone()).filter(|a| a.live.borrow().iter().any(|l| l.shown.get())) else { return false };
+    let win = win.clone();
+    task::spawn(async move { all.close(&win).await });
+    true
+}
 /// Shows one job. Nobody else reads its events.
 pub fn show(app: &gtk::Application, events: Receiver<Event>, say: impl Fn(Say) + 'static) {
-    thread_local!(static ALL: RefCell<Option<Rc<Jobs>>> = const { RefCell::new(None) });
     let all = ALL.with_borrow_mut(|a| a.get_or_insert_with(|| Jobs::new(app)).clone());
     task::spawn(all.follow(events, Rc::new(say)));
 }

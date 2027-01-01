@@ -128,7 +128,7 @@ impl Name {
         match w {
             Work::Rename(_) => Name::Rename,
             Work::Trash(_) | Work::Delete(_) | Work::EmptyTrash => Name::Delete,
-            Work::NewFolder { .. } | Work::NewFile { .. } | Work::Link { .. } | Work::Undo | Work::Redo => Name::Create,
+            Work::NewFolder { .. } | Work::NewFile { .. } | Work::Link { .. } | Work::LinkAs { .. } | Work::Undo | Work::Redo => Name::Create,
             Work::Move { .. } => Name::Move,
             Work::Copy { .. } => Name::Copy,
             Work::Restore(_) => Name::Restore,

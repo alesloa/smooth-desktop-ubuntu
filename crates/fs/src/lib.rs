@@ -24,6 +24,7 @@ pub mod clip;
 pub mod icons;
 pub mod open;
 pub mod preview;
+pub mod share;
 pub mod thumbs;
 
 pub use entry::Entry;

@@ -3,7 +3,8 @@ mod acts;
 mod address;
 mod args;
 mod half;
-mod keys;
+pub(crate) mod keymap;
+pub(crate) mod keys;
 mod lay;
 mod menus;
 pub(crate) mod names;
@@ -111,12 +112,12 @@ pub(crate) struct Start {
 fn open_args(app: &gtk::Application, args: Args, cwd: PathBuf) {
     let wanted = !args.open.is_empty() || !args.select.is_empty();
     // The window comes first, and what has to be asked of the disk after it.
-    let old = if args.new_window || !wanted { None } else { all().last().cloned() };
+    let s = prefs::settings();
+    let old = if args.new_window || !wanted || !s.one_window { None } else { all().last().cloned() };
     let (w, fresh) = match old {
         Some(w) => (w, false),
         None => (Win::new(app), true),
     };
-    let s = prefs::settings();
     if fresh && !wanted {
         if !s.restore_tabs || all().len() > 1 {
             w.add(vec![Target::new(start())]);
@@ -370,7 +371,7 @@ impl Win {
                 if let Location::Uri(uri) = to {
                     return self.address_of(h, tab, uri);
                 }
-                tab.trail.borrow_mut().leave(chosen);
+                tab.trail.borrow_mut().leave(chosen, tab.files().map_or(0.0, |v| v.scroll()));
                 // One up: the folder one came from is chosen.
                 let from = tab.place();
                 let select = match (&from, &to) {
@@ -441,9 +442,12 @@ impl Win {
             return h.focus();
         }
         let chosen = tab.files().map(|v| v.selection().into_iter().map(|e| e.path).collect()).unwrap_or_default();
-        tab.trail.borrow_mut().leave(chosen);
+        tab.trail.borrow_mut().leave(chosen, tab.files().map_or(0.0, |v| v.scroll()));
         let Some(to) = tab.trail.borrow_mut().step(by) else { return };
         h.show(tab, &to.at, to.chosen);
+        if let Some(v) = tab.files() {
+            v.scroll_back(to.scroll);
+        }
         h.focus();
     }
     pub fn trail_menu(self: &Rc<Self>, h: &Rc<Half>, on: &gtk::Widget, back: bool) {
@@ -520,6 +524,10 @@ impl Win {
         }
         if tab.under.borrow().is_some() {
             self.step(h, tab, -1);
+            return glib::Propagation::Stop;
+        }
+        // As in the original, but only when Escape has nothing else to do here.
+        if crate::jobs::stop_shown(self.kit.win.upcast_ref()) {
             return glib::Propagation::Stop;
         }
         glib::Propagation::Proceed
@@ -684,7 +692,7 @@ impl Win {
                     h.focus();
                 });
             }
-            address::Act::Search { text, all } => self.search(h, &tab, &text, all),
+            address::Act::Search { text, scope } => self.search(h, &tab, &text, scope),
             address::Act::Filter(text) => {
                 if let Some(v) = tab.files() {
                     v.filter(&text)
@@ -695,7 +703,7 @@ impl Win {
             address::Act::Down => h.focus(),
         }
     }
-    fn search(self: &Rc<Self>, h: &Rc<Half>, tab: &Rc<Tab>, text: &str, all: bool) {
+    fn search(self: &Rc<Self>, h: &Rc<Half>, tab: &Rc<Tab>, text: &str, scope: address::Scope) {
         let under = tab.under.borrow().clone().unwrap_or_else(|| tab.place());
         if text.trim().is_empty() {
             if tab.under.take().is_some() {
@@ -708,11 +716,11 @@ impl Win {
             return;
         }
         let folder = match &under {
-            Location::Folder(p) if !all => Some(p.as_path()),
-            Location::Archive { file, .. } if !all => file.parent(),
+            Location::Folder(p) => scope.of(p),
+            Location::Archive { file, .. } => file.parent().and_then(|p| scope.of(p)),
             _ => None,
         };
-        let to = Location::Search(Box::new(Query::new(text, folder)));
+        let to = Location::Search(Box::new(Query::new(text, folder.as_deref())));
         if tab.place() != to {
             tab.under.replace(Some(under));
             h.show(tab, &to, vec![]);

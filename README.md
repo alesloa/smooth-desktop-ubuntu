@@ -87,6 +87,8 @@ Each of these can be handed back to GNOME in the settings.
 | <kbd>F9</kbd>, <kbd>Alt</kbd>+<kbd>P</kbd> | side pane, details |
 | <kbd>Ctrl</kbd>+<kbd>,</kbd> | settings |
 
+Most of them can be changed in the settings of the explorer, under *Shortcuts*.
+
 </details>
 
 ## Getting it
@@ -167,7 +169,8 @@ The clipboard list is a folder on your computer and nothing else. It can be swit
 - There is no *Permanent mode*. It replaces a part of Windows that Ubuntu does not have.
 - Workspaces, the overview and the tool for screenshots stay with GNOME, and so do swipes on the touchpad.
 - The desktop itself stays with Ubuntu, with its icons and its menu.
-- Not here yet: *Share*, web pages shown as pages in the quick look, and a version for ARM64.
+- *Share* gives files to Telegram, LocalSend, a mail, Bluetooth and programs of your own, because Ubuntu has no window for sharing like that of Windows.
+- Not here yet: web pages shown as pages in the quick look, and a version for ARM64.
 - The typeface is Selawik and the icons are Fluent UI System Icons, because those of Windows may not be given away.
 
 ## Who made it

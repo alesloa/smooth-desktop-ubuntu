@@ -149,9 +149,13 @@ impl Inner {
         }
         s.save();
         s.translate(&graphene::Point::new(-x as f32, -y as f32));
+        let on = self.on_heading().filter(|_| self.by_keys.get() && self.awake());
         for g in plan.headings(&seen) {
             if let Some(one) = shown.sections.get(g) {
                 self.paint_heading(s, &p, &plan.heading(g), one, self.hot_heading.get() == Some(g));
+                if on == Some(g) {
+                    outline(s, &plan.heading(g).inset(6.0, 3.0), p.accent.alpha(0.8), 10.0, 1.0);
+                }
             }
         }
         let chosen = self.chosen.borrow();
@@ -182,6 +186,9 @@ impl Inner {
             }
             if focus && self.by_keys.get() && chosen.focus == Some(item.id) {
                 outline(s, &c, p.accent.alpha(0.8), 10.0, 1.0);
+            }
+            if clip::is_copied(&item.e.path) {
+                outline(s, &c, p.accent.alpha(0.55), 10.0, 1.0);
             }
             let cut = clip::is_cut(&item.e.path);
             if cut {

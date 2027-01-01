@@ -85,6 +85,12 @@ pub fn run(w: &Rc<Win>, h: &Rc<Half>, t: &Rc<Tab>, cmd: Cmd) {
             });
         }
         Cmd::Restore => on.job(Work::Restore(chosen)),
+        Cmd::RestoreAll => on.spawn(move |on| async move {
+            let all = task::background(|| smooth_fs::trash::list(&Default::default())).await.unwrap_or_default();
+            if !all.is_empty() {
+                on.work(Work::Restore(all)).await;
+            }
+        }),
         Cmd::EmptyTrash => on.spawn(move |on| async move {
             let all = task::background(|| smooth_fs::trash::list(&Default::default())).await.unwrap_or_default();
             if !all.is_empty() && crate::jobs::may_empty(&parent, all.len()).await {
@@ -123,6 +129,20 @@ pub fn run(w: &Rc<Win>, h: &Rc<Half>, t: &Rc<Tab>, cmd: Cmd) {
                 on.make(Work::NewFile { at, name, template })
             }
         }
+        Cmd::NewLink => {
+            if let Some(at) = dir {
+                on.spawn(move |on| async move {
+                    if let Some(done) = crate::newlink::link(&parent, at).await {
+                        on.show(done)
+                    }
+                })
+            }
+        }
+        Cmd::NewType => on.spawn(move |on| async move {
+            if let Some(done) = crate::newlink::kind(&parent).await {
+                on.show(done)
+            }
+        }),
         Cmd::FolderWithSelection => {
             let from = paths();
             let Some(at) = dir.filter(|_| !from.is_empty()) else { return };
@@ -188,12 +208,19 @@ pub fn run(w: &Rc<Win>, h: &Rc<Half>, t: &Rc<Tab>, cmd: Cmd) {
             let i = all.iter().position(|e| e.path == first.path).unwrap_or(0);
             look.show(all, i);
         }
-        Cmd::Terminal => {
+        Cmd::Sizes => _ = t.files().map(|v| v.measure()),
+        Cmd::RunInTerminal => {
+            if let Some(Err(e)) = chosen.first().filter(|e| open::can_run(e)).map(open::run_in_terminal) {
+                w.toast(&e)
+            }
+        }
+        Cmd::Terminal | Cmd::TerminalAsAdmin => {
+            let start = if cmd == Cmd::Terminal { open::terminal } else { open::terminal_as_admin };
             let to = match &chosen[..] {
                 [e] if e.folder && !in_archive => Some(e.path.clone()),
                 _ => dir.or_else(|| chosen.first().and_then(|e| e.path.parent().map(Into::into))),
             };
-            if let Some(Err(e)) = to.map(|p| open::terminal(&p)) {
+            if let Some(Err(e)) = to.map(|p| start(&p)) {
                 w.toast(&e)
             }
         }
@@ -279,6 +306,8 @@ pub fn run(w: &Rc<Win>, h: &Rc<Half>, t: &Rc<Tab>, cmd: Cmd) {
         Cmd::Address => h.address.edit(None),
         Cmd::AddressWith(c) => h.address.edit(Some(c)),
         Cmd::HomeFolder => w.go(h, t, Location::Folder(glib::home_dir()), How::Here, vec![]),
+        // There the names are all there is to search.
+        Cmd::Search if at == Location::Trash => h.address.filter(),
         Cmd::Search => h.address.search(),
         Cmd::Filter => h.address.filter(),
         Cmd::NewTab => w.new_tab(h),
@@ -329,6 +358,10 @@ pub fn open_paths(w: &Rc<Win>, h: &Rc<Half>, t: &Rc<Tab>, all: Vec<PathBuf>) {
 fn inner(e: &Entry) -> Option<Location> {
     let zip = || e.inside.is_none() && !e.broken && archive::is(&e.name) && e.path.is_absolute();
     e.place().or_else(|| zip().then(|| Location::Archive { file: e.path.clone(), inside: String::new() }))
+}
+/// Whether an archive is for another app. One that is open already is gone through here.
+fn goes_out(to: &Location, outside: bool) -> bool {
+    outside && matches!(to, Location::Archive { inside, .. } if inside.is_empty())
 }
 /// The name without its ending. `Photos.tar.gz` has two of them.
 fn stem(p: &Path, folder: bool) -> String {
@@ -443,7 +476,8 @@ impl On {
     fn open(&self, all: Vec<Entry>) {
         let at = self.t.place();
         let one = all.len() == 1;
-        let (places, files): (Vec<_>, Vec<_>) = all.into_iter().map(|e| (inner(&e), e)).partition(|(p, _)| p.is_some());
+        let outside = prefs::settings().archives_outside;
+        let (places, files): (Vec<_>, Vec<_>) = all.into_iter().map(|e| (inner(&e).filter(|p| !goes_out(p, outside)), e)).partition(|(p, _)| p.is_some());
         for to in places.into_iter().filter_map(|(p, _)| p) {
             self.w.go(&self.h, &self.t, to, if one { How::Here } else { How::Tab { front: false } }, vec![]);
         }
@@ -531,6 +565,12 @@ mod tests {
         assert_eq!(stem(Path::new("/a/Photos 1.2.zip"), false), "Photos 1.2");
         assert_eq!(stem(Path::new("/a/.hidden"), false), ".hidden");
         assert_eq!(stem(Path::new("/a/My.folder"), true), "My.folder");
+    }
+    #[test]
+    fn archives_can_be_for_another_app() {
+        let zip = |inside: &str| Location::Archive { file: "/a/b.zip".into(), inside: inside.into() };
+        assert!(goes_out(&zip(""), true) && !goes_out(&zip(""), false));
+        assert!(!goes_out(&zip("c"), true) && !goes_out(&Location::Folder("/a".into()), true));
     }
     #[test]
     fn what_was_found_is_read_again_after_a_job() {

@@ -153,6 +153,11 @@ impl Kept {
         }
         self.folders.retain(|_, f| f.picked() || f.score > 0.0);
     }
+    fn set_order_everywhere(&mut self, order: Order) {
+        self.everywhere.order = Some(order);
+        self.folders.iter_mut().filter(|(k, _)| !k.ends_with(':')).for_each(|(_, f)| f.order = None);
+        self.folders.retain(|_, f| f.picked() || f.score > 0.0);
+    }
     fn visit(&mut self, path: &str, today: u32) {
         let f = self.folders.entry(path.into()).or_default();
         (f.score, f.day) = (f.score_on(today) + 1.0, today);
@@ -220,6 +225,11 @@ pub fn set_look_everywhere(look: &Look) {
     kept(|k| k.set_everywhere(look));
     look_changed();
 }
+/// "Use this order in all folders": the one picked for a single folder goes, its view stays.
+pub fn set_order_everywhere(order: Order) {
+    kept(|k| k.set_order_everywhere(order));
+    look_changed();
+}
 fn look_changed() {
     save_soon(true, false);
     ON_LOOK.with_borrow(Clone::clone).iter().for_each(|f| f());
@@ -285,6 +295,10 @@ pub struct Settings {
     pub typing_filters: bool,
     pub single_click: bool,
     pub ask_before_trash: bool,
+    /// Archives open in the usual app for them, not like folders.
+    pub archives_outside: bool,
+    /// What other programs ask for comes in a tab of the window that is there.
+    pub one_window: bool,
     pub compact: bool,
     pub side_pane: bool,
     pub side_width: i32,
@@ -297,6 +311,17 @@ pub struct Settings {
     pub hover: bool,
     /// Open the tabs of the last time.
     pub restore_tabs: bool,
+    pub look_by: LookBy,
+}
+/// How the space bar shows a file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LookBy {
+    /// A tap leaves it open, and held it is there for as long as the key is down.
+    #[default]
+    Both,
+    Hold,
+    Tap,
 }
 impl Default for Settings {
     fn default() -> Settings {
@@ -306,6 +331,8 @@ impl Default for Settings {
             typing_filters: false,
             single_click: false,
             ask_before_trash: false,
+            archives_outside: false,
+            one_window: true,
             compact: false,
             side_pane: true,
             side_width: 230,
@@ -315,6 +342,7 @@ impl Default for Settings {
             thumbnails: true,
             hover: true,
             restore_tabs: false,
+            look_by: LookBy::Both,
         }
     }
 }
@@ -377,6 +405,18 @@ mod tests {
         k.set(&at("/a"), &k.look(&at("/a"), plain()), &wide, 1);
         assert_eq!(k.look(&at("/b"), plain()).columns, [(SortBy::Name, 500)], "widths are for all folders");
         assert_ne!(k.look(&Location::Recent, usual(&Location::Recent)).columns, [(SortBy::Name, 500)]);
+    }
+    #[test]
+    fn one_order_for_all_leaves_the_views_alone() {
+        let mut k = Kept::default();
+        let by = |by| Order { by, ..Order::default() };
+        k.set(&at("/a"), &plain(), &Look { order: by(SortBy::Type), ..icons(64) }, 1);
+        k.set(&Location::Trash, &plain(), &Look { order: by(SortBy::Type), ..plain() }, 1);
+        k.set_order_everywhere(by(SortBy::Size));
+        let l = k.look(&at("/a"), plain());
+        assert_eq!((l.order.by, l.view, l.zoom), (SortBy::Size, View::Icons, 64));
+        assert_eq!(k.look(&at("/b"), plain()).order.by, SortBy::Size);
+        assert_eq!(k.look(&Location::Trash, usual(&Location::Trash)).order.by, SortBy::Type, "the trash keeps its own");
     }
     #[test]
     fn rarely_used_folders_are_forgotten_but_not_what_was_picked() {

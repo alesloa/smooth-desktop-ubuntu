@@ -7,6 +7,7 @@ mod canvas;
 mod columns;
 mod drag;
 pub(crate) mod extra;
+mod fold;
 mod geom;
 mod input;
 mod model;
@@ -104,12 +105,16 @@ struct Inner {
     line: Cell<f64>,
     /// What the folders hold, and nothing for those that cannot be read.
     sizes: RefCell<HashMap<u64, Option<u64>>>,
+    /// Folders somebody wants to know the size of, also when the settings do not ask for it.
+    asked: RefCell<HashSet<u64>>,
     measuring: Cell<bool>,
     made: paint::Made,
 
     chosen: RefCell<Chosen>,
     hot: Cell<Option<u64>>,
     hot_heading: Cell<Option<usize>>,
+    /// The group whose heading has the focus, as long as no file has it.
+    heading: Cell<Option<i64>>,
     hot_title: Cell<Option<columns::Spot>>,
     /// The folder something would be dropped on.
     lit: Cell<Option<u64>>,
@@ -133,6 +138,8 @@ struct Inner {
     /// Files that will be chosen as soon as they are there.
     awaited: RefCell<(Vec<u64>, Option<Instant>, bool)>,
     told: Cell<bool>,
+    /// Where it was scrolled to when somebody was here before, until it is there or somebody does something else.
+    back_to: Cell<f64>,
     count: RefCell<Vec<Rc<dyn Fn(Count)>>>,
 }
 
@@ -188,11 +195,13 @@ impl FolderView {
             name_w: Cell::default(),
             line: Cell::new(0.0),
             sizes: RefCell::default(),
+            asked: RefCell::default(),
             measuring: Cell::default(),
             made: Default::default(),
             chosen: RefCell::default(),
             hot: Cell::default(),
             hot_heading: Cell::default(),
+            heading: Cell::default(),
             hot_title: Cell::default(),
             lit: Cell::default(),
             by_keys: Cell::default(),
@@ -209,6 +218,7 @@ impl FolderView {
             watch: RefCell::default(),
             awaited: RefCell::default(),
             told: Cell::default(),
+            back_to: Cell::default(),
             count: RefCell::default(),
         });
         inner.connect();
@@ -223,6 +233,15 @@ impl FolderView {
     }
     pub fn reload(&self) {
         self.0.read(false)
+    }
+    /// How far it is scrolled, for the way back.
+    pub fn scroll(&self) -> f64 {
+        let (x, y) = self.0.canvas.offset();
+        x + y
+    }
+    /// After `show`: there again as soon as the files are.
+    pub fn scroll_back(&self, to: f64) {
+        self.0.back_to.set(to);
     }
     pub fn focus(&self) {
         self.0.canvas.grab_focus();
@@ -266,6 +285,16 @@ impl FolderView {
     /// Keeps it for this place as well.
     pub fn set_look(&self, look: Look) {
         self.0.set_look(look)
+    }
+    /// Counts what the chosen folders hold, or all of them if nothing is chosen.
+    pub fn measure(&self) {
+        let taken = self.0.taken();
+        let from = if taken.is_empty() { self.0.shown.borrow().items.to_vec() } else { taken };
+        let all: Vec<u64> = from.iter().filter(|i| i.e.folder).map(|i| i.id).collect();
+        // Once more for those that were counted before.
+        self.0.sizes.borrow_mut().retain(|id, _| !all.contains(id));
+        self.0.asked.borrow_mut().extend(all);
+        self.0.measure_folders();
     }
     /// Bigger or smaller by steps: from the details over the list to the biggest pictures.
     pub fn zoom(&self, by: i32) {
@@ -369,8 +398,10 @@ impl Inner {
         self.look.replace(prefs::look(at));
         self.filter.take();
         self.folded.borrow_mut().clear();
+        self.heading.set(None);
         self.chosen.take();
         self.sizes.borrow_mut().clear();
+        self.asked.borrow_mut().clear();
         self.made.forget();
         self.name_w.set((0.0, false));
         self.shown.take();
@@ -380,6 +411,7 @@ impl Inner {
         self.watch.take();
         self.settings.replace(prefs::settings());
         self.awaited.replace((select.iter().map(|p| model::id(p)).collect(), None, true));
+        self.back_to.set(0.0);
         self.update_pill();
         self.roll_stop();
         self.relayout();
@@ -505,6 +537,7 @@ impl Inner {
             self.made.forget_texts();
             self.measure_names();
         });
+        self.go_back();
         self.say_where();
         self.find_awaited();
         self.point_again();
@@ -513,6 +546,20 @@ impl Inner {
         self.canvas.queue_draw();
         self.head.queue_draw();
         self.tell();
+    }
+    /// To where it was scrolled before. The files come in parts, and only with the last one is it the same place again.
+    fn go_back(&self) {
+        let to = self.back_to.get();
+        if to == 0.0 || self.shown.borrow().items.is_empty() {
+            return;
+        }
+        let side = self.plan.borrow().sideways();
+        if let Some(a) = if side { self.canvas.across() } else { self.canvas.down() } {
+            a.set_value(to);
+        }
+        if self.state.get() == State::Ready {
+            self.back_to.set(0.0);
+        }
     }
     fn changed(self: &Rc<Self>, c: Change) {
         let paths = match c {
@@ -561,7 +608,8 @@ impl Inner {
     }
     /// What the folders hold, if the settings ask for it: those on the screen first, the others only when they decide the order.
     fn measure_folders(self: &Rc<Self>) {
-        if !self.settings.borrow().folder_sizes || self.look.borrow().view != View::Details || self.state.get() != State::Ready || self.measuring.replace(true) {
+        let wanted = self.counts_all() || !self.asked.borrow().is_empty();
+        if !wanted || self.state.get() != State::Ready || self.measuring.replace(true) {
             return;
         }
         let (me, stop) = (self.me.clone(), self.stop.borrow().clone());
@@ -575,6 +623,10 @@ impl Inner {
                 let Ok(sum) = sum.await else { return };
                 let Some(me) = me.upgrade().filter(|_| !stop.is()) else { return };
                 me.sizes.borrow_mut().insert(item.id, sum);
+                me.asked.borrow_mut().remove(&item.id);
+                if me.chosen.borrow().has(item.id) {
+                    me.tell();
+                }
                 me.made.forget_texts();
                 me.canvas.queue_draw();
                 some = true;
@@ -594,9 +646,17 @@ impl Inner {
             }
         });
     }
+    /// The settings want the sizes of all folders, and there is a column for them.
+    fn counts_all(&self) -> bool {
+        self.settings.borrow().folder_sizes && self.look.borrow().view == View::Details
+    }
     fn next_folder(&self) -> Option<Item> {
         let (shown, sizes, seen) = (self.shown.borrow(), self.sizes.borrow(), self.seen());
-        let open = |i: &&Item| i.e.folder && i.e.link.is_none() && !sizes.contains_key(&i.id);
+        let (asked, all) = (self.asked.borrow(), self.counts_all());
+        if let Some(i) = shown.items.iter().find(|i| asked.contains(&i.id) && !sizes.contains_key(&i.id)) {
+            return Some(i.clone());
+        }
+        let open = |i: &&Item| all && i.e.folder && i.e.link.is_none() && !sizes.contains_key(&i.id);
         let mut first = None;
         self.plan.borrow().each_in(&seen, false, |i| {
             if first.is_none() {
@@ -724,6 +784,7 @@ impl Inner {
         self.close_field(false);
         if old.group != look.group {
             self.folded.borrow_mut().clear();
+            self.heading.set(None);
         }
         let order = old.order != look.order || old.group != look.group;
         if order && self.state.get() == State::Ready {

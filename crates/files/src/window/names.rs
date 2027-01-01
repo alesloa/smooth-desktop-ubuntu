@@ -109,9 +109,6 @@ pub fn release_right() -> &'static str {
 pub fn release_left() -> &'static str {
     t!("Отпустите, чтобы открыть слева", "Release to open on the left", ar: "أفلت للفتح على اليسار", ja: "離すと左側に開きます", pt: "Solte para abrir à esquerda", zh: "松开以在左侧打开", es: "Suelta para abrir a la izquierda", de: "Loslassen, um links zu öffnen", fr: "Relâchez pour ouvrir à gauche", tr: "Bırakınca solda açılır", tw: "放開即可在左側開啟", ko: "놓으면 왼쪽에서 열립니다", uk: "Відпустіть, щоб відкрити ліворуч", pl: "Upuść, aby otworzyć po lewej")
 }
-pub fn type_chosen() -> &'static str {
-    t!("Тип", "Type", ar: "النوع", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", fr: "Type", tr: "Tür", tw: "類型", ko: "유형", uk: "Тип", pl: "Typ")
-}
 pub fn settings() -> &'static str {
     t!("Параметры", "Settings", ar: "الإعدادات", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", ko: "설정", uk: "Параметри", pl: "Ustawienia")
 }
@@ -120,6 +117,9 @@ pub fn here() -> &'static str {
 }
 pub fn connect() -> &'static str {
     t!("Подключить сетевой диск…", "Map network drive…", ar: "تعيين محرك أقراص الشبكة…", ja: "ネットワーク ドライブの割り当て…", pt: "Mapear unidade de rede…", zh: "映射网络驱动器…", es: "Conectar a unidad de red…", fr: "Connecter un lecteur réseau…", ko: "네트워크 드라이브 연결…", tw: "連線網路磁碟機…", uk: "Підключити мережевий диск…", de: "Netzlaufwerk verbinden…", pl: "Mapuj dysk sieciowy…")
+}
+pub fn this_drive() -> &'static str {
+    t!("Этот диск", "This drive", ar: "محرك الأقراص هذا", ja: "このドライブ", pt: "Esta unidade", zh: "当前驱动器", es: "Esta unidad", de: "Dieses Laufwerk", fr: "Ce lecteur", tr: "Bu sürücü", tw: "目前磁碟機", ko: "이 드라이브", uk: "Цей диск", pl: "Ten dysk")
 }
 pub fn all_drives() -> &'static str {
     t!("Все диски", "All drives", ar: "كل محركات الأقراص", ja: "全ドライブ", pt: "Todas as unidades", zh: "所有驱动器", es: "Todas las unidades", de: "Alle Laufwerke", fr: "Tous les lecteurs", tr: "Tüm sürücüler", tw: "所有磁碟機", ko: "모든 드라이브", uk: "Усі диски", pl: "Wszystkie dyski")
