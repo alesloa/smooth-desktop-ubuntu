@@ -14,7 +14,7 @@ pub fn read(path: &Path) -> Option<String> {
         match std::fs::read(path) {
             Ok(b) => {
                 if let Some(b) = b.strip_prefix(&[0xff, 0xfe]) {
-                    // What Notepad calls Unicode.
+                    // What some editors on Windows call Unicode.
                     return Some(String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>()));
                 }
                 let b = b.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&b);

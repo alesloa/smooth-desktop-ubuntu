@@ -1,6 +1,7 @@
 //! What makes the bar feel alive: coming out from under the pointer, icons that give way and hop,
 //! light spreading from a click. All of it runs in the compositor. Sizes are physical pixels.
-use crate::glass::{fade, go, scale, single, span, ui_color, Glass};
+use crate::comp::*;
+use crate::glass::{fade, go, scale, span, ui_color, Glass};
 use crate::{Bitmap, Gfx, Painter};
 use smooth_motion::Spring;
 use smooth_shapes::color::Color;
@@ -8,9 +9,6 @@ use smooth_shapes::Rect;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use windows::core::*;
-use windows::UI::Composition::*;
-use windows_numerics::{Vector2, Vector3};
 
 /// How far something is from its place, and how large.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,7 +85,7 @@ pub fn dip(v: &Visual, down: f32, on: Option<Spring>) -> Result<()> {
     let a = v.Compositor()?.CreateSpringScalarAnimation()?;
     a.SetDampingRatio(s.zeta)?;
     a.SetPeriod(span(s.period()))?;
-    a.SetFinalValue(&single(0.0)?)?;
+    a.SetFinalValue(0.0)?;
     a.SetInitialVelocity(down * s.omega * 1.7)?;
     v.StartAnimation(h!("Offset.Y"), &a)?;
     scale(v, None, 1.0, on, Duration::ZERO)

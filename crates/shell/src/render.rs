@@ -21,66 +21,61 @@ use smooth_core::usage::{Plan, Window};
 use smooth_core::{rect, Rect};
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
+use smooth_platform::Result;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::Result;
-use windows::Win32::System::WinRT::*;
 
 /// `what out.png [light] [en|pl|ru|…] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`
 /// With an accent the picture is used as it is, so that several views can be put back into one scene.
 pub fn run(args: &[String]) -> Result<()> {
-    unsafe {
-        RoInitialize(RO_INIT_SINGLETHREADED)?;
-        let _queue = CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?;
-        let has = |f: &str| args.iter().any(|a| a == f);
-        let val = |f: &str| args.iter().find_map(|a| a.strip_prefix(f)?.strip_prefix('='));
-        smooth_core::i18n::set_language(args.iter().find(|a| smooth_core::i18n::find(a).is_some()).map_or("en", |a| a.as_str()));
-        let gfx = Gfx::new()?;
-        gfx.shared.set_locale(smooth_core::i18n::tag());
-        let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
-        let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
-        let name = args.first().map_or("bar", |s| s.as_str());
-        if name == "layers" {
-            let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
-            let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && smooth_core::i18n::find(a).is_none() && !a.contains('=')).collect();
-            // Sharp enough to be seen from up close.
-            crate::icons::SIZE.store(256, std::sync::atomic::Ordering::Relaxed);
-            let picture = |f: &str| val(f).and_then(|p| os::image::load(p, 512).ok()).map(|p| Bitmap::new(p.w, p.h, p.bgra));
-            let mut icons = std::collections::HashMap::from([("Notes".to_string(), picture("icon"))]);
-            icons.insert(format!("{}{}", crate::icons::FACE, val("face").unwrap_or("")), picture("face"));
-            let staged = || {
-                let mut st = demo(!has("light"), None, val("accent").and_then(Color::parse));
-                st.notes[0].face = val("face").map(|f| smooth_core::toast::Face { path: f.into(), round: true });
-                if let Some(p) = val("cover").and_then(|p| os::image::load(p, 640).ok()) {
-                    let tint = smooth_core::color::accent(&p.rgba());
-                    st.cover = Some((Arc::new(p.clone()), Bitmap::new(p.w, p.h, p.bgra), tint));
-                }
-                st
-            };
-            return layers(&gfx, staged, icons, &dir, &names, scale);
-        }
-        let Some(list) = pick(&mut st, name) else {
-            eprintln!("unknown view: {name}");
-            std::process::exit(2);
-        };
-        let out = args.get(1).cloned().unwrap_or("out.png".into());
-        // The first pass finds out which pictures are needed.
-        for _ in 0..2 {
-            gfx.shared.cut();
-            let (w, h, px) = paint(&gfx, &st, &list, scale)?;
-            let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
-            for k in wanted {
-                let i = crate::icons::load(&k, None).map(|p| Bitmap::new(p.w, p.h, p.bgra));
-                st.icons.borrow_mut().insert(k, i);
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let val = |f: &str| args.iter().find_map(|a| a.strip_prefix(f)?.strip_prefix('='));
+    smooth_core::i18n::set_language(args.iter().find(|a| smooth_core::i18n::find(a).is_some()).map_or("en", |a| a.as_str()));
+    let gfx = Gfx::new()?;
+    gfx.shared.set_locale(smooth_core::i18n::tag());
+    let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
+    let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
+    let name = args.first().map_or("bar", |s| s.as_str());
+    if name == "layers" {
+        let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
+        let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && smooth_core::i18n::find(a).is_none() && !a.contains('=')).collect();
+        // Sharp enough to be seen from up close.
+        crate::icons::SIZE.store(256, std::sync::atomic::Ordering::Relaxed);
+        let picture = |f: &str| val(f).and_then(|p| os::image::load(p, 512).ok()).map(|p| Bitmap::new(p.w, p.h, p.bgra));
+        let mut icons = std::collections::HashMap::from([("Notes".to_string(), picture("icon"))]);
+        icons.insert(format!("{}{}", crate::icons::FACE, val("face").unwrap_or("")), picture("face"));
+        let staged = || {
+            let mut st = demo(!has("light"), None, val("accent").and_then(Color::parse));
+            st.notes[0].face = val("face").map(|f| smooth_core::toast::Face { path: f.into(), round: true });
+            if let Some(p) = val("cover").and_then(|p| os::image::load(p, 640).ok()) {
+                let tint = smooth_core::color::accent(&p.rgba());
+                st.cover = Some((Arc::new(p.clone()), Bitmap::new(p.w, p.h, p.bgra), tint));
             }
-            os::image::save_png(std::path::Path::new(&out), &Pixels { w, h, bgra: px })?;
-        }
-        for s in gfx.shared.cut() {
-            eprintln!("does not fit: {s}");
-        }
-        Ok(())
+            st
+        };
+        return layers(&gfx, staged, icons, &dir, &names, scale);
     }
+    let Some(list) = pick(&mut st, name) else {
+        eprintln!("unknown view: {name}");
+        std::process::exit(2);
+    };
+    let out = args.get(1).cloned().unwrap_or("out.png".into());
+    // The first pass finds out which pictures are needed.
+    for _ in 0..2 {
+        gfx.shared.cut();
+        let (w, h, px) = paint(&gfx, &st, &list, scale)?;
+        let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
+        for k in wanted {
+            let i = crate::icons::load(&k, None).map(|p| Bitmap::new(p.w, p.h, p.bgra));
+            st.icons.borrow_mut().insert(k, i);
+        }
+        os::image::save_png(std::path::Path::new(&out), &Pixels { w, h, bgra: px })?;
+    }
+    for s in gfx.shared.cut() {
+        eprintln!("does not fit: {s}");
+    }
+    Ok(())
 }
 
 fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
@@ -149,7 +144,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "switcher" => What::Switcher,
         "windows" => What::Windows("Notes".into()),
         "media-preview" | "media-paused" => {
-            let id = "MSEdge";
+            let id = "firefox_firefox.desktop";
             st.players.push(os::media::Player { key: 1, app: id.into(), playing: name == "media-preview", can_play_pause: true, can_prev: true, can_next: true });
             st.owner.insert(401, id.into());
             st.wins.push(os::wins::Win { hwnd: 401, title: "Northern Lights – The Quiet Hours".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: true, monitor: 1 });
@@ -159,12 +154,12 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "quick" => What::Quick(Quick::Main),
         "tray-quick" | "tray-pins" | "tray-bar" => {
             for (id, label) in [
-                ("Microsoft.Windows.Explorer", "Explorer"),
-                (r"C:\Windows\System32\notepad.exe", "Notepad"),
-                (r"C:\Windows\System32\Taskmgr.exe", "Task Manager"),
-                ("MSEdge", "Microsoft Edge"),
-                (r"C:\Windows\System32\SnippingTool.exe", "Snipping Tool"),
-                (r"C:\Windows\System32\mstsc.exe", "Remote Desktop"),
+                ("org.gnome.Nautilus.desktop", "Files"),
+                ("org.gnome.TextEditor.desktop", "Text Editor"),
+                ("net.nokyan.Resources.desktop", "Resources"),
+                ("firefox_firefox.desktop", "Firefox"),
+                ("org.gnome.Snapshot.desktop", "Camera"),
+                ("org.gnome.Ptyxis.desktop", "Terminal"),
             ] {
                 let Some(p) = crate::icons::load(id, None) else { continue };
                 let i = st.tray.len();
@@ -181,7 +176,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             match name {
                 "tray-bar" => {
                     st.cfg.bar.order.retain(|i| !matches!(i, Island::Wallpaper | Island::Github | Island::Ai));
-                    st.tasks.retain(|t| matches!(t.id.as_str(), "Microsoft.Windows.Explorer" | "MSEdge" | "Notes"));
+                    st.tasks.retain(|t| matches!(t.id.as_str(), "org.gnome.Nautilus.desktop" | "firefox_firefox.desktop" | "Notes"));
                     st.code = None;
                     return Some(vec![]);
                 }
@@ -243,7 +238,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     }])
 }
 
-/// Somebody has been copying for a while; the pictures are the ones Windows comes with.
+/// Somebody has been copying for a while; the pictures are the ones Ubuntu comes with.
 fn copy(st: &mut State) {
     let utc = os::util::now();
     let mut put = |k, ago, p| {
@@ -251,19 +246,19 @@ fn copy(st: &mut State) {
     };
     let mut at = 86400 * 3;
     for (i, name) in [
-        "Screen\\img105",
-        "Wallpaper\\ThemeB\\img25",
-        "Wallpaper\\ThemeC\\img30",
-        "Screen\\img104",
-        "Wallpaper\\ThemeD\\img33",
-        "Wallpaper\\ThemeA\\img21",
-        "Wallpaper\\Windows\\img19",
-        "Screen\\img101",
+        "mizuno-as-Winter_Grand_Triangle.jpg",
+        "mizuno-as-Big_Dipper.jpg",
+        "manuej-Vor.jpg",
+        "mendhak-Red_Acer.jpg",
+        "endycal-Flying_Boxes_Dark.png",
+        "iryge-Anomaly.png",
+        "cnusr25-Simple_Raccoon_Light.png",
+        "mendhak-Bluebells_Suspended_In_Time.jpg",
     ]
     .into_iter()
     .enumerate()
     {
-        let path = format!("C:\\Windows\\Web\\{name}.jpg");
+        let path = format!("/usr/share/backgrounds/{name}");
         if let Ok(Pixels { w, h, .. }) = os::image::load(&path, 4096) {
             let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
             put(StashKind::Image(path), at, Some(Picture { w, h, bytes, shot: i % 2 == 1 }));
@@ -276,7 +271,7 @@ fn copy(st: &mut State) {
         200,
         None,
     );
-    put(StashKind::Files(vec![r"C:\Windows\notepad.exe".into(), r"C:\Windows\win.ini".into()]), 120, None);
+    put(StashKind::Files(vec!["/usr/bin/gnome-text-editor".into(), "/etc/os-release".into()]), 120, None);
     put(StashKind::Text("https://www.rust-lang.org/learn".into()), 50, None);
     if let Some(i) = st.stash.items.iter().find(|i| i.shot()) {
         st.shot = Some(Shot { id: i.id, until: Instant::now() + Duration::from_secs(60), away: false });
@@ -521,17 +516,17 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.pal = Palette::new(dark, st.accent, st.cfg.look.tint);
     let app = |id: &str, name: &str, t: &str| os::apps::App { id: id.into(), name: name.into(), target: t.into(), ..Default::default() };
     st.apps = vec![
-        app("Microsoft.Windows.Explorer", "Explorer", ""),
-        app("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", "Notepad", ""),
-        app("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "Calculator", ""),
-        app("Microsoft.Paint_8wekyb3d8bbwe!App", "Paint", ""),
-        app("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", "Terminal", ""),
-        app("MSEdge", "Microsoft Edge", ""),
+        app("org.gnome.Nautilus.desktop", "Files", ""),
+        app("org.gnome.TextEditor.desktop", "Text Editor", ""),
+        app("org.gnome.Calculator.desktop", "Calculator", ""),
+        app("org.gnome.Loupe.desktop", "Image Viewer", ""),
+        app("org.gnome.Ptyxis.desktop", "Terminal", ""),
+        app("firefox_firefox.desktop", "Firefox", ""),
         app("Notes", "Notes", ""),
-        app("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel", "Settings", ""),
+        app("org.gnome.Settings.desktop", "Settings", ""),
     ];
     let notes = &mut st.apps[6];
-    (notes.target, notes.remove) = (r"C:\Program Files\Notes\notes.exe".into(), Remove::Entry(Entry { name: "Notes".into(), ..Default::default() }));
+    (notes.target, notes.remove) = ("/opt/notes/notes".into(), Remove::Entry(Entry { name: "Notes".into(), ..Default::default() }));
     let ids: Vec<String> = st.apps.iter().map(|a| a.id.clone()).collect();
     st.taskbar_pins = ids[..5].to_vec();
     st.tasks = ids
@@ -569,7 +564,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let tint = smooth_core::color::accent(&cover.rgba());
     st.cover = Some((cover.clone(), Bitmap::new(96, 96, cover.bgra.clone()), tint));
     st.track = Some(os::media::Track {
-        app: "MSEdge".into(),
+        app: "firefox_firefox.desktop".into(),
         title: "Northern Lights".into(),
         artist: "The Quiet Hours".into(),
         cover: Some(cover),
@@ -577,6 +572,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         position: 83.0,
         duration: 214.0,
         at: Instant::now(),
+        rate: 1.0,
         can_next: true,
         can_prev: true,
         can_seek: true,
@@ -589,7 +585,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         muted: false,
         device: "a".into(),
         devices: vec![dev("a", "Headphones", true), dev("b", "Desk speakers", false)],
-        sessions: vec![ses(r"C:\Windows\explorer.exe", 0.8, false), ses(r"C:\Windows\notepad.exe", 0.4, true), ses("", 0.5, false)],
+        sessions: vec![ses("org.gnome.Nautilus.desktop", 0.8, false), ses("org.gnome.TextEditor.desktop", 0.4, true), ses("", 0.5, false)],
     };
     let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
     let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery };
@@ -602,7 +598,6 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         scanning: false,
         bluetooth: Some(true),
         networks: vec![wifi("Lighthouse", 90, true, true, true), wifi("Harbour Guest", 70, false, false, false), wifi("Library", 40, true, false, false)],
-        blocked: false,
         failed: Some("Harbour Guest".into()),
         devices: vec![bt("Headphones", true, Some(80)), bt("Keyboard", false, None)],
     };
@@ -610,15 +605,15 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.battery = Some(os::power::Battery { percent: 78, charging: false, plugged: false, saver: false, minutes: Some(312) });
     st.screens = vec![os::power::Screen { monitor: 1, level: 0.7 }];
     st.mode = Some(os::power::Mode::Balanced);
-    st.plans = vec![os::power::Plan { id: 1, name: "Balanced".into(), active: true }, os::power::Plan { id: 2, name: "High performance".into(), active: false }];
     const GB: u64 = 1 << 30;
-    let disk = |letter, label: &str, free, total, busy| os::stats::Disk { letter, label: label.into(), free: free * GB, total: total * GB, busy };
-    st.stats = os::stats::Stats { cpu: 0.41, mem_used: 27 * GB, mem_total: 32 * GB, disks: vec![disk('C', "", 296, 953, 0.23), disk('D', "Games", 120, 1862, 0.04)], down: 1.4e6, up: 9.2e4 };
+    let disk = |path: &str, label: &str, free, total, busy| os::stats::Disk { path: path.into(), label: label.into(), free: free * GB, total: total * GB, busy };
+    st.stats =
+        os::stats::Stats { cpu: 0.41, mem_used: 27 * GB, mem_total: 32 * GB, disks: vec![disk("/", "", 296, 953, 0.23), disk("/media/games", "Games", 120, 1862, 0.04)], down: 1.4e6, up: 9.2e4 };
     st.cpu = (0..60).map(|i| 0.25 + 0.2 * (i as f32 * 0.35).sin().abs() + if i % 13 == 0 { 0.25 } else { 0.0 }).collect();
     st.traffic = (0..60).map(|i| (6e5 + 5e5 * (i as f32 * 0.3).sin(), 1e5 + 8e4 * (i as f32 * 0.5).cos())).collect();
-    st.top = [("explorer", 0.12, 900), ("notepad", 0.06, 420), ("regedit", 0.02, 300), ("write", 0.01, 210), ("hh", 0.01, 120), ("splwow64", 0.0, 80)]
+    st.top = [("nautilus", 0.12, 900), ("gnome-text-editor", 0.06, 420), ("gnome-calculator", 0.02, 300), ("loupe", 0.01, 210), ("ptyxis", 0.01, 120), ("bash", 0.0, 80)]
         .iter()
-        .map(|p| os::stats::Process { exe: format!(r"C:\Windows\{}.exe", p.0), cpu: p.1, memory: p.2 << 20 })
+        .map(|p| os::stats::Process { exe: format!("/usr/bin/{}", p.0), cpu: p.1, memory: p.2 << 20 })
         .collect();
     let utc = os::util::now();
     let note = |id, app: &str, aumid: &str, title: &str, body: &str, ago| os::notify::Note {
@@ -629,16 +624,16 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         body: body.into(),
         at: utc - ago,
         face: None,
-        link: None,
+        quiet: false,
     };
     st.notes = vec![
-        note(1, "Mail", "MSEdge", "Olek Kowal", "Are we still on for tomorrow? I can bring the prints.", 240),
-        note(2, "Calendar", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", "Design review", "Starts in 15 minutes in the small room", 3000),
+        note(1, "Mail", "firefox_firefox.desktop", "Olek Kowal", "Are we still on for tomorrow? I can bring the prints.", 240),
+        note(2, "Calendar", "org.gnome.TextEditor.desktop", "Design review", "Starts in 15 minutes in the small room", 3000),
     ];
     st.code = Some(Code { digits: "482913".into(), from: "Messages".into(), copied: false, until: Instant::now() + Duration::from_secs(60) });
     for (t, k) in [
         (500, StashKind::Text("https://www.rust-lang.org/learn".into())),
-        (90, StashKind::Files(vec![r"C:\Windows\notepad.exe".into(), "b".into()])),
+        (90, StashKind::Files(vec!["/usr/bin/gnome-text-editor".into(), "b".into()])),
         (40, StashKind::Text("Meet at the north entrance, 13:00".into())),
         (5, StashKind::Code { code: "482913".into(), from: "Messages".into() }),
     ] {
@@ -672,7 +667,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
             st.screen.add(day.add(-d), a, 900 * (5 - i as i64) + d * 700);
         }
     }
-    st.recent = vec![("notepad.exe".into(), r"C:\Windows\notepad.exe".into()), ("win.ini".into(), r"C:\Windows\win.ini".into())];
+    st.recent = vec![("gnome-text-editor".into(), "/usr/bin/gnome-text-editor".into()), ("os-release".into(), "/etc/os-release".into())];
     st.wallpapers = os::wallpaper::choices(12);
     st.towns = vec![];
     st

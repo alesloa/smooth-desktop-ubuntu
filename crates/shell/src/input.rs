@@ -13,10 +13,10 @@ use smooth_core::edit::{Move, TextBox};
 use smooth_core::i18n::tr;
 use smooth_core::layout::{drop_index, move_item};
 use smooth_core::{rect, Rect};
+use smooth_platform::vk::*;
 use smooth_platform::{audio, clipboard, keys, taskbar, util, wins};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// What the held mouse button is doing. Screens are given by their input window.
 pub enum Grab {
@@ -60,18 +60,15 @@ impl App {
     pub fn input(&mut self, e: Ev) {
         match e {
             Ev::Move(h, x, y) => self.moved(h, x, y),
-            Ev::Leave(h) => {
-                // Automatic checks only pretend to have a pointer, so Windows says it is not here.
-                if matches!(self.grab, Grab::None) && !self.run.hands_off {
-                    if let Some(n) = self.index(h) {
-                        self.point(n, None);
-                    }
+            // Automatic checks only pretend to have a pointer, so GNOME says it is not here.
+            Ev::Leave(h) if matches!(self.grab, Grab::None) && !self.run.hands_off => {
+                if let Some(n) = self.index(h) {
+                    self.point(n, None);
                 }
             }
             Ev::Press(h, b, x, y) => self.press(h, b, x, y),
             Ev::Release(h, b, x, y) => self.release(h, b, x, y),
-            // Letting go ourselves also reports this, perhaps after the next press.
-            Ev::Lost if !win::captured() => self.let_go(),
+            Ev::Lost => self.let_go(),
             Ev::Wheel(h, d, x, y) => self.wheel(h, d, x, y),
             Ev::Key(k) => self.key_down(k),
             Ev::Char(c) => self.typed(c),
@@ -111,6 +108,8 @@ impl App {
         self.at_the_edge(n);
         let (x, y) = self.screens[n].desktop_point(sx, sy);
         match &self.grab {
+            // GNOME needs a moment to take over what is being dragged out, and until then we hear the pointer.
+            Grab::None if self.taking.is_some() => {}
             Grab::None => {
                 self.point(n, Some((x, y)));
                 self.point_clip();
@@ -154,8 +153,6 @@ impl App {
                         self.feel(n, Slot::Pop, place, None);
                         self.close(false);
                         self.point(n, None);
-                        // An earlier press does not count.
-                        util::pressed(VK_ESCAPE);
                         self.grab = Grab::Window;
                         self.shown.cargo = Some(Cargo { win, at: self.last, grip: (px - r.x, py - r.y), home, to: None });
                         self.haul();
@@ -183,9 +180,9 @@ impl App {
     /// The window on the pointer follows it, and where it would go is marked.
     pub fn haul(&mut self) {
         let Some(mut c) = self.shown.cargo else { return };
-        // The keyboard belongs to another program, so nobody tells us about its keys.
+        // The window can close on its way, and nobody tells us.
         self.later(Tick::Haul, 60);
-        if util::pressed(VK_ESCAPE) || !wins::exists(c.win) {
+        if !wins::exists(c.win) {
             win::capture(None);
             return self.let_go();
         }
@@ -217,7 +214,7 @@ impl App {
             }
             self.after(Tick::Windows, 200);
         } else {
-            self.say(tr("This window stays where it is"), tr("It runs as administrator, so Windows does not let others move it."));
+            self.say(tr("This window stays where it is"), tr("It cannot be moved, or it is no longer there."));
         }
     }
 
@@ -465,6 +462,7 @@ impl App {
                         Act::App(id) if slot == Slot::Bar(Island::Apps) && self.st.cfg.bar.middle_click_closes => self.act(Act::CloseApp(id), at),
                         Act::App(id) => self.act(Act::NewWindow(id), at),
                         Act::Window(w) => self.act(Act::CloseWindow(w), at),
+                        Act::Tray(i) => self.tray_icon(i, at, smooth_platform::tray::Click::Middle),
                         _ => {}
                     },
                 }
@@ -606,7 +604,16 @@ impl App {
     fn wheel(&mut self, h: isize, delta: i32, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].desktop_point(sx, sy);
-        let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
+        let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else { return };
+        if let Some(Act::Tray(i)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, _)| &s.act) {
+            self.turned += delta;
+            let notches = self.turned / 120;
+            if let Some(icon) = self.st.tray.get(*i).filter(|_| notches != 0) {
+                self.turned -= notches * 120;
+                smooth_platform::tray::scroll(icon, notches, false);
+            }
+            return;
+        }
         let bar = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(Island::Pill | Island::Status)));
         if bar {
             // Fine wheels send many small steps.
@@ -661,9 +668,7 @@ impl App {
                 }
             }
         }
-        if let Some((n, _)) = self.front() {
-            win::cancel_ime(self.screens[n].input);
-        }
+        win::cancel_ime();
     }
     pub fn set_field(&mut self, f: Option<Field>) {
         if self.st.field == f {
@@ -788,6 +793,11 @@ impl App {
     fn key_down(&mut self, k: u16) {
         let k = VIRTUAL_KEY(k);
         self.key_used = false;
+        // Whoever holds the pointer hears the keys too, so Esc arrives here and not at the program in front.
+        if k == VK_ESCAPE && matches!(self.grab, Grab::Window) {
+            win::capture(None);
+            return self.let_go();
+        }
         if self.composing() {
             return;
         }
@@ -1089,6 +1099,7 @@ impl App {
             }
             Key::Native(k, shift) => self.native(VIRTUAL_KEY(k), shift),
             Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
+            Key::SwitchLetter(c) => self.switch_letter(c),
             Key::SwitchDone => {
                 let to = self.st.switch.get(self.st.selected).copied();
                 self.end_switch(to.is_none());
@@ -1098,16 +1109,15 @@ impl App {
             }
         }
     }
-    /// What Windows does with Win and a letter. Only asked for when Windows did not get to see the keys.
+    /// What the desktop does with Super and a letter. Only asked for when GNOME did not get to see the keys.
     fn native(&mut self, k: VIRTUAL_KEY, shift: bool) {
-        let program = match k {
+        let target = match k {
             VK_L => return util::session::lock(),
             VK_UP | VK_DOWN => return wins::resize(wins::foreground(), k == VK_UP),
-            VK_S if shift => "ms-screenclip:",
-            VK_G => "ms-gamebar:",
-            VK_I => "ms-settings:",
-            VK_P => "DisplaySwitch.exe",
-            VK_E => "explorer.exe",
+            VK_S if shift => SCREENSHOT.to_string(),
+            VK_I => "settings:".into(),
+            VK_P => "settings:display".into(),
+            VK_E => std::env::home_dir().unwrap_or_default().to_string_lossy().into_owned(),
             VK_R => {
                 self.close(false);
                 return util::thread("run", || {
@@ -1119,7 +1129,7 @@ impl App {
         };
         self.close(false);
         util::thread("open", move || {
-            util::run(program, "", false);
+            util::open(&target);
         });
     }
     fn choose(&mut self, by: isize) {
@@ -1175,12 +1185,18 @@ impl App {
                 return;
             }
             VK_BACK => self.st.drafts.entry(Field::Filter).or_default().delete(Move::Left),
+            // The digits of the number pad.
+            VIRTUAL_KEY(0x60..=0x69) => return self.switch_letter((k.0 as u8 - 0x60 + b'0') as char),
             _ => {
-                let c = unsafe { char::from_u32(MapVirtualKeyW(k.0 as u32, MAPVK_VK_TO_CHAR) & 0xffff) };
-                let Some(c) = c.filter(|c| c.is_alphanumeric() || *c == ' ') else { return };
-                self.st.drafts.entry(Field::Filter).or_default().insert(&c.to_lowercase().to_string());
+                // Letters, digits and the space have the numbers of their characters.
+                let Some(c) = u8::try_from(k.0).ok().map(char::from).filter(|c| matches!(c, 'A'..='Z' | '0'..='9' | ' ')) else { return };
+                return self.switch_letter(c);
             }
         }
+        self.filter_switcher();
+    }
+    fn switch_letter(&mut self, c: char) {
+        self.st.drafts.entry(Field::Filter).or_default().insert(&c.to_lowercase().to_string());
         self.filter_switcher();
     }
     /// One row up or down.
@@ -1340,7 +1356,7 @@ mod tests {
         assert_eq!(answer(None, &start, 1, true), Answer::Open);
         assert_eq!(answer(Some((&start, 1)), &start, 1, true), Answer::Close);
         assert_eq!(answer(Some((&start, 1)), &start, 2, true), Answer::Move);
-        // The Windows key closes whatever is open, but only on its own screen.
+        // The Super key closes whatever is open, but only on its own screen.
         assert_eq!(answer(Some((&home, 1)), &start, 1, true), Answer::Close);
         assert_eq!(answer(Some((&home, 1)), &start, 2, true), Answer::Move);
         assert_eq!(answer(Some((&start, 1)), &clips, 1, false), Answer::Open);

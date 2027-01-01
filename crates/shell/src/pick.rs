@@ -1,119 +1,82 @@
 //! Picking a file, and picking a colour from the screen.
 use crate::jobs::{Link, Msg};
-use smooth_core::color::Color;
+use gio::prelude::*;
+use serde_json::Value;
+use smooth_core::color::rgb;
 use smooth_core::i18n::tr;
-use std::sync::atomic::{AtomicI64, AtomicU8, Ordering::SeqCst};
-use windows::core::*;
-use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Com::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::*;
+use smooth_platform::bridge;
+use smooth_platform::util::number;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Mutex, Once};
+
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+const REQUEST: &str = "org.freedesktop.portal.Request";
+/// The pictures that can be an icon.
+const PICTURES: [&str; 5] = ["image/png", "image/vnd.microsoft.icon", "image/jpeg", "image/webp", "image/bmp"];
 
 /// Blocks, so call it on its own thread.
 pub fn file() -> Option<String> {
-    unsafe {
-        CoUninitialize();
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
-        let name = HSTRING::from(tr("Picture"));
-        d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: w!("*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp") }]).ok()?;
-        d.Show(None).ok()?;
-        d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(smooth_platform::util::take)
-    }
+    let own = glib::MainContext::new();
+    own.with_thread_default(|| ask(&own).inspect_err(|e| eprintln!("no file can be chosen: {e}")).ok().flatten()).ok()?
+}
+/// The dialog of the desktop. The answer comes as a signal, to an address that is known beforehand.
+fn ask(own: &glib::MainContext) -> Result<Option<String>, glib::Error> {
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
+    let me = bus.unique_name().unwrap_or_default().trim_start_matches(':').replace('.', "_");
+    let token = format!("smooth_{}", glib::random_int());
+    let path = format!("/org/freedesktop/portal/desktop/request/{me}/{token}");
+    let end = glib::MainLoop::new(Some(own), false);
+    let chosen = Rc::new(RefCell::new(None));
+    let (to, done) = (chosen.clone(), end.clone());
+    let heard = bus.subscribe_to_signal(Some(PORTAL), Some(REQUEST), Some("Response"), Some(&path), None, gio::DBusSignalFlags::NONE, move |s| {
+        let (how, what) = s.parameters.get::<(u32, HashMap<String, glib::Variant>)>().unwrap_or_default();
+        let first = what.get("uris").and_then(|u| u.get::<Vec<String>>()).and_then(|u| u.into_iter().next());
+        *to.borrow_mut() = first.filter(|_| how == 0).and_then(|u| gio::File::for_uri(&u).path());
+        done.quit();
+    });
+    // 1: by the kind of the file, not by its name.
+    let kinds: Vec<(u32, String)> = PICTURES.map(|k| (1, k.to_string())).to_vec();
+    let how = HashMap::from([("handle_token", token.to_variant()), ("filters", vec![(tr("Picture").to_string(), kinds)].to_variant())]);
+    let args = ("", tr("Picture"), how).to_variant();
+    bus.call_sync(Some(PORTAL), "/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser", "OpenFile", Some(&args), None, gio::DBusCallFlags::NONE, -1, gio::Cancellable::NONE)?;
+    end.run();
+    drop(heard);
+    let path = chosen.borrow_mut().take();
+    Ok(path.map(|p| p.to_string_lossy().into_owned()))
 }
 
-/// Where the pointer is while a colour is being picked: x above, y below.
-static AT: AtomicI64 = AtomicI64::new(0);
-static STATE: AtomicU8 = AtomicU8::new(IDLE);
-const IDLE: u8 = 0;
-const LOOKING: u8 = 1;
-const TAKEN: u8 = 2;
-const DROPPED: u8 = 3;
-
-fn under(x: i32, y: i32) -> Color {
-    unsafe {
-        let dc = GetDC(None);
-        let c = GetPixel(dc, x, y).0;
-        ReleaseDC(None, dc);
-        smooth_core::color::rgb((c & 0xff) << 16 | (c & 0xff00) | (c >> 16 & 0xff))
-    }
-}
-fn finish(state: u8) -> LRESULT {
-    STATE.store(state, SeqCst);
-    unsafe { PostQuitMessage(0) };
-    LRESULT(1)
-}
-// Reading a pixel can take a whole frame, and every movement of the mouse waits for this
-// function. So it only writes down where the pointer is.
-unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    unsafe {
-        if code == HC_ACTION as i32 && STATE.load(SeqCst) == LOOKING {
-            let p = (*(l.0 as *const MSLLHOOKSTRUCT)).pt;
-            AT.store((p.x as i64) << 32 | p.y as u32 as i64, SeqCst);
-            match w.0 as u32 {
-                // Both the press and the release are ours, so nothing under the pointer is clicked.
-                WM_LBUTTONDOWN | WM_RBUTTONDOWN => return LRESULT(1),
-                WM_LBUTTONUP => return finish(TAKEN),
-                WM_RBUTTONUP => return finish(DROPPED),
-                _ => {}
-            }
-        }
-        CallNextHookEx(None, code, w, l)
-    }
-}
-unsafe extern "system" fn keys(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    unsafe {
-        if code == HC_ACTION as i32 && (*(l.0 as *const KBDLLHOOKSTRUCT)).vkCode == VK_ESCAPE.0 as u32 {
-            return finish(DROPPED);
-        }
-        CallNextHookEx(None, code, w, l)
-    }
-}
-
-/// Follow the pointer until a click, Esc or the right button.
+/// Follow the pointer until a click, Esc or the right button. GNOME Shell does the looking (`extension/drag.js`).
 pub fn colour(link: &Link) {
-    if STATE.compare_exchange(IDLE, LOOKING, SeqCst, SeqCst).is_err() {
-        return;
+    static TO: Mutex<Option<Link>> = Mutex::new(None);
+    static ONCE: Once = Once::new();
+    *TO.lock().unwrap() = Some(link.clone());
+    ONCE.call_once(|| {
+        bridge::on("pick.colour", |_, p| {
+            if let Some(link) = &*TO.lock().unwrap() {
+                link.send(Msg::Picked(seen(p)));
+            }
+        });
+    });
+    if let Err(e) = bridge::call("pick.colour", Value::Null) {
+        eprintln!("no colour can be picked: {e}");
     }
-    let (x, y) = smooth_platform::util::cursor();
-    AT.store((x as i64) << 32 | y as u32 as i64, SeqCst);
-    smooth_platform::util::thread("colour hook", || unsafe {
-        let hooks = [SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), None, 0), SetWindowsHookExW(WH_KEYBOARD_LL, Some(keys), None, 0)];
-        if hooks.iter().all(|h| h.is_ok()) {
-            let mut m = MSG::default();
-            while GetMessageW(&mut m, None, 0, 0).as_bool() {}
-        } else {
-            STATE.store(DROPPED, SeqCst);
-        }
-        for h in hooks.into_iter().flatten() {
-            let _ = UnhookWindowsHookEx(h);
-        }
-    });
-    let link = link.clone();
-    smooth_platform::util::thread("colour", move || {
-        let mut last = None;
-        loop {
-            let state = STATE.load(SeqCst);
-            let at = AT.load(SeqCst);
-            let (x, y) = ((at >> 32) as i32, at as i32);
-            if state == DROPPED {
-                link.send(Msg::Picked(None));
-                break;
-            }
-            // What is under a resting pointer may change as well.
-            let now = (under(x, y), x, y, state == TAKEN);
-            if last != Some(now) {
-                last = Some(now);
-                link.send(Msg::Picked(last));
-            }
-            if state == TAKEN {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(12));
-        }
-        STATE.store(IDLE, SeqCst);
-    });
+}
+/// The colour, where it is, and whether it was clicked.
+fn seen(p: &Value) -> Option<(smooth_core::color::Color, i32, i32, bool)> {
+    let c = p["rgb"].as_u64()?;
+    Some((rgb(c as u32), number(&p["at"][0]), number(&p["at"][1]), p["taken"] == true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn a_colour_or_nothing() {
+        let (c, x, y, taken) = seen(&json!({"at": [10, -4], "rgb": 0x3584e4, "taken": true})).unwrap();
+        assert_eq!((c.hex().to_lowercase(), x, y, taken), ("#3584e4".into(), 10, -4, true));
+        assert!(seen(&Value::Null).is_none());
+    }
 }

@@ -1,0 +1,8 @@
+{
+  "uuid": "smooth@alesloa.github.io",
+  "name": "Smooth",
+  "description": "Gives the Smooth shell its place in GNOME: the bar, its glass, windows and keys. Does nothing while Smooth is not running.",
+  "shell-version": ["50"],
+  "session-modes": ["user", "unlock-dialog"],
+  "url": "https://github.com/fursonek/smooth"
+}

@@ -117,18 +117,24 @@ pub fn draw(ui: &mut Ui, w: &What) {
                 let r = a.cut_top(72.0).inset(0.0, 4.0);
                 ui.card(r);
                 let mut q = r.inset(14.0, 11.0);
-                let name = if d.label.is_empty() { format!("{} {}:", tr("Disk"), d.letter) } else { format!("{} ({}:)", d.label, d.letter) };
+                let name = if d.label.is_empty() { format!("{} {}", tr("Disk"), d.path) } else { format!("{} ({})", d.label, d.path) };
                 let mut t = q.cut_top(20.0);
-                ui.right(&format!("{} · {}", tr("{} active").replace("{}", &percent(d.busy)), tr("{} free").replace("{}", &bytes(d.free))), t.cut_right(180.0), 12.0, 400, c.dim);
-                ui.text(&name, t, 13.0, 600, c.text);
+                let left = format!("{} · {}", tr("{} active").replace("{}", &percent(d.busy)), tr("{} free").replace("{}", &bytes(d.free)));
+                // A folder is a longer name than a letter, so the numbers take no more than they need.
+                let w = ui.p.measure(&left, 12.0, 400) + 10.0;
+                ui.right(&left, t.cut_right(w), 12.0, 400, c.dim);
+                let whole = d.label.is_empty() || ui.p.measure(&name, 13.0, 600) <= t.w;
+                ui.text(if whole { &name } else { &d.label }, t, 13.0, 600, c.text);
                 let b = rect(q.x, q.bottom() - 10.0, q.w, 7.0);
                 let v = 1.0 - d.free as f32 / d.total.max(1) as f32;
                 ui.p.fill(b, 3.5, c.track);
                 ui.p.fill(rect(b.x, b.y, (b.w * v).max(7.0), b.h), 3.5, load_color(&c, v));
-                ui.spot(r, &name, 16.0, Act::Url(format!("{}:\\", d.letter)));
+                ui.spot(r, &name, 16.0, Act::Url(d.path.clone()));
             }
             a.cut_top(6.0);
-            ui.button(a.cut_top(34.0), None, tr("Free up space"), Kind::Normal, Act::Url("ms-settings:storagesense".into()));
+            if let Some(id) = crate::search::installed(st, &crate::search::CLEANERS) {
+                ui.button(a.cut_top(34.0), None, tr("Free up space"), Kind::Normal, Act::Launch(id));
+            }
         }
         Island::Ai => limits(ui, a),
         Island::Github => github(ui, a),
@@ -138,7 +144,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             a.cut_top(4.0);
             let foot = a.cut_bottom(34.0);
             a.cut_bottom(10.0);
-            ui.button(foot, None, tr("Personalisation"), Kind::Normal, Act::Url("ms-settings:personalization-background".into()));
+            ui.button(foot, None, tr("Appearance"), Kind::Normal, Act::Url("settings:background".into()));
             ui.out.body = Some((a, st.wallpapers.len().div_ceil(3) as f32 * 88.0));
         }
         Island::Apps => {
@@ -549,8 +555,8 @@ mod tests {
     fn example() -> State {
         let mut st = State::new(Default::default(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         st.owner.insert(1, "Player".into());
-        st.wins.push(Win { hwnd: 1, title: "Other.exe".into(), aumid: "Player.Id".into(), exe: r"C:\Apps\Player.exe".into(), pid: 1, minimized: false, monitor: 1 });
-        for (key, app) in [(1, "Other.exe"), (2, "player.EXE")] {
+        st.wins.push(Win { hwnd: 1, title: "other".into(), aumid: "org.example.Player".into(), exe: "/opt/apps/player-bin".into(), pid: 1, minimized: false, monitor: 1 });
+        for (key, app) in [(1, "other"), (2, "Player-Bin")] {
             st.players.push(Player { key, app: app.into(), playing: key == 1, can_play_pause: true, can_prev: false, can_next: false });
         }
         st
@@ -560,10 +566,10 @@ mod tests {
     fn shared_executable_does_not_target_another_profile() {
         let mut st = example();
         st.owner.insert(2, "Work".into());
-        st.wins.push(Win { hwnd: 2, aumid: "Work.Id".into(), ..st.wins[0].clone() });
+        st.wins.push(Win { hwnd: 2, aumid: "org.example.Work".into(), ..st.wins[0].clone() });
         assert!(preview_player(&st, "Player").is_none());
         assert!(preview_player(&st, "Work").is_none());
-        st.players[1].app = "Work.Id".into();
+        st.players[1].app = "org.example.Work".into();
         assert!(preview_player(&st, "Player").is_none());
         assert_eq!(preview_player(&st, "Work").unwrap().key, 2);
     }
@@ -573,7 +579,7 @@ mod tests {
         let mut st = example();
         assert_eq!(preview_player(&st, "Player").unwrap().key, 2);
         assert!(preview_player(&st, "Unrelated").is_none());
-        for name in ["PLAYER.ID", "player", r"C:\Apps\Player.exe"] {
+        for name in ["org.example.Player.desktop", "player", "/opt/apps/player-bin"] {
             st.players[1].app = name.into();
             assert_eq!(preview_player(&st, "Player").unwrap().key, 2);
         }
@@ -584,7 +590,7 @@ mod tests {
     #[test]
     fn preview_has_no_controls_for_ambiguous_disabled_or_read_only_sessions() {
         let mut st = example();
-        st.players[0].app = "Player.exe".into();
+        st.players[0].app = "player-bin".into();
         assert!(preview_player(&st, "Player").is_none());
         st.players.pop();
         st.cfg.home.media = false;

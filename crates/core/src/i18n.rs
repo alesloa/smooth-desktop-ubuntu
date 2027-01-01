@@ -115,7 +115,7 @@ impl Words {
 /// What the `@` lines at the top of a file say.
 struct Head {
     name: &'static str,
-    /// What Windows calls it, such as `pl`, or `zh-TW` and `zh-HK`. The code, when the file does not say.
+    /// What the system calls it, such as `pl`, or `zh-TW` and `zh-HK`. The code, when the file does not say.
     tags: Vec<&'static str>,
     rule: Rule,
     decimal_comma: bool,
@@ -209,7 +209,7 @@ pub struct Locale {
     /// What the settings file and `--render` call it, such as `pl`.
     pub code: &'static str,
     source: &'static str,
-    /// Read when they are needed: of most languages that is only the head, to find the one Windows is in.
+    /// Read when they are needed: of most languages that is only the head, to find the one the desktop is in.
     head: OnceLock<Head>,
     texts: OnceLock<Texts>,
 }
@@ -264,7 +264,7 @@ pub fn language_code() -> &'static str {
 pub fn tag() -> &'static str {
     current().head().tags.first().copied().unwrap_or(language_code())
 }
-/// Which of the languages Windows means by a name such as `pl-PL`.
+/// Which of the languages the system means by a name such as `pl_PL`.
 fn place(name: &str) -> Option<usize> {
     let name = name.to_ascii_lowercase().replace('_', "-");
     let fits = |tag: &str| name.strip_prefix(tag.to_ascii_lowercase().as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')).then_some(tag.len());
@@ -272,14 +272,14 @@ fn place(name: &str) -> Option<usize> {
     let best = |l: &Locale| if l.head().tags.is_empty() { fits(l.code) } else { l.head().tags.iter().filter_map(|t| fits(t)).max() };
     LOCALES.iter().enumerate().filter_map(|(i, l)| Some((best(l)?, i))).max_by_key(|x| x.0).map(|x| x.1)
 }
-/// The language Windows shows itself in, by its name there. English if it is none of ours.
+/// The language the desktop shows itself in, by its name there. English if it is none of ours.
 pub fn detect(name: &str) -> &'static str {
     LOCALES[place(name).unwrap_or(SOURCE)].code
 }
 /// The languages somebody has a keyboard for, one bit for each.
 static TYPED: AtomicU64 = AtomicU64::new(0);
 
-/// Sets the languages the user writes in, by their names in Windows. They need not be the one on the screen.
+/// Sets the languages the user writes in, by their names in the system. They need not be the one on the screen.
 pub fn set_typed(names: &[String]) {
     TYPED.store(names.iter().filter_map(|n| place(n)).fold(0, |all, i| all | 1 << i), Ordering::Relaxed);
 }
@@ -419,13 +419,16 @@ mod tests {
         assert_eq!([resolve("auto", "pl"), resolve("ru", "pl"), resolve("klingon", "pl"), resolve("klingon", "klingon"), resolve("en", "pl")], ["pl", "ru", "pl", "en", "en"]);
     }
     #[test]
-    fn every_name_of_a_language_in_windows() {
+    fn every_name_of_a_language_in_the_system() {
         let some = [
+            ("zh_CN", "zh-cn"),
             ("zh-CN", "zh-cn"),
             ("zh-Hans-SG", "zh-cn"),
+            ("zh_TW", "zh-tw"),
             ("zh-TW", "zh-tw"),
             ("zh-HK", "zh-tw"),
             ("zh-Hant-MO", "zh-tw"),
+            ("pt_BR", "pt"),
             ("pt-BR", "pt"),
             ("pt-PT", "pt"),
             ("es-MX", "es"),

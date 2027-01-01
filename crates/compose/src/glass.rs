@@ -2,6 +2,7 @@
 //!
 //! The shape is five numbers in one property set. Springs run on those numbers inside the
 //! compositor, and everything else is an expression of them, so no part can lag behind another.
+use crate::comp::*;
 use crate::effect::Effect;
 use crate::gfx::Gfx;
 use smooth_motion::{Animated, Spring};
@@ -10,18 +11,10 @@ use smooth_shapes::{rect, Rect};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use windows::core::*;
-use windows::Foundation::{IReference, PropertyValue, TimeSpan};
-use windows::Graphics::Effects::IGraphicsEffectSource;
-use windows::UI::Composition::*;
-use windows_numerics::{Vector2, Vector3};
 
-pub fn ui_color(c: Color) -> windows::UI::Color {
+pub fn ui_color(c: Color) -> crate::comp::Color {
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    windows::UI::Color { A: q(c.a), R: q(c.r), G: q(c.g), B: q(c.b) }
-}
-pub fn single(v: f32) -> Result<IReference<f32>> {
-    PropertyValue::CreateSingle(v)?.cast()
+    crate::comp::Color { A: q(c.a), R: q(c.r), G: q(c.g), B: q(c.b) }
 }
 pub fn span(d: Duration) -> TimeSpan {
     TimeSpan { Duration: (d.as_nanos() / 100) as i64 }
@@ -205,16 +198,10 @@ impl Glass {
         let c = &self.gfx.compositor;
         match &s.backdrop {
             Backdrop::Live => {
-                if let Ok(behind) = c.CreateHostBackdropBrush() {
-                    // Raw blur washes colours out; put some life back.
-                    let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.55 } else { 1.35 });
-                    let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
-                    brush.SetSourceParameter(h!("behind"), &behind)?;
-                    self.backdrop.SetBrush(&brush)?;
-                } else {
-                    self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?;
-                }
+                // Raw blur washes colours out; put some life back.
+                let brush = c.CreateEffectFactory(&Effect::saturation(if p.dark { 1.55 } else { 1.35 }))?.CreateBrush()?;
+                brush.SetSource(&c.CreateHostBackdropBrush()?)?;
+                self.backdrop.SetBrush(&brush)?;
             }
             Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
             Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
@@ -222,9 +209,8 @@ impl Glass {
         if let Some(f) = &*self.frost.borrow() {
             let live = matches!(s.backdrop, Backdrop::Live);
             if live {
-                let src = CompositionEffectSourceParameter::Create(h!("below"))?;
-                let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow_reach * 0.6))?.CreateBrush()?;
-                brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
+                let brush = c.CreateEffectFactory(&Effect::blur(s.shadow_reach * 0.6))?.CreateBrush()?;
+                brush.SetSource(&c.CreateBackdropBrushBelow(&self.root)?)?;
                 f.SetBrush(&brush)?;
             }
             f.SetIsVisible(live)?;
@@ -407,9 +393,9 @@ pub fn drive(c: &Compositor, props: &CompositionPropertySet, name: &HSTRING, a: 
             let x = c.CreateSpringScalarAnimation()?;
             x.SetDampingRatio(s.zeta)?;
             x.SetPeriod(span(s.period()))?;
-            x.SetInitialValue(&single(from)?)?;
+            x.SetInitialValue(from)?;
             x.SetInitialVelocity(v)?;
-            x.SetFinalValue(&single(target)?)?;
+            x.SetFinalValue(target)?;
             props.StartAnimation(name, &x)
         }
         _ => {
@@ -478,9 +464,9 @@ pub fn go(o: &impl Interface, name: &HSTRING, from: Option<f32>, to: f32, on: Op
     let a = c.CreateSpringScalarAnimation()?;
     a.SetDampingRatio(s.zeta)?;
     a.SetPeriod(span(s.period()))?;
-    a.SetFinalValue(&single(to)?)?;
+    a.SetFinalValue(to)?;
     if let Some(f) = from {
-        a.SetInitialValue(&single(f)?)?;
+        a.SetInitialValue(f)?;
     }
     if !after.is_zero() {
         a.SetDelayTime(span(after))?;
@@ -495,4 +481,69 @@ pub fn scale(v: &impl Interface, from: Option<f32>, to: f32, on: Option<Spring>,
 /// Quick start, long soft landing.
 pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
     c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::comp::listen;
+    use serde_json::json;
+    use smooth_shapes::color::rgb;
+
+    fn glass() -> (Rc<Gfx>, Glass) {
+        let gfx = Gfx::new().unwrap();
+        let g = Glass::new(&gfx, (800.0, 600.0)).unwrap();
+        let style = GlassStyle::new(&gfx, Backdrop::Live, 1.5, 1.0).unwrap();
+        g.style(&style, &Palette::new(true, rgb(0x8b7cf6), 0.62)).unwrap();
+        (gfx, g)
+    }
+
+    #[test]
+    fn leaves_nothing_behind() {
+        listen::start();
+        let (gfx, g) = glass();
+        g.over().unwrap();
+        g.move_to(Shape { rect: smooth_shapes::rect(10.0, 10.0, 100.0, 40.0), radius: 20.0 }, None).unwrap();
+        g.show().unwrap();
+        drop(g);
+        drop(gfx);
+        let ops = listen::ops();
+        let about = |what: &str| {
+            let mut ids: Vec<u64> = ops.iter().filter(|o| o[0] == what).map(|o| o[1].as_u64().unwrap()).collect();
+            ids.sort();
+            ids
+        };
+        assert!(about("new").len() > 20);
+        assert_eq!(about("free"), about("new"));
+    }
+
+    #[test]
+    fn a_spring_says_where_from_and_how_fast() {
+        listen::start();
+        let gfx = Gfx::new().unwrap();
+        let props = gfx.compositor.CreatePropertySet().unwrap();
+        let mut a = Animated::new(1.0);
+        let id = listen::ops().last().unwrap()[1].clone();
+        let spring = Spring { omega: 20.0, zeta: 0.8 };
+        drive(&gfx.compositor, &props, h!("w"), &mut a, 5.0, Some(spring), Instant::now()).unwrap();
+        let ops = listen::ops();
+        let start = ops.iter().find(|o| o[0] == "start").unwrap();
+        assert_eq!((&start[1], &start[2]), (&id, &json!("w")));
+        assert_eq!((&start[3]["t"], &start[3]["from"], &start[3]["to"], &start[3]["v"]), (&json!("spring"), &json!(1.0), &json!(5.0), &json!(0.0)));
+        assert!((start[3]["p"].as_f64().unwrap() - 0.05).abs() < 1e-6, "one over omega");
+    }
+
+    #[test]
+    fn a_spring_with_no_way_to_go_sets_the_value() {
+        listen::start();
+        let v = Gfx::new().unwrap().compositor.CreateSpriteVisual().unwrap();
+        let id = listen::ops().last().unwrap()[1].clone();
+        let spring = Some(Spring { omega: 20.0, zeta: 0.8 });
+        go(&v, h!("Offset.Y"), Some(3.0), 3.0, spring, Duration::ZERO).unwrap();
+        go(&v, h!("Offset.Y"), None, 3.0, spring, Duration::from_millis(50)).unwrap();
+        let ops = listen::ops();
+        assert_eq!(ops[0], json!(["start", id, "Offset.Y", { "t": "keys", "k": [[0.0, 3.0], [1.0, 3.0]], "d": 0.001 }]));
+        assert_eq!((&ops[1][3]["t"], &ops[1][3]["early"]), (&json!("spring"), &json!(true)));
+        assert!(ops[1][3].get("from").is_none(), "it starts from where it is");
+    }
 }

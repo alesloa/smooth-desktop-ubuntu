@@ -17,10 +17,10 @@ use smooth_core::i18n::tr;
 use smooth_core::rect;
 use smooth_core::stash::{is_shot, Picture, Sort, StashKind};
 use smooth_platform::image::Pixels;
+use smooth_platform::vk::*;
 use smooth_platform::{apps, clipboard, keys, util, wins};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// On its way to where the user was writing.
 pub struct Pasting {
@@ -55,8 +55,8 @@ pub struct Flight {
 /// How long a screenshot stays after somebody looked at it, and after a drag that came to nothing.
 const LINGER: Duration = Duration::from_millis(2500);
 const AGAIN: Duration = Duration::from_secs(5);
-/// The Snipping Tool tells about its screenshot too.
-const SNIPPING: &str = "Microsoft.ScreenSketch_";
+/// GNOME tells about its screenshot too. `extension/notify.js` calls it that.
+const SNIPPING: &str = "org.gnome.Shell.Screenshot";
 /// How many large pictures stay in memory while the list is open.
 const LARGE: usize = 12;
 
@@ -256,8 +256,8 @@ impl App {
     pub fn paste(&mut self, id: u64) {
         let Some(k) = self.st.stash.get(id).map(|i| i.kind.clone()) else { return };
         let to = self.before();
-        // Windows does not pass keys on to a program that may do more than we may.
-        let blocked = to == 0 || !wins::exists(to) || wins::is_shell(wins::pid(util::hwnd(to))) || wins::elevated(wins::pid(util::hwnd(to))) && !wins::elevated(std::process::id());
+        // Keys do not reach a program that may do more than we may.
+        let blocked = to == 0 || !wins::exists(to) || wins::is_shell(wins::pid(to)) || wins::elevated(wins::pid(to)) && !wins::elevated(std::process::id());
         if blocked || self.run.hands_off {
             return self.copy_item(id);
         }
@@ -306,7 +306,7 @@ impl App {
         self.stop_flight();
         let b = Bitmap::new(p.w, p.h, p.bgra);
         self.st.icons.borrow_mut().insert(format!("{BIG}{path}"), Some(b.clone()));
-        if self.st.toast.as_ref().is_some_and(|t| t.note.aumid.starts_with(SNIPPING)) {
+        if self.st.toast.as_ref().is_some_and(|t| t.note.aumid == SNIPPING) {
             self.st.toast = None;
         }
         // The old one makes room.
@@ -368,9 +368,9 @@ impl App {
             self.thin_out();
         }
     }
-    /// Is this the Snipping Tool telling what the pill already shows?
+    /// Is this GNOME telling what the pill already shows?
     pub fn told_by_shot(&self, aumid: &str) -> bool {
-        aumid.starts_with(SNIPPING) && self.shots.recent(Instant::now())
+        aumid == SNIPPING && self.shots.recent(Instant::now())
     }
     pub fn draw_on(&mut self, path: String) {
         self.expect();

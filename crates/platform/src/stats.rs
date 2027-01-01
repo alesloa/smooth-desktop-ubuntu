@@ -1,20 +1,16 @@
 //! Processor, memory, disks, network traffic. Read only while something shows them.
+use crate::util::process_path;
 use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+use std::fs::{canonicalize, read_dir, read_to_string};
+use std::net::{SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use windows::core::*;
-use windows::Win32::Foundation::*;
-use windows::Win32::NetworkManagement::IpHelper::*;
-use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::Diagnostics::ToolHelp::*;
-use windows::Win32::System::Ioctl::*;
-use windows::Win32::System::ProcessStatus::*;
-use windows::Win32::System::SystemInformation::*;
-use windows::Win32::System::Threading::*;
-use windows::Win32::System::IO::DeviceIoControl;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Disk {
-    pub letter: char,
+    /// The folder it is mounted at; what a letter is elsewhere.
+    pub path: String,
     pub label: String,
     pub free: u64,
     pub total: u64,
@@ -43,24 +39,27 @@ pub struct Process {
 pub struct Sampler {
     cpu: (u64, u64),
     net: Option<(u64, u64, Instant)>,
-    /// Idle time and clock of each drive, by its number.
-    drives: HashMap<u32, (i64, i64)>,
-    /// `(creation_time, kernel + user)` per PID for `top()`.
+    /// Idle time and clock of each drive, by its name.
+    drives: HashMap<String, (i64, i64)>,
+    /// `(start_time, kernel + user)` per PID for `top()`.
     per_process: HashMap<u32, (u64, u64)>,
     process_total: u64,
     top_at: Option<Instant>,
 }
 
-fn ft(t: FILETIME) -> u64 {
-    (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
-}
+/// Idle time and all time of all cores together, in the ticks of the kernel.
 fn cpu_times() -> (u64, u64) {
-    let (mut i, mut k, mut u) = Default::default();
-    unsafe {
-        let _ = GetSystemTimes(Some(&mut i), Some(&mut k), Some(&mut u));
-    }
-    // Kernel time includes idle time.
-    (ft(i), ft(k) + ft(u))
+    cpu_line(&read_to_string("/proc/stat").unwrap_or_default())
+}
+fn cpu_line(stat: &str) -> (u64, u64) {
+    let v: Vec<u64> = stat.lines().next().unwrap_or_default().split_whitespace().skip(1).map_while(|n| n.parse().ok()).collect();
+    // Waiting for a disk is idle time too. What comes after the eighth, guests, is in the first two already.
+    (v.iter().skip(3).take(2).sum(), v.iter().take(8).sum())
+}
+/// A line such as `MemTotal:  30042044 kB`, in bytes.
+fn kilobytes(text: &str, name: &str) -> Option<u64> {
+    let n = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))?;
+    Some(n.split_whitespace().next()?.parse::<u64>().ok()? << 10)
 }
 
 impl Sampler {
@@ -69,10 +68,9 @@ impl Sampler {
         let (di, dt) = (idle.saturating_sub(self.cpu.0), total.saturating_sub(self.cpu.1));
         let first = self.cpu.1 == 0;
         self.cpu = (idle, total);
-        let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-        unsafe {
-            let _ = GlobalMemoryStatusEx(&mut m);
-        }
+        let m = read_to_string("/proc/meminfo").unwrap_or_default();
+        // What the kernel would give back when asked counts as free.
+        let (mem_total, mem_free) = kilobytes(&m, "MemTotal").zip(kilobytes(&m, "MemAvailable")).unwrap_or_default();
         let (rx, tx) = traffic();
         let now = Instant::now();
         let (mut down, mut up) = (0.0, 0.0);
@@ -81,23 +79,24 @@ impl Sampler {
             (down, up) = (rx.saturating_sub(r0) as f64 / s, tx.saturating_sub(t0) as f64 / s);
         }
         self.net = Some((rx, tx, now));
-        let mut list = if disks { self::disks() } else { vec![] };
+        let on = if disks { mounts() } else { vec![] };
+        let mut list: Vec<Disk> = on.iter().filter_map(disk).collect();
         if disk_activity && !list.is_empty() {
-            self.activity(&mut list);
+            self.activity(&mut list, &on);
         } else {
             self.drives.clear();
         }
-        Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: list, down, up }
+        Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: mem_total.saturating_sub(mem_free), mem_total, disks: list, down, up }
     }
 
-    /// Partitions of one drive share its activity, as in Task Manager.
-    fn activity(&mut self, disks: &mut [Disk]) {
-        let mut seen = std::collections::HashMap::new();
+    /// Partitions of one drive share its activity.
+    fn activity(&mut self, disks: &mut [Disk], on: &[Mount]) {
+        let mut seen = HashMap::new();
         for d in disks {
-            let Some(n) = drive(d.letter) else { continue };
-            let Some(now) = seen.get(&n).copied().or_else(|| drive_times(n)) else { continue };
-            seen.insert(n, now);
+            let Some(n) = on.iter().find(|m| m.path == d.path).and_then(|m| drive(&m.device)) else { continue };
+            let Some(now) = seen.get(&n).copied().or_else(|| drive_times(&n)) else { continue };
             d.busy = self.drives.get(&n).map_or(0.0, |was| busy(*was, now));
+            seen.insert(n, now);
         }
         self.drives = seen;
     }
@@ -120,33 +119,18 @@ impl Sampler {
         let mut seen = HashMap::with_capacity(self.per_process.len());
         let (_, total) = cpu_times();
         let dt = total.saturating_sub(self.process_total).max(1);
-        let mut buf = [0u16; 1024];
-        unsafe {
-            let Ok(s) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return vec![] };
-            let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            let mut more = Process32FirstW(s, &mut e).is_ok();
-            while more {
-                let pid = e.th32ProcessID;
-                if let Some(p) = (pid > 4).then(|| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()).flatten() {
-                    let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
-                    let _ = GetProcessMemoryInfo(p, &mut c as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32);
-                    let (mut a, mut b, mut k, mut u) = Default::default();
-                    let _ = GetProcessTimes(p, &mut a, &mut b, &mut k, &mut u);
-                    let mut len = buf.len() as u32;
-                    let exe = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).map(|_| String::from_utf16_lossy(&buf[..len as usize])).unwrap_or_default();
-                    let _ = CloseHandle(p);
-                    let (created, used) = (ft(a), ft(k) + ft(u));
-                    let cpu = process_cpu(self.per_process.get(&pid).copied(), created, used, dt);
-                    seen.insert(pid, (created, used));
-                    if !exe.is_empty() {
-                        let entry = by_exe.entry(exe).or_insert((0.0, 0));
-                        entry.0 += cpu;
-                        entry.1 += c.PrivateUsage as u64;
-                    }
-                }
-                more = Process32NextW(s, &mut e).is_ok();
-            }
-            let _ = CloseHandle(s);
+        let all = read_dir("/proc").into_iter().flatten().flatten();
+        for pid in all.filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok()) {
+            // Threads of the kernel have no program, and those of other users do not tell.
+            let Some(exe) = process_path(pid) else { continue };
+            let Some((started, used)) = read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| process_times(&s)) else { continue };
+            let status = read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+            // What it has for itself, wherever that is kept. Files and libraries are shared with others.
+            let own = ["RssAnon", "VmSwap"].iter().filter_map(|n| kilobytes(&status, n)).sum::<u64>();
+            let entry = by_exe.entry(exe).or_insert((0.0, 0));
+            entry.0 += process_cpu(self.per_process.get(&pid).copied(), started, used, dt);
+            entry.1 += own;
+            seen.insert(pid, (started, used));
         }
         self.per_process = seen;
         self.process_total = total;
@@ -162,6 +146,13 @@ impl Sampler {
     }
 }
 
+/// When a process started and how long it has worked, both in ticks.
+fn process_times(stat: &str) -> Option<(u64, u64)> {
+    // The name in brackets may have spaces and brackets of its own.
+    let v: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let n = |i: usize| v.get(i)?.parse::<u64>().ok();
+    Some((n(19)?, n(11)? + n(12)?))
+}
 fn process_cpu(old: Option<(u64, u64)>, created: u64, used: u64, dt: u64) -> f32 {
     match old {
         // Ignore a reused PID so a new process does not inherit an old one's CPU delta.
@@ -171,17 +162,30 @@ fn process_cpu(old: Option<(u64, u64)>, created: u64, used: u64, dt: u64) -> f32
 }
 
 fn traffic() -> (u64, u64) {
+    // Only the interface that leads to the internet; virtual ones would count twice.
+    let count = |name: &str, what: &str| read_to_string(format!("/sys/class/net/{name}/statistics/{what}")).ok()?.trim().parse().ok();
+    let both = |i: String| Some((count(&i, "rx_bytes")?, count(&i, "tx_bytes")?));
+    way_out().and_then(both).unwrap_or_default()
+}
+/// The name of the interface the system would take to the internet. Connecting such a socket sends nothing, it only
+/// chooses the way, with all the rules a VPN may have made.
+fn way_out() -> Option<String> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("1.1.1.1:53").ok()?;
+    let SocketAddr::V4(own) = s.local_addr().ok()? else { return None };
     unsafe {
-        // Only the interface that leads to the internet; virtual ones would count twice.
-        let mut i = 0u32;
-        if GetBestInterface(u32::from_le_bytes([1, 1, 1, 1]), &mut i) != 0 {
-            return (0, 0);
+        let mut all = std::ptr::null_mut();
+        if libc::getifaddrs(&mut all) != 0 {
+            return None;
         }
-        let mut row = MIB_IF_ROW2 { InterfaceIndex: i, ..Default::default() };
-        if GetIfEntry2(&mut row).is_err() {
-            return (0, 0);
-        }
-        (row.InOctets, row.OutOctets)
+        let list = std::iter::successors(all.as_ref(), |i| i.ifa_next.as_ref());
+        let ours = |i: &&libc::ifaddrs| {
+            let a = i.ifa_addr as *const libc::sockaddr_in;
+            !a.is_null() && (*a).sin_family as i32 == libc::AF_INET && (*a).sin_addr.s_addr.to_ne_bytes() == own.ip().octets()
+        };
+        let name = list.into_iter().find(ours).map(|i| CStr::from_ptr(i.ifa_name).to_string_lossy().into_owned());
+        libc::freeifaddrs(all);
+        name
     }
 }
 
@@ -193,45 +197,115 @@ fn busy(was: (i64, i64), now: (i64, i64)) -> f32 {
     }
     (1.0 - idle as f64 / time as f64).clamp(0.0, 1.0) as f32
 }
-/// Ask a drive something that needs no rights and does not wake it up.
-fn ask<T: Default>(path: &str, code: u32) -> Option<T> {
-    unsafe {
-        let h = CreateFileW(&HSTRING::from(path), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None).ok()?;
-        let (mut out, mut n) = (T::default(), 0u32);
-        let done = DeviceIoControl(h, code, None, 0, Some(&mut out as *mut T as _), size_of::<T>() as u32, Some(&mut n), None);
-        let _ = CloseHandle(h);
-        done.ok().map(|_| out)
+/// The name of the drive a partition is on, such as `nvme0n1`. A volume over several drives has none.
+fn drive(device: &Path) -> Option<String> {
+    let mut at = canonicalize(Path::new("/sys/class/block").join(device.file_name()?)).ok()?;
+    // An encrypted or a logical volume lies on another device, that one maybe too.
+    loop {
+        let mut under = read_dir(at.join("slaves")).into_iter().flatten().flatten();
+        match (under.next(), under.next()) {
+            (Some(one), None) => at = canonicalize(one.path()).ok()?,
+            (None, _) => break,
+            _ => return None,
+        }
     }
+    let whole = if at.join("partition").exists() { at.parent()? } else { &at };
+    Some(whole.file_name()?.to_string_lossy().into_owned())
 }
-/// The number of the drive a letter is on. A volume over several drives has none.
-fn drive(letter: char) -> Option<u32> {
-    ask::<STORAGE_DEVICE_NUMBER>(&format!(r"\\.\{letter}:"), IOCTL_STORAGE_GET_DEVICE_NUMBER).map(|d| d.DeviceNumber)
+/// How long a drive has been idle and the clock, in milliseconds. This does not wake it up.
+fn drive_times(name: &str) -> Option<(i64, i64)> {
+    let worked = worked(&read_to_string(format!("/sys/block/{name}/stat")).ok()?)?;
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    let clock = t.tv_sec * 1000 + t.tv_nsec / 1_000_000;
+    Some((clock - worked, clock))
 }
-fn drive_times(n: u32) -> Option<(i64, i64)> {
-    ask::<DISK_PERFORMANCE>(&format!(r"\\.\PhysicalDrive{n}"), IOCTL_DISK_PERFORMANCE).map(|p| (p.IdleTime, p.QueryTime))
+/// The time with something to do, the tenth number.
+fn worked(stat: &str) -> Option<i64> {
+    stat.split_whitespace().nth(9)?.parse().ok()
 }
 
-/// The letters of the disks that are built in, or behave like it.
-pub(crate) fn fixed() -> Vec<char> {
-    const FIXED: u32 = 3;
-    let mask = unsafe { GetLogicalDrives() };
-    let letters = (0..26u32).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i as u8) as char);
-    letters.filter(|l| unsafe { GetDriveTypeW(&HSTRING::from(format!("{l}:\\"))) == FIXED }).collect()
+struct Mount {
+    path: String,
+    device: PathBuf,
+}
+/// Where the disks are mounted that are built in, or behave like it.
+fn mounts() -> Vec<Mount> {
+    let mut v = mounted(&read_to_string("/proc/self/mountinfo").unwrap_or_default());
+    // `/dev/mapper/…` is a link to the device itself.
+    for m in &mut v {
+        m.device = canonicalize(&m.device).unwrap_or(std::mem::take(&mut m.device));
+    }
+    let stays = |d: String| read_to_string(format!("/sys/block/{d}/removable")).is_ok_and(|r| r.trim() == "0");
+    // A volume over several drives stays, and the system has to be somewhere.
+    v.retain(|m| m.path == "/" || drive(&m.device).is_none_or(stays));
+    v
+}
+/// The disks in the kernel's list of mounts, the system first, each of them once.
+fn mounted(info: &str) -> Vec<Mount> {
+    let mut v: Vec<(&str, Mount)> = info
+        .lines()
+        .filter_map(|l| {
+            let (l, r) = l.split_once(" - ")?;
+            let (mut l, mut r) = (l.split(' ').skip(3), r.split(' '));
+            let (root, path, kind, device) = (l.next()?, plain(l.next()?), r.next()?, plain(r.next()?));
+            // Snaps are files, and what starts the computer has no letter on Windows either.
+            let real = device.starts_with("/dev/") && !device.starts_with("/dev/loop") && !device.starts_with("/dev/fuse") && kind != "squashfs";
+            let boot = ["/boot", "/efi"].iter().any(|b| Path::new(&path).starts_with(b));
+            (path == "/" || real && !boot).then(|| (root, Mount { path, device: device.into() }))
+        })
+        .collect();
+    // Of a folder shown in a second place, the whole disk counts.
+    v.sort_by(|(a, m), (b, n)| (m.path != "/", a.len(), &m.path).cmp(&(n.path != "/", b.len(), &n.path)));
+    let mut out: Vec<Mount> = vec![];
+    for (_, m) in v {
+        if !out.iter().any(|o| o.device == m.device) {
+            out.push(m);
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+/// The kernel writes a space as `\040`, in the names of labels it is `\x20`.
+fn plain(s: &str) -> String {
+    let mut parts = s.split('\\');
+    let mut out = parts.next().unwrap_or_default().as_bytes().to_vec();
+    for p in parts {
+        let (digits, base) = if p.starts_with('x') { (1..3, 16) } else { (0..3, 8) };
+        match p.get(digits.clone()).and_then(|d| u8::from_str_radix(d, base).ok()) {
+            Some(c) => {
+                out.push(c);
+                out.extend(&p.as_bytes()[digits.end..]);
+            }
+            None => {
+                out.push(b'\\');
+                out.extend(p.as_bytes());
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+/// The folders of the disks that are built in, or behave like it.
+pub fn fixed() -> Vec<String> {
+    mounts().into_iter().map(|m| m.path).collect()
 }
 pub fn disks() -> Vec<Disk> {
-    fixed()
-        .into_iter()
-        .filter_map(|letter| unsafe {
-            let root = HSTRING::from(format!("{letter}:\\"));
-            let (mut free, mut total) = (0u64, 0u64);
-            GetDiskFreeSpaceExW(&root, Some(&mut free), Some(&mut total), None).ok()?;
-            let mut b = [0u16; 64];
-            let _ = GetVolumeInformationW(&root, Some(&mut b), None, None, None, None);
-            (total > 0).then(|| Disk { letter, label: crate::util::text(&b), free, total, busy: 0.0 })
-        })
-        .collect()
+    mounts().iter().filter_map(disk).collect()
 }
-
+fn disk(m: &Mount) -> Option<Disk> {
+    let path = CString::new(m.path.as_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut s) } != 0 {
+        return None;
+    }
+    let (free, total) = (s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize);
+    (total > 0).then(|| Disk { path: m.path.clone(), label: label(&m.device), free, total, busy: 0.0 })
+}
+/// What the user has called a disk, or nothing.
+fn label(device: &Path) -> String {
+    let mut all = read_dir("/dev/disk/by-label").into_iter().flatten().flatten();
+    all.find(|e| canonicalize(e.path()).is_ok_and(|p| p == device)).map_or(String::new(), |e| plain(&e.file_name().to_string_lossy()))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,9 +334,51 @@ mod tests {
     #[test]
     fn sample_skips_disks_and_clears_drive_history_when_unused() {
         let mut s = Sampler::default();
-        s.drives.insert(0, (10, 20));
+        s.drives.insert("sda".into(), (10, 20));
         let out = s.sample(false, false);
         assert!(out.disks.is_empty());
         assert!(s.drives.is_empty());
+    }
+    #[test]
+    fn reads_what_the_kernel_writes() {
+        // Guests, the last two, are part of the first two.
+        assert_eq!(cpu_line("cpu  10 5 20 700 30 1 2 4 9 9\ncpu0 1 1 1 1\n"), (730, 772));
+        assert_eq!(cpu_line(""), (0, 0));
+        let m = "MemTotal:       1000 kB\nMemFree:          10 kB\nMemAvailable:    250 kB\n";
+        assert_eq!((kilobytes(m, "MemTotal"), kilobytes(m, "MemAvailable"), kilobytes(m, "Mem")), (Some(1_024_000), Some(256_000), None));
+        let p = "42 (a) b (c)) S 1 42 42 0 -1 4194560 100 0 0 0 70 30 5 5 20 0 4 0 9000 1 2";
+        assert_eq!((process_times(p), process_times("42 (a) S 1"), process_times("")), (Some((9000, 100)), None, None));
+        assert_eq!((worked("1 2 3 4 5 6 7 8 0 1234 11 0 0"), worked("1 2")), (Some(1234), None));
+    }
+    #[test]
+    fn a_disk_is_listed_once_and_the_system_first() {
+        let info = r"30 1 0:5 / /proc rw - proc proc rw
+31 1 259:9 / /mnt/my\040data rw,relatime shared:3 - ext4 /dev/sdb1 rw
+32 1 259:9 /music /home/music rw - ext4 /dev/sdb1 rw
+33 1 0:30 /@home /home rw - btrfs /dev/sda2 rw
+34 1 0:30 /@ / rw - btrfs /dev/sda2 rw
+35 1 7:1 / /snap/x/1 ro - squashfs /dev/loop1 ro
+36 1 259:1 / /boot/efi rw - vfat /dev/sda1 rw
+37 1 0:50 / /mnt/share rw - cifs //server/share rw
+38 1 0:51 / /run/user/1/doc rw - fuse.portal portal rw
+nonsense";
+        let v = mounted(info);
+        assert_eq!(v.iter().map(|m| (m.path.as_str(), m.device.to_str().unwrap())).collect::<Vec<_>>(), [("/", "/dev/sda2"), ("/mnt/my data", "/dev/sdb1")]);
+        // A system on something that is no device, such as ZFS or a live medium.
+        assert_eq!(mounted("1 0 0:40 / / rw - zfs rpool/ROOT/ubuntu rw")[0].path, "/");
+    }
+    #[test]
+    fn names_are_read_as_they_were_given() {
+        assert_eq!((plain(r"a\040b\134c"), plain(r"My\x20Disk"), plain(r"100%\"), plain(r"\9ż")), ("a b\\c".into(), "My Disk".into(), "100%\\".into(), "\\9ż".into()));
+    }
+    #[test]
+    fn this_computer_has_a_processor_memory_and_a_disk() {
+        let mut s = Sampler::default();
+        assert_eq!(s.sample(false, false).cpu, 0.0, "one look says nothing yet");
+        std::thread::sleep(Duration::from_millis(50));
+        let now = s.sample(true, true);
+        assert!((0.0..=1.0).contains(&now.cpu) && now.mem_used > 0 && now.mem_used < now.mem_total, "{now:?}");
+        assert!(now.disks.first().is_some_and(|d| d.path == "/" && d.free <= d.total), "{:?}", now.disks);
+        assert!(s.top(3, true).first().is_some_and(|p| p.exe.starts_with('/') && p.memory > 0));
     }
 }

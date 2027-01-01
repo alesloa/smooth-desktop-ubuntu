@@ -1,10 +1,11 @@
-//! Reading the databases of other programs, with the SQLite that comes with Windows.
+//! Reading the databases of other programs, with the SQLite every Ubuntu desktop comes with.
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
-#[link(name = "winsqlite3", kind = "raw-dylib")]
-extern "system" {
+#[link(name = "sqlite3")]
+extern "C" {
     fn sqlite3_open_v2(path: *const c_char, db: *mut *mut c_void, flags: c_int, vfs: *const c_char) -> c_int;
     fn sqlite3_close(db: *mut c_void) -> c_int;
     fn sqlite3_prepare_v2(db: *mut c_void, sql: *const c_char, len: c_int, st: *mut *mut c_void, tail: *mut *const c_char) -> c_int;
@@ -24,7 +25,7 @@ pub struct Db(*mut c_void);
 
 impl Db {
     pub fn open(path: &Path) -> Option<Db> {
-        let path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
+        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
         // It has to be closed even when opening it failed.
         let mut db = Db(null_mut());
         let ok = unsafe { sqlite3_open_v2(path.as_ptr(), &mut db.0, READONLY, null()) } == 0;
@@ -74,6 +75,16 @@ mod tests {
         let db = Db::open(Path::new(":memory:")).unwrap();
         assert_eq!(db.rows(c"SELECT 'zażółć', ?1 + 1, NULL UNION ALL SELECT x'41', 2.5, ''", 41).unwrap(), [["zażółć", "42", ""], ["A", "2.5", ""]]);
         assert!(db.rows(c"SELECT x FROM nothing", 0).is_none());
-        assert!(Db::open(Path::new(r"C:\no\such.db")).is_none());
+        assert!(Db::open(Path::new("/no/such.db")).is_none());
+    }
+    #[test]
+    fn nothing_can_be_written() {
+        let path = std::env::temp_dir().join(format!("smooth-sqlite-{}.db", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        let db = Db::open(&path).unwrap();
+        assert!(db.rows(c"CREATE TABLE a (b)", 0).is_none());
+        drop(db);
+        assert_eq!(path.metadata().unwrap().len(), 0);
+        std::fs::remove_file(path).unwrap();
     }
 }

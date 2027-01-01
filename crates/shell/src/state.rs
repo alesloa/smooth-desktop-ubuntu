@@ -71,7 +71,12 @@ pub enum Menu {
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
+    /// What such an icon has to choose from, or one of its submenus.
+    TrayItems(Box<os::tray::Icon>, Vec<os::tray::MenuItem>),
 }
+
+/// The address of what GNOME offers for taking a picture of the screen.
+pub const SCREENSHOT: &str = "screenshot:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -214,9 +219,10 @@ pub enum Act {
     Mute,
     MuteApp(String, bool),
     Mode(os::power::Mode),
-    Plan(u128),
     Tray(usize),
     TrayMenu(usize),
+    /// A line of the menu of an icon.
+    TrayItem(Box<os::tray::Icon>, i32),
     Wallpaper(String),
     ScreenDay(i64),
     Url(String),
@@ -231,7 +237,7 @@ pub enum Act {
     Update,
     ColorPicker,
     Quit,
-    RestartExplorer,
+    RestartFiles,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -365,7 +371,7 @@ pub struct State {
     pub tasks: Vec<Task>,
     pub order: Vec<String>,
     pub taskbar_pins: Vec<String>,
-    /// The same pins as Windows keeps them.
+    /// The same pins as the dock keeps them.
     pub shortcuts: Vec<smooth_core::tasks::Shortcut>,
     pub icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
     pub wanted: RefCell<HashSet<String>>,
@@ -380,7 +386,6 @@ pub struct State {
     pub battery: Option<os::power::Battery>,
     pub screens: Vec<os::power::Screen>,
     pub mode: Option<os::power::Mode>,
-    pub plans: Vec<os::power::Plan>,
     pub in_use: os::privacy::InUse,
 
     pub stats: os::stats::Stats,
@@ -470,7 +475,6 @@ impl State {
             battery: None,
             screens: vec![],
             mode: None,
-            plans: vec![],
             in_use: Default::default(),
             stats: Default::default(),
             cpu: Default::default(),

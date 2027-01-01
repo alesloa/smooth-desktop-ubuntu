@@ -1,16 +1,27 @@
 //! Volume, outputs, per-app volume, and the live levels behind the music animation.
-#![allow(non_snake_case)] // for `IPolicyConfig`, whose names are not ours
-use crate::util::{process_path, take};
+//!
+//! PipeWire speaks the language of PulseAudio, so this works with either.
+use crate::util::process_path;
 use crate::Post;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use gio::prelude::*;
+use libpulse_binding as pulse;
+use pulse::callbacks::ListResult;
+use pulse::channelmap::Map;
+use pulse::context::introspect::{CardInfo, SinkInfo, SinkInputInfo};
+use pulse::context::{ext_stream_restore, subscribe::InterestMaskSet as About, Context, FlagSet, State};
+use pulse::def::{BufferAttr, PortAvailable, SinkState};
+use pulse::mainloop::threaded::Mainloop;
+use pulse::proplist::{Proplist, UpdateMode};
+use pulse::sample::{Format, Spec};
+use pulse::stream::{self, PeekResult, Stream};
+use pulse::volume::{ChannelVolumes, Volume};
+use std::collections::HashMap;
+use std::ffi::{c_char, CStr};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
-use windows::core::*;
-use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
-use windows::Win32::Foundation::PROPERTYKEY;
-use windows::Win32::Media::Audio::Endpoints::*;
-use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::*;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Device {
@@ -20,7 +31,7 @@ pub struct Device {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Session {
-    /// Program path, or empty for system sounds.
+    /// App id, or the path of a program that belongs to no app, or empty for system sounds.
     pub exe: String,
     pub volume: f32,
     pub muted: bool,
@@ -49,130 +60,528 @@ pub enum Cmd {
     Watch(bool),
 }
 
-#[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
-unsafe trait IPolicyConfig: IUnknown {
-    fn a(&self) -> HRESULT;
-    fn b(&self) -> HRESULT;
-    fn c(&self) -> HRESULT;
-    fn d(&self) -> HRESULT;
-    fn e(&self) -> HRESULT;
-    fn f(&self) -> HRESULT;
-    fn g(&self) -> HRESULT;
-    fn h(&self) -> HRESULT;
-    fn i(&self) -> HRESULT;
-    fn j(&self) -> HRESULT;
-    fn SetDefaultEndpoint(&self, id: PCWSTR, role: ERole) -> HRESULT;
+/// What a program says about itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Who {
+    /// What the sandbox says it is, which counts more than its own word.
+    pub sandbox: String,
+    pub id: String,
+    /// The name of its file.
+    pub program: String,
+    pub icon: String,
+    pub pid: u32,
 }
-const POLICY: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
-
-#[implement(IAudioEndpointVolumeCallback, IMMNotificationClient, IAudioSessionNotification, IAudioSessionEvents)]
-struct Listener(Box<dyn Fn()>);
-impl IAudioEndpointVolumeCallback_Impl for Listener_Impl {
-    fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
-        self.0();
-        Ok(())
-    }
-}
-impl IMMNotificationClient_Impl for Listener_Impl {
-    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
-        self.0();
-        Ok(())
-    }
-    fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
-        self.0();
-        Ok(())
-    }
-    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
-        Ok(())
-    }
-    fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
-        self.0();
-        Ok(())
-    }
-    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
-        Ok(())
-    }
-}
-impl IAudioSessionNotification_Impl for Listener_Impl {
-    fn OnSessionCreated(&self, _: Ref<IAudioSessionControl>) -> Result<()> {
-        self.0();
-        Ok(())
-    }
-}
-impl IAudioSessionEvents_Impl for Listener_Impl {
-    fn OnStateChanged(&self, _: AudioSessionState) -> Result<()> {
-        self.0();
-        Ok(())
-    }
-    fn OnSessionDisconnected(&self, _: AudioSessionDisconnectReason) -> Result<()> {
-        self.0();
-        Ok(())
-    }
-    fn OnDisplayNameChanged(&self, _: &PCWSTR, _: *const GUID) -> Result<()> {
-        Ok(())
-    }
-    fn OnIconPathChanged(&self, _: &PCWSTR, _: *const GUID) -> Result<()> {
-        Ok(())
-    }
-    fn OnSimpleVolumeChanged(&self, _: f32, _: BOOL, _: *const GUID) -> Result<()> {
-        Ok(())
-    }
-    fn OnChannelVolumeChanged(&self, _: u32, _: *const f32, _: u32, _: *const GUID) -> Result<()> {
-        Ok(())
-    }
-    fn OnGroupingParamChanged(&self, _: *const GUID, _: *const GUID) -> Result<()> {
-        Ok(())
-    }
-}
-
-fn enumerator() -> Result<IMMDeviceEnumerator> {
-    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-}
-fn devices(e: &IMMDeviceEnumerator) -> Result<Vec<Device>> {
-    unsafe {
-        let c = e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-        let mut out = vec![];
-        for i in 0..c.GetCount()? {
-            let d = c.Item(i)?;
-            let p = d.OpenPropertyStore(STGM_READ)?;
-            let key = PROPERTYKEY { fmtid: DEVPKEY_Device_FriendlyName.fmtid, pid: DEVPKEY_Device_FriendlyName.pid };
-            let form = p.GetValue(&PKEY_AudioEndpoint_FormFactor).ok().and_then(|v| u32::try_from(&v).ok()).unwrap_or(1);
-            out.push(Device { id: take(d.GetId()?), name: p.GetValue(&key)?.to_string(), headphones: matches!(form as i32, 3 | 5) });
+impl Who {
+    fn new(p: &Proplist) -> Who {
+        let s = |k| p.get_str(k).unwrap_or_default();
+        let number = |k| p.get_str(k).and_then(|n| n.parse().ok());
+        Who {
+            sandbox: s("pipewire.access.portal.app_id"),
+            id: s("application.id"),
+            program: s("application.process.binary"),
+            icon: s("application.icon_name"),
+            pid: number("application.process.id").or_else(|| number("pipewire.sec.pid")).unwrap_or(0),
         }
-        Ok(out)
+    }
+    /// Where a stream says nothing, its program may.
+    fn or(self, o: &Who) -> Who {
+        let either = |a: String, b: &String| if a.is_empty() { b.clone() } else { a };
+        Who {
+            sandbox: either(self.sandbox, &o.sandbox),
+            id: either(self.id, &o.id),
+            program: either(self.program, &o.program),
+            icon: either(self.icon, &o.icon),
+            pid: if self.pid == 0 { o.pid } else { self.pid },
+        }
+    }
+    /// The app id, or else the path of the program, or else its name.
+    pub(crate) fn app(&self) -> String {
+        static KNOWN: LazyLock<Mutex<HashMap<Who, String>>> = LazyLock::new(Default::default);
+        if let Some(a) = KNOWN.lock().ok().and_then(|k| k.get(self).cloned()) {
+            return a;
+        }
+        let path = process_path(self.pid).unwrap_or_default();
+        // Files of programs are often called what a hidden helper is called, such as Python.
+        let shown = |n: &str| desktop_id(n).filter(|id| gio_unix::DesktopAppInfo::new(id).is_some_and(|a| a.should_show()));
+        let app = desktop_id(&self.sandbox)
+            .or_else(|| desktop_id(&self.id))
+            .or_else(|| shown(&self.program))
+            .or_else(|| started_by(&path))
+            .or_else(|| unit_of(self.pid, &path))
+            // Many programs built on a browser give the icon of the browser.
+            .or_else(|| shown(&self.icon))
+            .unwrap_or(if path.is_empty() { self.program.clone() } else { path });
+        if let Ok(mut k) = KNOWN.lock() {
+            k.insert(self.clone(), app.clone());
+        }
+        app
     }
 }
+/// The installed app of that name.
+fn desktop_id(name: &str) -> Option<String> {
+    let name = name.strip_suffix(".desktop").unwrap_or(name);
+    if name.is_empty() {
+        return None;
+    }
+    [name.to_string(), name.to_lowercase()].iter().find_map(|n| gio_unix::DesktopAppInfo::new(&format!("{n}.desktop"))?.id()).map(Into::into)
+}
+/// The app that starts this program, or that starts something in the folder of its own that the program is in.
+fn started_by(path: &str) -> Option<String> {
+    let own = own_folder(path);
+    let fits = |a: &gio::AppInfo| {
+        let program = glib::find_program_in_path(a.executable()?)?.canonicalize().ok()?;
+        let same = program == Path::new(path);
+        // With many words it is something special the program can do, such as a web page in a window of its own.
+        let words = a.commandline()?.to_string_lossy().split_whitespace().count();
+        (same || own.is_some() && program.parent() == own).then_some((!same, words))
+    };
+    let all = gio::AppInfo::all();
+    all.iter().filter(|a| a.should_show()).filter_map(|a| Some((fits(a)?, a))).min_by_key(|x| x.0)?.1.id().map(Into::into)
+}
+/// The folder of a program, unless it shares that with programs of all kinds.
+fn own_folder(path: &str) -> Option<&Path> {
+    Path::new(path).parent().filter(|d| !matches!(d.to_str(), None | Some("" | "/" | "/usr/bin" | "/bin" | "/usr/local/bin" | "/usr/libexec")))
+}
+/// The app that systemd knows a program as.
+fn unit_of(pid: u32, path: &str) -> Option<String> {
+    let (name, first) = unit_app(&std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?)?;
+    // Whatever an app starts is in its unit too, such as everything from a terminal.
+    if let Some(first) = first.and_then(process_path) {
+        if first != path && (own_folder(path).is_none() || own_folder(&first) != own_folder(path)) {
+            return None;
+        }
+    }
+    desktop_id(&name)
+}
+/// The app in the name of the unit that systemd runs a program in, such as `app-gnome-org.gnome.Music-4711.scope`,
+/// `dbus-:1.2-org.gnome.Music@0.service` or `snap.firefox.firefox-<uuid>.scope`, and the number of its first process
+/// if that is to be compared.
+fn unit_app(cgroup: &str) -> Option<(String, Option<u32>)> {
+    let unit = cgroup.trim().rsplit('/').next()?;
+    if let Some(s) = unit.strip_prefix("snap.") {
+        let (snap, rest) = s.strip_suffix(".scope")?.split_once('.')?;
+        let app = rest.get(..rest.len().checked_sub(37)?)?;
+        return Some((format!("{snap}_{app}"), None));
+    }
+    let name = unit.strip_prefix("app-").or_else(|| unit.strip_prefix("dbus-"))?;
+    let (name, first) = match name.strip_suffix(".service") {
+        Some(s) => (s.split('@').next()?, None),
+        None => name.strip_suffix(".scope")?.rsplit_once('-').map(|(n, pid)| (n, pid.parse().ok()))?,
+    };
+    // Nothing but the app itself runs in a sandbox, and what starts that is no part of it.
+    let first = first.filter(|_| !name.starts_with("flatpak-"));
+    Some((name.rsplit('-').next()?.replace("\\x2d", "-"), first))
+}
 
-type Control = (IAudioSessionControl2, ISimpleAudioVolume, String);
-fn controls(d: &IMMDevice) -> Result<Vec<Control>> {
-    unsafe {
-        let m: IAudioSessionManager2 = d.Activate(CLSCTX_ALL, None)?;
-        let l = m.GetSessionEnumerator()?;
-        let mut out = vec![];
-        for i in 0..l.GetCount()? {
-            let c: IAudioSessionControl2 = l.GetSession(i)?.cast()?;
-            if c.GetState()? == AudioSessionStateExpired {
+/// How long an answer may take. The server answers from memory, so a longer wait means that it hangs.
+const PATIENCE: Duration = Duration::from_secs(2);
+/// How long until we look for a server again when there is none.
+const AGAIN: Duration = Duration::from_secs(2);
+/// The output that is there when there is none.
+const NOWHERE: &str = "auto_null";
+
+type Changed = Arc<dyn Fn() + Send + Sync>;
+type Tell<T> = Sender<Option<T>>;
+
+/// A connection to the sound server. It has a thread of its own, which calls `changed`.
+struct Server {
+    context: Context,
+    mainloop: Mainloop,
+    /// It did not answer in time.
+    hangs: bool,
+}
+impl Server {
+    fn open(changed: Changed, about: About) -> Option<Server> {
+        let mainloop = Mainloop::new()?;
+        let context = Context::new(&mainloop, "Smooth")?;
+        let mut s = Server { context, mainloop, hangs: false };
+        let (tx, rx) = channel();
+        s.with(|c| {
+            c.set_state_callback(Some(Box::new(move || {
+                let _ = tx.send(());
+            })));
+            c.connect(None, FlagSet::NOAUTOSPAWN, None)
+        })
+        .ok()?;
+        s.mainloop.start().ok()?;
+        loop {
+            match s.with(|c| c.get_state()) {
+                State::Ready => break,
+                state if !state.is_good() => return None,
+                _ => rx.recv_timeout(PATIENCE).ok()?,
+            }
+        }
+        // Only from here on, or a server that turns us away would have us ask again without a pause.
+        let gone = changed.clone();
+        s.with(|c| {
+            c.set_state_callback(Some(Box::new(move || gone())));
+            c.set_subscribe_callback(Some(Box::new(move |_, _, _| changed())));
+        });
+        s.about(about);
+        Some(s)
+    }
+    /// What to report changes of.
+    fn about(&mut self, about: About) {
+        self.with(|c| drop(c.subscribe(about, |_| {})));
+    }
+    fn good(&mut self) -> bool {
+        !self.hangs && self.with(|c| c.get_state()) == State::Ready
+    }
+    /// Its thread must be held still while we use what it uses.
+    fn with<R>(&mut self, f: impl FnOnce(&mut Context) -> R) -> R {
+        self.mainloop.lock();
+        let r = f(&mut self.context);
+        self.mainloop.unlock();
+        r
+    }
+    /// Asks and waits for everything up to the closing `None`.
+    fn ask<T: 'static>(&mut self, question: impl FnOnce(&mut Context, Tell<T>)) -> Vec<T> {
+        let (tx, rx) = channel();
+        // Without a connection the library has no question to give back, which the binding takes for a mistake of ours.
+        self.with(|c| {
+            if c.get_state() == State::Ready {
+                question(c, tx)
+            }
+        });
+        let mut all = vec![];
+        loop {
+            match rx.recv_timeout(PATIENCE) {
+                Ok(Some(x)) => all.push(x),
+                Ok(None) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    self.hangs = true;
+                    break;
+                }
+            }
+        }
+        all
+    }
+    /// Orders something and waits until it is done.
+    fn order(&mut self, what: impl FnOnce(&mut Context, Box<dyn FnMut(bool)>)) {
+        self.ask::<()>(|c, tx| {
+            let done = move |_| {
+                let _ = tx.send(None);
+            };
+            what(c, Box::new(done));
+        });
+    }
+
+    /// The outputs with the one in use first.
+    fn sinks(&mut self) -> Vec<Sink> {
+        let usual = self.ask(|c, tx| {
+            c.introspect().get_server_info(move |i| {
+                let _ = tx.send(i.default_sink_name.as_ref().map(|n| n.to_string()));
+                let _ = tx.send(None);
+            });
+        });
+        let mut all = self.ask(|c, tx| drop(c.introspect().get_sink_info_list(move |r| drop(tx.send(item(r).map(Sink::new))))));
+        all.retain(|s| s.name != NOWHERE);
+        all.sort_by_key(|s| usual.first() != Some(&s.name));
+        all
+    }
+    fn cards(&mut self) -> Vec<Card> {
+        self.ask(|c, tx| drop(c.introspect().get_card_info_list(move |r| drop(tx.send(item(r).map(Card::new))))))
+    }
+    fn clients(&mut self) -> HashMap<u32, Who> {
+        self.ask(|c, tx| drop(c.introspect().get_client_info_list(move |r| drop(tx.send(item(r).map(|i| (i.index, Who::new(&i.proplist)))))))).into_iter().collect()
+    }
+    fn plays(&mut self) -> Vec<Play> {
+        let mut all = self.ask(|c, tx| drop(c.introspect().get_sink_input_info_list(move |r| drop(tx.send(item(r).map(Play::new))))));
+        if all.iter().any(|p| !p.system) {
+            let clients = self.clients();
+            for p in all.iter_mut().filter(|p| !p.system) {
+                let who = std::mem::take(&mut p.who);
+                p.exe = p.client.and_then(|c| clients.get(&c)).map_or(who.clone(), |c| who.or(c)).app();
+            }
+        }
+        all
+    }
+    /// How loud the sounds of the system are, whether one is to be heard or not.
+    fn system_sounds(&mut self) -> Play {
+        let saved = self.ask(|c, tx| {
+            c.stream_restore().read(move |r| {
+                let ours = |i: &ext_stream_restore::Info| (i.name.as_deref() == SYSTEM.to_str().ok()).then_some((i.volume, i.mute));
+                let _ = tx.send(item(r).map(ours));
+            });
+        });
+        // As long as nobody has changed it, nothing is remembered, and they are as loud as they are.
+        let mut full = ChannelVolumes::default();
+        full.set(1, Volume::NORMAL);
+        let (volume, muted) = saved.into_iter().flatten().next().unwrap_or((full, false));
+        Play { volume, muted, system: true, ..Default::default() }
+    }
+    fn set_system_sounds(&mut self, volume: Volume, muted: bool) {
+        /// What the library expects a list of.
+        #[repr(C)]
+        struct Raw {
+            name: *const c_char,
+            map: Map,
+            volume: ChannelVolumes,
+            device: *const c_char,
+            muted: i32,
+        }
+        let (mut map, mut v) = (Map::default(), ChannelVolumes::default());
+        map.init_mono();
+        v.set(1, volume);
+        let raw = Raw { name: SYSTEM.as_ptr(), map, volume: v, device: std::ptr::null(), muted: muted as i32 };
+        // SAFETY: the binding asks for a list of references to its own `Info`, but hands the address of that list to
+        // the library as if the values were in there. So we put them there. It looks at nothing but the address and
+        // the length, and the library has copied everything when `write` returns.
+        let list = unsafe { std::slice::from_raw_parts((&raw const raw).cast::<&ext_stream_restore::Info>(), 1) };
+        self.order(|c, done| {
+            c.stream_restore().write(UpdateMode::Replace, list, true, done);
+        });
+    }
+    /// Volume and mute of one output.
+    fn set_sink(&mut self, s: &Sink, volume: Option<Volume>, muted: bool) {
+        let (index, mut v) = (s.index, s.volume);
+        if let Some(x) = volume {
+            // Keeps the balance between left and right.
+            v.scale(x);
+            self.order(|c, done| drop(c.introspect().set_sink_volume_by_index(index, &v, Some(done))));
+        }
+        self.order(|c, done| drop(c.introspect().set_sink_mute_by_index(index, muted, Some(done))));
+    }
+    fn set_play(&mut self, p: &Play, volume: Option<Volume>, muted: bool) {
+        let (index, mut v) = (p.index, p.volume);
+        if let Some(x) = volume.filter(|_| p.adjustable) {
+            v.scale(x);
+            self.order(|c, done| drop(c.introspect().set_sink_input_volume(index, &v, Some(done))));
+        }
+        self.order(|c, done| drop(c.introspect().set_sink_input_mute(index, muted, Some(done))));
+    }
+    /// What plays on the output, by program.
+    fn sessions(&mut self, on: &Sink) -> Vec<Session> {
+        let mut all: Vec<Play> = self.plays().into_iter().filter(|p| p.sink == on.index).collect();
+        all.push(self.system_sounds());
+        sessions(&all)
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.with(|c| {
+            c.set_state_callback(None);
+            c.set_subscribe_callback(None);
+            c.disconnect();
+        });
+        self.mainloop.stop();
+    }
+}
+/// `None` at the end of a list, however it ends.
+fn item<T>(r: ListResult<&T>) -> Option<&T> {
+    if let ListResult::Item(i) = r {
+        Some(i)
+    } else {
+        None
+    }
+}
+/// Under this name the server remembers the volume of all sounds of the system.
+const SYSTEM: &CStr = c"sink-input-by-media-role:event";
+
+/// 1 is 100 %, on the scale the sliders of the desktop have.
+fn level(v: &ChannelVolumes) -> f32 {
+    (v.max().0 as f32 / Volume::NORMAL.0 as f32).min(1.0)
+}
+fn volume(level: f32) -> Volume {
+    Volume((level.clamp(0.0, 1.0) * Volume::NORMAL.0 as f32).round() as u32)
+}
+
+/// An output of the server.
+#[derive(Clone)]
+struct Sink {
+    index: u32,
+    name: String,
+    text: String,
+    volume: ChannelVolumes,
+    muted: bool,
+    running: bool,
+    /// Where one hears what it plays.
+    monitor: String,
+    spec: Spec,
+    map: Map,
+    card: Option<u32>,
+    /// The sockets it can use, and the one it does use.
+    ports: Vec<String>,
+    port: String,
+    headphones: bool,
+}
+impl Sink {
+    fn new(i: &SinkInfo) -> Sink {
+        let s = |t: &Option<std::borrow::Cow<str>>| t.as_deref().unwrap_or_default().to_string();
+        Sink {
+            index: i.index,
+            name: s(&i.name),
+            text: s(&i.description),
+            volume: i.volume,
+            muted: i.mute,
+            running: i.state == SinkState::Running,
+            monitor: s(&i.monitor_source_name),
+            spec: i.sample_spec,
+            map: i.channel_map,
+            card: i.card,
+            ports: i.ports.iter().map(|p| s(&p.name)).collect(),
+            port: i.active_port.as_ref().map(|p| s(&p.name)).unwrap_or_default(),
+            headphones: i.proplist.get_str("device.form_factor").is_some_and(|f| worn(&f)),
+        }
+    }
+}
+/// Whether that kind of output is worn on the head.
+fn worn(kind: &str) -> bool {
+    matches!(kind, "headphone" | "headphones" | "headset")
+}
+
+/// A sound card, or a pair of wireless headphones.
+struct Card {
+    index: u32,
+    name: String,
+    text: String,
+    /// How it is set up; some sockets are only there in some of the ways.
+    profile: String,
+    ports: Vec<Port>,
+}
+struct Port {
+    name: String,
+    text: String,
+    headphones: bool,
+    /// The ways to set up the card that have this socket: name and priority.
+    profiles: Vec<(String, u32)>,
+}
+impl Card {
+    fn new(i: &CardInfo) -> Card {
+        let s = |t: &Option<std::borrow::Cow<str>>| t.as_deref().unwrap_or_default().to_string();
+        let port = |p: &pulse::context::introspect::CardPortInfo| Port {
+            name: s(&p.name),
+            text: s(&p.description),
+            headphones: p.proplist.get_str("port.type").is_some_and(|t| worn(&t)),
+            profiles: p.profiles.iter().filter(|x| x.available).map(|x| (s(&x.name), x.priority)).collect(),
+        };
+        let plays = |p: &&pulse::context::introspect::CardPortInfo| p.direction.contains(pulse::direction::FlagSet::OUTPUT) && p.available != PortAvailable::No;
+        Card {
+            index: i.index,
+            name: s(&i.name),
+            text: i.proplist.get_str("device.description").unwrap_or_else(|| s(&i.name)),
+            profile: i.active_profile.as_ref().map(|p| s(&p.name)).unwrap_or_default(),
+            ports: i.ports.iter().filter(plays).map(port).collect(),
+        }
+    }
+}
+/// The best way to set up a card for a socket: one that leaves the microphone as it is, if there is any.
+fn best_profile(profiles: &[(String, u32)], now: &str) -> Option<String> {
+    let input = |p: &str| p.split('+').find(|h| h.starts_with("input:")).map(String::from);
+    profiles.iter().max_by_key(|(name, priority)| (input(name) == input(now), *priority)).map(|p| p.0.clone())
+}
+
+/// An output as the user knows it: something that sound can come out of and that is plugged in.
+struct Output {
+    device: Device,
+    /// The name it has in the server; `None` while its card is set up for another one.
+    sink: Option<String>,
+    card: u32,
+    port: String,
+    profile: Option<String>,
+}
+fn outputs(sinks: &[Sink], cards: &[Card]) -> Vec<Output> {
+    let mut out = vec![];
+    for s in sinks.iter().filter(|s| card_of(s, cards).is_none()) {
+        out.push(Output { device: Device { id: s.name.clone(), name: s.text.clone(), headphones: s.headphones }, sink: Some(s.name.clone()), card: 0, port: String::new(), profile: None });
+    }
+    for c in cards {
+        for p in &c.ports {
+            let sink = sinks.iter().find(|s| s.card == Some(c.index) && s.ports.contains(&p.name));
+            let profile = best_profile(&p.profiles, &c.profile);
+            if sink.is_none() && profile.is_none() {
                 continue;
             }
-            let exe = if c.IsSystemSoundsSession().0 == 0 { String::new() } else { c.GetProcessId().ok().and_then(process_path).unwrap_or_default() };
-            if exe.is_empty() && c.IsSystemSoundsSession().0 != 0 {
-                continue;
-            }
-            let v = c.cast()?;
-            out.push((c, v, exe));
+            let device = Device { id: port_id(c, &p.name), name: format!("{} ({})", p.text, c.text), headphones: p.headphones || sink.is_some_and(|s| s.headphones) };
+            out.push(Output { device, sink: sink.map(|s| s.name.clone()), card: c.index, port: p.name.clone(), profile });
         }
-        Ok(out)
+    }
+    out.sort_by_key(|o| o.device.name.to_lowercase());
+    out
+}
+/// The card whose sockets stand for this output. Without sockets it stands for itself.
+fn card_of<'a>(s: &Sink, cards: &'a [Card]) -> Option<&'a Card> {
+    cards.iter().find(|c| s.card == Some(c.index)).filter(|_| !s.ports.is_empty())
+}
+fn port_id(c: &Card, port: &str) -> String {
+    format!("{}/{port}", c.name)
+}
+/// The id of the output that this one is at the moment.
+fn device_id(s: &Sink, cards: &[Card]) -> String {
+    card_of(s, cards).map_or_else(|| s.name.clone(), |c| port_id(c, &s.port))
+}
+/// Makes it the output for everything that has not been sent elsewhere on purpose. What plays already moves by itself.
+fn choose(server: &mut Server, id: &str) {
+    let (sinks, cards) = (server.sinks(), server.cards());
+    let Some(o) = outputs(&sinks, &cards).into_iter().find(|o| o.device.id == id) else { return };
+    let mut sink = o.sink;
+    if let (None, Some(p)) = (&sink, &o.profile) {
+        server.order(|c, done| {
+            c.introspect().set_card_profile_by_index(o.card, p, Some(done));
+        });
+        // The output appears a moment after its card has been set up.
+        sink = settled(server, |all| all.iter().find(|s| s.card == Some(o.card) && s.ports.contains(&o.port)).map(|s| s.name.clone()));
+    }
+    let Some(sink) = sink else { return };
+    if !o.port.is_empty() {
+        server.order(|c, done| {
+            c.introspect().set_sink_port_by_name(&sink, &o.port, Some(done));
+        });
+    }
+    server.order(|c, done| {
+        c.set_default_sink(&sink, done);
+    });
+    settled(server, |all| all.first().filter(|s| s.name == sink).map(|_| ()));
+}
+/// Some orders are carried out a little later than the server says.
+fn settled<T>(server: &mut Server, there: impl Fn(&[Sink]) -> Option<T>) -> Option<T> {
+    for _ in 0..50 {
+        let found = there(&server.sinks());
+        if found.is_some() || !server.good() {
+            return found;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+/// Something that a program plays.
+#[derive(Clone, Default)]
+struct Play {
+    index: u32,
+    sink: u32,
+    client: Option<u32>,
+    who: Who,
+    exe: String,
+    system: bool,
+    volume: ChannelVolumes,
+    adjustable: bool,
+    muted: bool,
+    playing: bool,
+}
+impl Play {
+    fn new(i: &SinkInputInfo) -> Play {
+        Play {
+            index: i.index,
+            sink: i.sink,
+            client: i.client,
+            who: Who::new(&i.proplist),
+            exe: String::new(),
+            system: i.proplist.get_str("media.role").is_some_and(|r| r.eq_ignore_ascii_case("event") || r.eq_ignore_ascii_case("notification")),
+            volume: i.volume,
+            adjustable: i.has_volume && i.volume_writable,
+            muted: i.mute,
+            playing: !i.corked,
+        }
     }
 }
-fn sessions(d: &IMMDevice) -> Vec<Session> {
+fn sessions(plays: &[Play]) -> Vec<Session> {
     let mut out: Vec<Session> = vec![];
-    for (c, v, exe) in controls(d).unwrap_or_default() {
-        unsafe {
-            let s = Session { exe, volume: v.GetMasterVolume().unwrap_or(1.0), muted: v.GetMute().is_ok_and(|m| m.as_bool()), playing: c.GetState().is_ok_and(|s| s == AudioSessionStateActive) };
-            match out.iter_mut().find(|o| o.exe == s.exe) {
-                Some(o) => o.playing |= s.playing,
-                None => out.push(s),
-            }
+    for p in plays.iter().filter(|p| p.system || !p.exe.is_empty()) {
+        let s = Session { exe: p.exe.clone(), volume: level(&p.volume), muted: p.muted, playing: p.playing };
+        match out.iter_mut().find(|o| o.exe == s.exe) {
+            Some(o) => o.playing |= s.playing,
+            None => out.push(s),
         }
     }
     out.sort_by_key(|s| (s.exe.is_empty(), !s.playing, s.exe.to_lowercase()));
@@ -180,127 +589,102 @@ fn sessions(d: &IMMDevice) -> Vec<Session> {
 }
 
 /// Tracks which programs use a microphone.
-pub struct Ears {
-    e: IMMDeviceEnumerator,
-    listener: ComObject<Listener>,
-    /// Our event subscriptions. Must be kept alive, and renewed on each call to `recording`.
-    held: Vec<(IAudioSessionManager2, Vec<Control>)>,
-}
+pub struct Ears(Arc<Mutex<Vec<String>>>);
 impl Ears {
-    /// `changed` is called on other threads and must return at once. After it, ask `recording` again.
-    pub fn new(changed: impl Fn() + 'static) -> Result<Ears> {
-        let ears = Ears { e: enumerator()?, listener: ComObject::new(Listener(Box::new(changed))), held: vec![] };
-        unsafe { ears.e.RegisterEndpointNotificationCallback(&ears.listener.to_interface::<IMMNotificationClient>())? };
+    /// `changed` is called on another thread and must return at once. After it, ask `recording` again.
+    pub fn new(changed: impl Fn() + Send + 'static) -> crate::Result<Ears> {
+        let ears = Ears(Default::default());
+        let heard = Arc::downgrade(&ears.0);
+        crate::util::thread("ears", move || {
+            let (tx, rx) = channel();
+            let wake: Changed = Arc::new(move || {
+                let _ = tx.send(());
+            });
+            let mut server: Option<Server> = None;
+            while let Some(heard) = heard.upgrade() {
+                if !server.as_mut().is_some_and(Server::good) {
+                    drop(server.take());
+                    server = Server::open(wake.clone(), About::SOURCE_OUTPUT);
+                }
+                let now = server.as_mut().map(recording).unwrap_or_default();
+                if let Ok(mut h) = heard.lock() {
+                    if *h != now {
+                        *h = now;
+                        changed();
+                    }
+                }
+                drop(heard);
+                let _ = if server.is_some() { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { rx.recv_timeout(AGAIN) };
+                while rx.try_recv().is_ok() {}
+            }
+        });
         Ok(ears)
     }
-    /// Register before reading so we don't miss any events.
     pub fn recording(&mut self) -> Vec<String> {
-        let (on_new, on_state): (IAudioSessionNotification, IAudioSessionEvents) = (self.listener.to_interface(), self.listener.to_interface());
-        let mut out = vec![];
-        unsafe {
-            for (m, list) in self.held.drain(..) {
-                let _ = m.UnregisterSessionNotification(&on_new);
-                list.iter().for_each(|c| drop(c.0.UnregisterAudioSessionNotification(&on_state)));
-            }
-            let Ok(all) = self.e.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else { return out };
-            for d in (0..all.GetCount().unwrap_or(0)).filter_map(|i| all.Item(i).ok()) {
-                let Ok(m) = d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
-                let _ = m.RegisterSessionNotification(&on_new);
-                // Looks unused, but Windows only reports new sessions after we've counted the existing ones...
-                let _ = m.GetSessionEnumerator().and_then(|l| l.GetCount());
-                let list = controls(&d).unwrap_or_default();
-                list.iter().for_each(|c| drop(c.0.RegisterAudioSessionNotification(&on_state)));
-                out.extend(sessions(&d).into_iter().filter(|s| s.playing && !s.exe.is_empty()).map(|s| s.exe));
-                self.held.push((m, list));
-            }
-        }
-        out.sort();
-        out.dedup();
-        out
+        self.0.lock().map(|h| h.clone()).unwrap_or_default()
     }
+}
+fn recording(server: &mut Server) -> Vec<String> {
+    let all: Vec<(u32, Option<u32>, Who)> = server
+        .ask(|c, tx| drop(c.introspect().get_source_output_info_list(move |r| drop(tx.send(item(r).map(|i| (!i.corked).then(|| (i.source, i.client, Who::new(&i.proplist)))))))))
+        .into_iter()
+        .flatten()
+        .collect();
+    if all.is_empty() {
+        return vec![];
+    }
+    // Listening to what the computer plays, as the levels below do, is not using a microphone.
+    let monitors = server.ask(|c, tx| {
+        c.introspect().get_source_info_list(move |r| {
+            let _ = tx.send(item(r).map(|i| (i.index, i.monitor_of_sink.is_some())));
+        });
+    });
+    let clients = server.clients();
+    let microphone = |source: u32| monitors.contains(&(source, false));
+    let mut out: Vec<String> =
+        all.into_iter().filter(|r| microphone(r.0)).map(|(_, c, who)| c.and_then(|c| clients.get(&c)).map_or(who.clone(), |c| who.or(c)).app()).filter(|a| !a.is_empty()).collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Runs until the sender is dropped.
 pub fn start(post: Post<Sound>) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let own = tx.clone();
-    crate::util::thread("sound", move || unsafe {
-        let Ok(e) = enumerator() else { return };
-        let refresh = || {
-            let own = own.clone();
-            Listener(Box::new(move || drop(own.send(Cmd::Refresh))))
-        };
-        let on_volume: IAudioEndpointVolumeCallback = refresh().into();
-        let on_device: IMMNotificationClient = refresh().into();
-        let _ = e.RegisterEndpointNotificationCallback(&on_device);
-        let mut open: Option<(IMMDevice, IAudioEndpointVolume, String)> = None;
+    crate::util::thread("sound", move || {
+        let refresh: Changed = Arc::new(move || drop(own.send(Cmd::Refresh)));
+        let about = |watch| About::SINK | About::SERVER | About::CARD | if watch { About::SINK_INPUT } else { About::NULL };
+        let mut server: Option<Server> = None;
         let mut last = Sound::default();
         let mut watch = false;
         let mut next = Cmd::Refresh;
         // Taken from the queue, but not yet its turn.
         let mut kept = None;
         loop {
-            let current = e.GetDefaultAudioEndpoint(eRender, eMultimedia).ok();
-            let id = current.as_ref().and_then(|d| d.GetId().ok()).map(take).unwrap_or_default();
-            if open.as_ref().map_or("", |o| o.2.as_str()) != id {
-                if let Some(o) = open.take() {
-                    let _ = o.1.UnregisterControlChangeNotify(&on_volume);
-                }
-                if let Some(d) = current {
-                    if let Ok(v) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
-                        let _ = v.RegisterControlChangeNotify(&on_volume);
-                        open = Some((d, v, id.clone()));
-                    }
+            // It may have been restarted, as after an update.
+            if !server.as_mut().is_some_and(Server::good) {
+                drop(server.take());
+                server = Server::open(refresh.clone(), about(watch));
+            }
+            if let Cmd::Watch(w) = next {
+                watch = w;
+                if let Some(s) = &mut server {
+                    s.about(about(watch));
                 }
             }
-            if let Some((d, v, _)) = &open {
-                match &next {
-                    Cmd::Volume(x) => {
-                        let _ = v.SetMasterVolumeLevelScalar(x.clamp(0.0, 1.0), std::ptr::null());
-                        let _ = v.SetMute(*x <= 0.001, std::ptr::null());
+            let mut now = Sound::default();
+            if let Some(server) = &mut server {
+                obey(server, &next);
+                let (sinks, cards) = (server.sinks(), server.cards());
+                now.devices = outputs(&sinks, &cards).into_iter().map(|o| o.device).collect();
+                if let Some(s) = sinks.first() {
+                    now.device = device_id(s, &cards);
+                    now.volume = level(&s.volume);
+                    now.muted = s.muted;
+                    if watch {
+                        now.sessions = server.sessions(s);
                     }
-                    Cmd::Step(n) => {
-                        let now = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
-                        let x = ((now * 100.0).round() + *n as f32) / 100.0;
-                        let _ = v.SetMasterVolumeLevelScalar(x.clamp(0.0, 1.0), std::ptr::null());
-                        let _ = v.SetMute(x <= 0.001, std::ptr::null());
-                    }
-                    Cmd::ToggleMute => {
-                        let m = v.GetMute().is_ok_and(|m| m.as_bool());
-                        let _ = v.SetMute(!m, std::ptr::null());
-                    }
-                    Cmd::Session(exe, x) => {
-                        for (_, s, _) in controls(d).unwrap_or_default().iter().filter(|c| c.2 == *exe) {
-                            let _ = s.SetMasterVolume(x.clamp(0.0, 1.0), std::ptr::null());
-                            let _ = s.SetMute(false, std::ptr::null());
-                        }
-                    }
-                    Cmd::SessionMute(exe, m) => {
-                        for (_, s, _) in controls(d).unwrap_or_default().iter().filter(|c| c.2 == *exe) {
-                            let _ = s.SetMute(*m, std::ptr::null());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            match &next {
-                Cmd::Device(id) => {
-                    if let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&POLICY, None, CLSCTX_ALL) {
-                        let id = HSTRING::from(id);
-                        for role in [eConsole, eMultimedia, eCommunications] {
-                            let _ = p.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role).ok();
-                        }
-                    }
-                }
-                Cmd::Watch(w) => watch = *w,
-                _ => {}
-            }
-            let mut now = Sound { device: id, devices: devices(&e).unwrap_or_default(), ..Default::default() };
-            if let Some((d, v, _)) = &open {
-                now.volume = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
-                now.muted = v.GetMute().is_ok_and(|m| m.as_bool());
-                if watch {
-                    now.sessions = sessions(d);
                 }
             }
             if now != last {
@@ -309,7 +693,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             }
             next = match kept.take() {
                 Some(c) => c,
-                None => match if watch { rx.recv_timeout(Duration::from_millis(900)) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } {
+                None => match if server.is_none() { rx.recv_timeout(AGAIN) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } {
                     Ok(c) => c,
                     Err(RecvTimeoutError::Timeout) => Cmd::Refresh,
                     Err(_) => break,
@@ -329,9 +713,44 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                 }
             }
         }
-        let _ = e.UnregisterEndpointNotificationCallback(&on_device);
     });
     tx
+}
+fn obey(server: &mut Server, cmd: &Cmd) {
+    if let Cmd::Device(id) = cmd {
+        return choose(server, id);
+    }
+    if matches!(cmd, Cmd::Refresh | Cmd::Watch(_)) {
+        return;
+    }
+    let Some(s) = server.sinks().into_iter().next() else { return };
+    match cmd {
+        Cmd::Volume(x) => server.set_sink(&s, Some(volume(*x)), *x <= 0.001),
+        Cmd::Step(n) => {
+            let x = stepped(level(&s.volume), *n);
+            server.set_sink(&s, Some(volume(x)), x <= 0.001);
+        }
+        Cmd::ToggleMute => server.set_sink(&s, None, !s.muted),
+        Cmd::Session(exe, _) | Cmd::SessionMute(exe, _) => {
+            let (x, muted) = match cmd {
+                Cmd::Session(_, x) => (Some(volume(*x)), false),
+                Cmd::SessionMute(_, m) => (None, *m),
+                _ => return,
+            };
+            for p in server.plays().iter().filter(|p| p.sink == s.index && p.exe == *exe) {
+                server.set_play(p, x, muted);
+            }
+            if exe.is_empty() {
+                let old = server.system_sounds().volume.max();
+                server.set_system_sounds(x.unwrap_or(old), muted);
+            }
+        }
+        _ => {}
+    }
+}
+/// Whole hundredths, so that turning the wheel back and forth ends where it began.
+fn stepped(level: f32, by: i32) -> f32 {
+    ((level * 100.0).round() + by as f32) / 100.0
 }
 pub const BANDS: usize = 5;
 static LISTENING: AtomicU32 = AtomicU32::new(0);
@@ -363,88 +782,134 @@ pub fn stop_listening() {
 
 /// The output that `app` plays on. Many players hide behind a name that says nothing, and then it is the usual output,
 /// or the loudest one if the usual one is silent.
-fn output_of(e: &IMMDeviceEnumerator, app: &str) -> Result<IMMDevice> {
-    unsafe {
-        let usual = e.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
-        let all = e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-        if all.GetCount()? < 2 {
-            return Ok(usual);
+fn output_of(server: &mut Server, app: &str) -> Option<Sink> {
+    let sinks = server.sinks();
+    if sinks.len() < 2 {
+        return sinks.into_iter().next();
+    }
+    let plays = server.plays();
+    let mut best: Option<((bool, bool, f32), Sink)> = None;
+    for (i, s) in sinks.into_iter().enumerate() {
+        let on: Vec<Play> = plays.iter().filter(|p| p.sink == s.index).cloned().collect();
+        let r = rank(app, &sessions(&on), peak(server, &s), i == 0);
+        if best.as_ref().is_none_or(|b| r > b.0) {
+            best = Some((r, s));
         }
-        let mut best = (rank(app, &sessions(&usual), peak(&usual), true), usual);
-        for d in (0..all.GetCount()?).filter_map(|i| all.Item(i).ok()) {
-            let r = rank(app, &sessions(&d), peak(&d), false);
-            if r > best.0 {
-                best = (r, d);
+    }
+    best.map(|b| b.1)
+}
+/// How loud it is right now. An output that nobody uses is not woken for this.
+fn peak(server: &mut Server, s: &Sink) -> f32 {
+    let mut loudest = None;
+    if let Some(mut tap) = s.running.then(|| Tap::new(server, s)).flatten() {
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(20));
+            if tap.read(|v| loudest = Some(loudest.unwrap_or(0f32).max(v.abs()))).is_none() || loudest.is_some() {
+                break;
             }
         }
-        Ok(best.1)
     }
-}
-fn peak(d: &IMMDevice) -> f32 {
-    unsafe { d.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).and_then(|m| m.GetPeakValue()).unwrap_or(0.0) }
+    loudest.unwrap_or(0.0)
 }
 /// The player itself, then the usual output with any sound at all, then the loudest.
 fn rank(app: &str, playing: &[Session], peak: f32, usual: bool) -> (bool, bool, f32) {
     let app = app.to_lowercase();
     let its = |s: &Session| {
-        let stem = std::path::Path::new(&s.exe).file_stem().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let stem = Path::new(&s.exe).file_stem().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
         s.playing && stem.len() > 2 && app.contains(&stem)
     };
     (playing.iter().any(its), usual && peak > 0.0, peak)
 }
 
-const N: usize = 1024;
-fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Result<()> {
-    unsafe {
-        let e = enumerator()?;
-        let d = output_of(&e, app)?;
-        let here = take(d.GetId()?);
-        let c: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
-        let f = c.GetMixFormat()?;
-        let (channels, rate, bits) = ((*f).nChannels as usize, (*f).nSamplesPerSec as f32, (*f).wBitsPerSample);
-        let r = c.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2_000_000, 0, f, None);
-        CoTaskMemFree(Some(f as _));
-        r?;
-        // The shared mix is always 32-bit float.
-        if bits != 32 || channels == 0 {
-            return Ok(());
-        }
-        let cap: IAudioCaptureClient = c.GetService()?;
-        c.Start()?;
-        let mut ring = vec![0f32; N];
-        let mut at = 0;
-        let mut dance = Dance::default();
-        while LISTENING.load(Relaxed) == me {
-            std::thread::sleep(Duration::from_millis(33));
-            if LISTENING.load(Relaxed) != me {
-                break;
-            }
-            let mut any = false;
-            while cap.GetNextPacketSize()? > 0 {
-                let (mut p, mut n, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
-                cap.GetBuffer(&mut p, &mut n, &mut flags, None, None)?;
-                let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || p.is_null();
-                for i in 0..n as usize {
-                    let s = if silent { 0.0 } else { (0..channels).map(|k| *(p as *const f32).add(i * channels + k)).sum::<f32>() / channels as f32 };
-                    ring[at] = s;
-                    at = (at + 1) % N;
-                }
-                any |= n > 0 && !silent;
-                cap.ReleaseBuffer(n)?;
-            }
-            if let Some(levels) = dance.step(if any { bands(&ring, at, rate) } else { [SILENCE; BANDS] }) {
-                if LISTENING.load(Relaxed) == me {
-                    *flat = levels == [0.0; BANDS];
-                    post(levels);
-                }
-            }
-            // Nothing to hear for two seconds: is it playing somewhere else by now?
-            if dance.quiet > 0 && dance.quiet % 60 == 0 && take(output_of(&e, app)?.GetId()?) != here {
-                break;
-            }
-        }
-        c.Stop()
+/// Hears what an output plays.
+struct Tap<'a> {
+    server: &'a mut Server,
+    stream: Option<Stream>,
+    channels: usize,
+}
+impl<'a> Tap<'a> {
+    fn new(server: &'a mut Server, s: &Sink) -> Option<Tap<'a>> {
+        let spec = Spec { format: Format::FLOAT32NE, ..s.spec };
+        // A piece for every look, so that the server need not hurry for our sake.
+        let piece = spec.rate / 30 * spec.channels as u32 * 4;
+        let attr = BufferAttr { maxlength: u32::MAX, tlength: u32::MAX, prebuf: u32::MAX, minreq: u32::MAX, fragsize: piece };
+        use stream::FlagSet as F;
+        let stream = server.with(|c| {
+            let mut t = Stream::new(c, "Levels", &spec, Some(&s.map))?;
+            t.connect_record(Some(&s.monitor), Some(&attr), F::ADJUST_LATENCY | F::DONT_MOVE | F::DONT_INHIBIT_AUTO_SUSPEND).ok()?;
+            Some(t)
+        })?;
+        Some(Tap { server, stream: Some(stream), channels: spec.channels as usize })
     }
+    /// What has come since the last time, mixed into one channel. `None` once the output is gone.
+    fn read(&mut self, mut hear: impl FnMut(f32)) -> Option<()> {
+        let (stream, n) = (self.stream.as_mut()?, self.channels);
+        self.server.with(|_| loop {
+            match stream.get_state() {
+                stream::State::Creating => return Some(()),
+                stream::State::Ready => {}
+                _ => return None,
+            }
+            match stream.peek().ok()? {
+                PeekResult::Empty => return Some(()),
+                PeekResult::Hole(_) => {}
+                PeekResult::Data(d) => {
+                    for frame in d.chunks_exact(4 * n) {
+                        hear(frame.as_chunks::<4>().0.iter().map(|s| f32::from_ne_bytes(*s)).sum::<f32>() / n as f32);
+                    }
+                }
+            }
+            stream.discard().ok()?;
+        })
+    }
+}
+impl Drop for Tap<'_> {
+    fn drop(&mut self) {
+        let stream = self.stream.take();
+        self.server.with(|_| drop(stream));
+    }
+}
+
+const N: usize = 1024;
+fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Option<()> {
+    let changed = Arc::new(AtomicBool::new(false));
+    let tell = changed.clone();
+    let mut server = Server::open(Arc::new(move || tell.store(true, Relaxed)), About::SINK)?;
+    let here = output_of(&mut server, app)?;
+    let rate = here.spec.rate as f32;
+    let mut tap = Tap::new(&mut server, &here)?;
+    let mut ring = vec![0f32; N];
+    let mut at = 0;
+    let mut waited = 2;
+    let mut dance = Dance::default();
+    while LISTENING.load(Relaxed) == me {
+        std::thread::sleep(Duration::from_millis(33));
+        if LISTENING.load(Relaxed) != me {
+            break;
+        }
+        waited += 1;
+        tap.read(|s| {
+            ring[at] = s;
+            at = (at + 1) % N;
+            waited = 0;
+        })?;
+        // The sound comes in pieces about as long as the time between two looks, so one now and then finds nothing new.
+        if let Some(levels) = dance.step(if waited <= 2 { bands(&ring, at, rate) } else { [SILENCE; BANDS] }) {
+            if LISTENING.load(Relaxed) == me {
+                *flat = levels == [0.0; BANDS];
+                post(levels);
+            }
+        }
+        // A recording outlives its output and only falls silent.
+        if changed.swap(false, Relaxed) && !tap.server.sinks().iter().any(|s| s.index == here.index) {
+            break;
+        }
+        // Nothing to hear for two seconds: is it playing somewhere else by now?
+        if dance.quiet > 0 && dance.quiet % 60 == 0 && output_of(tap.server, app)?.index != here.index {
+            break;
+        }
+    }
+    Some(())
 }
 
 const SILENCE: f32 = -120.0;
@@ -576,13 +1041,129 @@ mod tests {
     #[test]
     fn the_player_decides_which_output() {
         let s = |exe: &str, playing| Session { exe: exe.into(), volume: 1.0, muted: false, playing };
-        let spotify = [s(r"C:\Apps\Spotify\Spotify.exe", true)];
-        let game = [s(r"C:\Games\game.exe", true)];
-        let app = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
+        let spotify = [s("spotify_spotify.desktop", true)];
+        let game = [s("/home/me/games/game", true)];
+        let app = "spotify_spotify.desktop";
         assert!(rank(app, &spotify, 0.1, false) > rank(app, &game, 0.9, true));
+        // The path of a program that belongs to no app.
+        assert!(rank("mpv.desktop", &[s("/usr/bin/mpv", true)], 0.1, false) > rank("mpv.desktop", &game, 0.9, true));
         // Paused there, or a name that says nothing.
-        assert!(rank(app, &[s("Spotify.exe", false)], 0.0, false) < rank(app, &game, 0.9, true));
-        assert!(rank("308046B0AF4A39CB", &spotify, 0.9, false) < rank("308046B0AF4A39CB", &game, 0.1, true));
-        assert!(rank("308046B0AF4A39CB", &spotify, 0.9, false) > rank("308046B0AF4A39CB", &[], 0.0, true));
+        assert!(rank(app, &[s("spotify_spotify.desktop", false)], 0.0, false) < rank(app, &game, 0.9, true));
+        assert!(rank("window:12", &spotify, 0.9, false) < rank("window:12", &game, 0.1, true));
+        assert!(rank("window:12", &spotify, 0.9, false) > rank("window:12", &[], 0.0, true));
+    }
+    #[test]
+    fn volume_is_what_the_sliders_of_the_desktop_show() {
+        for (x, raw) in [(0.0, 0), (0.4, 26214), (0.5, 32768), (1.0, 65536), (1.7, 65536), (-1.0, 0)] {
+            assert_eq!(volume(x).0, raw, "{x}");
+        }
+        for percent in 0..=100 {
+            let mut v = ChannelVolumes::default();
+            v.set(2, volume(percent as f32 / 100.0));
+            assert_eq!((level(&v) * 100.0).round() as i32, percent);
+        }
+        // Half of the way is an eighth of the amplitude.
+        assert!((pulse::volume::VolumeLinear::from(volume(0.5)).0 - 0.125).abs() < 1e-3);
+        // Louder than it should be, as the settings of the desktop allow: still a full slider.
+        let mut v = ChannelVolumes::default();
+        v.set(2, Volume(98304));
+        assert_eq!(level(&v), 1.0);
+    }
+    #[test]
+    fn balance_survives_a_change_of_the_volume() {
+        let mut v = ChannelVolumes::default();
+        v.set(2, volume(0.8));
+        v.get_mut()[1] = volume(0.4);
+        v.scale(volume(0.4));
+        assert!(v.get()[0] == volume(0.4) && v.get()[1].0.abs_diff(volume(0.2).0) <= 1, "{v:?}");
+    }
+    #[test]
+    fn steps_are_whole_hundredths() {
+        assert_eq!(stepped(0.404, 2), 0.42);
+        assert_eq!(stepped(stepped(0.62, 4), -4), 0.62);
+        assert!(stepped(0.01, -2) <= 0.001);
+    }
+    #[test]
+    fn one_line_for_each_program() {
+        let p = |exe: &str, system, playing, x| {
+            let mut v = ChannelVolumes::default();
+            v.set(2, volume(x));
+            Play { exe: exe.into(), system, playing, volume: v, ..Default::default() }
+        };
+        let all = [p("", true, false, 0.3), p("b.desktop", false, false, 0.5), p("a.desktop", false, false, 0.9), p("b.desktop", false, true, 0.7), p("", false, true, 1.0)];
+        let s = sessions(&all);
+        assert_eq!(s.iter().map(|s| (s.exe.as_str(), s.playing)).collect::<Vec<_>>(), [("b.desktop", true), ("a.desktop", false), ("", false)]);
+        assert!((s[0].volume - 0.5).abs() < 0.001);
+    }
+    #[test]
+    fn the_unit_tells_the_app() {
+        for (unit, app) in [
+            ("0::/user.slice/user@1000.service/app.slice/app-gnome-google\\x2dchrome-4711.scope\n", Some(("google-chrome", Some(4711)))),
+            ("0::/app.slice/app-gnome-org.gnome.Rhythmbox3-12.scope", Some(("org.gnome.Rhythmbox3", Some(12)))),
+            ("0::/app.slice/app-flatpak-org.mozilla.firefox-2301.scope", Some(("org.mozilla.firefox", None))),
+            ("0::/app.slice/app-com.example.Player-6314.scope", Some(("com.example.Player", Some(6314)))),
+            ("0::/app.slice/dbus-:1.2-org.gnome.Music@0.service", Some(("org.gnome.Music", None))),
+            ("0::/app.slice/app-org.gnome.Music@autostart.service", Some(("org.gnome.Music", None))),
+            ("0::/app.slice/snap.firefox.firefox-0b1f3e0c-6f0e-4f0e-9a54-3d1c2b7a9e10.scope", Some(("firefox_firefox", None))),
+            ("0::/user.slice/user@1000.service/session.slice/org.gnome.Shell@ubuntu.service", None),
+            ("0::/init.scope", None),
+            ("", None),
+        ] {
+            assert_eq!(unit_app(unit), app.map(|(n, first)| (n.to_string(), first)), "{unit}");
+        }
+    }
+    #[test]
+    fn only_some_folders_belong_to_one_program() {
+        assert_eq!(own_folder("/opt/google/chrome/chrome"), Some(Path::new("/opt/google/chrome")));
+        assert_eq!(own_folder("/usr/bin/mpv"), None);
+        assert_eq!(own_folder(""), None);
+    }
+    #[test]
+    fn every_plugged_in_socket_is_an_output() {
+        let port = |name: &str, headphones, profiles: &[(&str, u32)]| Port { name: name.into(), text: name.to_uppercase(), headphones, profiles: profiles.iter().map(|p| (p.0.into(), p.1)).collect() };
+        let sink = |name: &str, card, ports: &[&str]| Sink {
+            index: 1,
+            name: name.into(),
+            text: format!("The {name}"),
+            volume: Default::default(),
+            muted: false,
+            running: false,
+            monitor: String::new(),
+            spec: Spec { format: Format::FLOAT32NE, channels: 2, rate: 48000 },
+            map: Default::default(),
+            card,
+            ports: ports.iter().map(|p| p.to_string()).collect(),
+            port: ports.first().map(|p| p.to_string()).unwrap_or_default(),
+            headphones: false,
+        };
+        let both = "output:analog+input:mic";
+        let card = Card {
+            index: 7,
+            name: "card".into(),
+            text: "Sound card".into(),
+            profile: both.into(),
+            ports: vec![
+                port("speaker", false, &[(both, 60)]),
+                port("phones", true, &[(both, 60)]),
+                port("hdmi", false, &[("output:hdmi", 90), ("output:hdmi+input:mic", 50)]),
+                port("lost", false, &[]),
+            ],
+        };
+        let sinks = [sink("analog", Some(7), &["speaker", "phones", "unplugged"]), sink("network", None, &[])];
+        let all = outputs(&sinks, std::slice::from_ref(&card));
+        let seen: Vec<_> = all.iter().map(|o| (o.device.id.as_str(), o.device.name.as_str(), o.device.headphones, o.sink.as_deref())).collect();
+        assert_eq!(
+            seen,
+            [
+                ("card/hdmi", "HDMI (Sound card)", false, None),
+                ("card/phones", "PHONES (Sound card)", true, Some("analog")),
+                ("card/speaker", "SPEAKER (Sound card)", false, Some("analog")),
+                ("network", "The network", false, Some("network")),
+            ]
+        );
+        // The microphone stays, although another way has a higher priority.
+        assert_eq!(all[0].profile.as_deref(), Some("output:hdmi+input:mic"));
+        assert_eq!(device_id(&sinks[0], std::slice::from_ref(&card)), "card/speaker");
+        assert_eq!(device_id(&sinks[1], &[card]), "network");
     }
 }

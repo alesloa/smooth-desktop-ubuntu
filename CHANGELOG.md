@@ -3,6 +3,26 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.6.0 for Ubuntu
+
+Smooth comes to Ubuntu with GNOME 50. It is version 0.6.0 of [Smooth for Windows](https://github.com/fursonek/smooth) by fursonek and its contributors, with
+the same looks. What is below this section was written for Windows.
+
+### New
+
+- Smooth has two parts here, a program and an extension for GNOME Shell. `smooth --install` puts both in place. Log out and in once, because GNOME looks for new
+  extensions only then.
+- The bar takes the place of the dock and of the top bar. Both come back as soon as Smooth ends, for whatever reason.
+- The Super key does what the Windows key does in the original.
+- Texts, search words and settings speak of Ubuntu, in all 16 languages, with the words GNOME uses.
+- Files are found through the index GNOME keeps. Apps are removed with `apt`, snap, flatpak or Steam, whichever brought them.
+
+### Different
+
+- The text is set in Selawik and the icons are Fluent UI System Icons. Those of Windows may not be given away.
+- The colour picker is GNOME's own.
+- Workspaces and the overview stay with GNOME.
+
 ## 0.6.0
 
 ### New

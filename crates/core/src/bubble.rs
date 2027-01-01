@@ -1,10 +1,10 @@
-//! The bubble Windows shows when the volume changes. Keys never get as far as Windows, but a gesture on the touchpad
+//! The bubble GNOME shows when the volume changes. Keys never get as far as GNOME, but the wheel over one of its icons
 //! or a button on a headset does, and then both the bubble and the pill would have something to say.
 use std::time::{Duration, Instant};
 
-/// Windows uses the same window for the brightness and more. It is about the volume when that changed at the same time.
+/// GNOME uses the same bubble for the brightness and more. It is about the volume when that changed at the same time.
 const TOGETHER: Duration = Duration::from_millis(400);
-/// A gesture goes on for a while, and at its end, all the way up or down, nothing changes any more.
+/// Turning goes on for a while, and at its end, all the way up or down, nothing changes any more.
 const GOES_ON: Duration = Duration::from_millis(1500);
 
 /// Which of the two comes first is up to chance, so both are remembered.
@@ -16,12 +16,12 @@ pub struct Bubble {
     taken: Option<Instant>,
 }
 impl Bubble {
-    /// The volume has changed. `true` when the pill should say so, and not Windows.
+    /// The volume has changed. `true` when the pill should say so, and not GNOME.
     pub fn volume(&mut self, now: Instant) -> bool {
         self.volume = Some(now);
         self.take(now)
     }
-    /// Windows has shown its window. `true` when that is about the volume.
+    /// GNOME has shown its bubble. `true` when that is about the volume.
     pub fn window(&mut self, now: Instant) -> bool {
         self.window = Some(now);
         self.take(now)
@@ -64,9 +64,9 @@ mod tests {
         let t = Instant::now();
         let mut b = Bubble::default();
         b.window(t);
-        // Windows shows its window once, and the volume changes many times.
+        // GNOME shows its bubble once, and the volume changes many times.
         assert!((0..20).all(|i| b.volume(at(t, 20 + i * 300))));
-        // As loud as it gets: only the window comes back.
+        // As loud as it gets: only the bubble comes back.
         assert!(b.window(at(t, 6500)));
         assert!(!b.window(at(t, 8500)), "that is something else");
     }

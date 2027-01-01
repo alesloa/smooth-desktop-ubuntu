@@ -10,15 +10,13 @@ use smooth_core::stash::{is_shot, Picture, StashKind};
 use smooth_core::usage::{self, Plan};
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
-use smooth_platform::util::{data_dir, hwnd, thread, to_local};
+use smooth_platform::util::{data_dir, thread, to_local};
 use smooth_platform::Post;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// Everything that arrives from other threads.
 pub enum Msg {
@@ -29,11 +27,14 @@ pub enum Msg {
     Sound(os::audio::Sound),
     Net(os::net::Net),
     Screens(Vec<os::power::Screen>),
-    Schemes((Option<os::power::Mode>, Vec<os::power::Plan>)),
+    Schemes(Option<os::power::Mode>),
     InUse(os::privacy::InUse),
     Notes(os::notify::Event),
     Tray(os::tray::Event),
+    /// The menu of an icon that was clicked there, if its program has sent one.
+    TrayMenu(crate::acts::At, os::tray::Icon, Option<Vec<os::tray::MenuItem>>),
     Windows(os::wins::Change),
+    Shell(os::wins::Hook),
     Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
     Copied(Copied),
     /// The pointer moves with something dragged out of the stash.
@@ -46,7 +47,7 @@ pub enum Msg {
     Apps(Vec<os::apps::App>),
     /// Installed apps changed on this computer.
     AppsChanged,
-    /// What is pinned to the Windows taskbar.
+    /// What is pinned to the dock.
     Pins(Vec<smooth_core::tasks::Shortcut>),
     Name(String, String),
     Recent(Vec<(String, String)>),
@@ -87,9 +88,7 @@ impl Link {
         let _ = self.tx.send(m);
         // One wake-up is enough for any number of messages.
         if !self.woken.swap(true, SeqCst) {
-            unsafe {
-                let _ = PostMessageW(Some(hwnd(self.host)), crate::win::WAKE, WPARAM(0), LPARAM(0));
-            }
+            crate::win::wake();
         }
     }
     /// Call before reading the messages.
@@ -102,7 +101,7 @@ impl Link {
     }
 }
 
-/// Loads pictures. Windows takes some 35 ms for one icon of a store app, hence several threads.
+/// Loads pictures. Drawing an icon from its outlines takes some milliseconds, hence several threads.
 pub struct Loader(Sender<(String, Option<isize>)>);
 impl Loader {
     pub fn new(link: &Link) -> Loader {
@@ -250,8 +249,8 @@ pub fn apps(link: &Link) {
         }
     });
 }
-/// Remove an app, and tell when it is gone. An uninstaller asks questions and starts others to do the
-/// work, so what counts is the list of Windows. After ten minutes nobody waits any more.
+/// Remove an app, and tell when it is gone. Steam asks questions and takes its time, so what counts is whether it is
+/// still there. After ten minutes nobody waits any more.
 pub fn uninstall(link: &Link, a: os::apps::App) {
     let link = link.clone();
     thread("uninstall", move || {
@@ -465,12 +464,11 @@ fn fetched(url: &str) -> String {
     text
 }
 type Dated = (std::time::SystemTime, PathBuf);
-/// In the folder of the Claude app: there is one for each edition of it.
+/// In the folder of the Claude app: there is one for each edition of it, such as `Claude` and `Claude Nest`.
 fn claude_app_file() -> Option<Dated> {
     const NAME: &str = "plan-usage-history.json";
-    let dir = |v: &str| std::env::var_os(v).map(PathBuf::from);
-    let editions = std::fs::read_dir(dir("LOCALAPPDATA")?.join("Claude-Data")).into_iter().flatten().flatten().map(|e| e.path());
-    let files = editions.chain(dir("APPDATA").map(|d| d.join("Claude"))).map(|d| d.join(NAME));
+    let dirs = std::fs::read_dir(glib::user_config_dir()).ok()?.flatten();
+    let files = dirs.filter(|d| d.file_name().to_string_lossy().starts_with("Claude")).map(|d| d.path().join(NAME));
     files.filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f))).max_by_key(|f| f.0)
 }
 fn claude_app(f: Dated) -> Option<Plan> {
@@ -484,7 +482,7 @@ fn claude_app(f: Dated) -> Option<Plan> {
     usage::claude_app(&kept.as_ref()?.1, os::util::now())
 }
 fn codex_home() -> Option<PathBuf> {
-    std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".codex")))
+    std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| Some(std::env::home_dir()?.join(".codex")))
 }
 fn codex(root: PathBuf, since: Option<i64>) -> Option<Plan> {
     use std::io::{Read, Seek, SeekFrom};

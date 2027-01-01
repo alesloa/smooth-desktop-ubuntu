@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Smooth
+Comment={comment}
+Exec={exec}
+Icon=smooth
+Terminal=false
+StartupNotify=false
+Categories=Utility;

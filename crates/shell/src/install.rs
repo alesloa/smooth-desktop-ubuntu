@@ -1,129 +1,301 @@
-//! Everything written outside the data folder: starting with Windows, the installed copy, and
-//! the connection to Claude Code. All of it belongs to the current user and can be undone.
+//! Everything written outside the data folder: starting with the desktop, the installed copy, the extension of
+//! GNOME Shell, and the connection to Claude Code. All of it belongs to the current user and can be undone.
+use crate::guard;
 use crate::win::{call, Call};
+use gio::prelude::*;
+use serde_json::{Map, Value};
 use smooth_core::i18n::tr;
 use smooth_core::store::write_atomic;
 use smooth_core::APP;
-use smooth_platform::{apps, taskbar, util};
-use std::io::{Read, Write};
-use std::os::windows::process::CommandExt;
+use smooth_platform::{util, Error};
+use std::collections::HashMap;
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
-use windows::core::{w, Error, HSTRING};
-use windows::Win32::Foundation::E_FAIL;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::Registry::HKEY_CURRENT_USER;
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-use windows::Win32::UI::WindowsAndMessaging::*;
+use std::time::{Duration, SystemTime};
 
-type Done = windows::core::Result<()>;
+type Done = smooth_platform::Result<()>;
 
-const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-/// Task Manager's switch for it.
-const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-const REMOVE: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Smooth";
+/// What `build.rs` has put into the program: the files of the extension and the sizes of the icon.
+mod files {
+    include!(concat!(env!("OUT_DIR"), "/files.rs"));
+}
 
-fn exe() -> PathBuf {
-    std::env::current_exe().unwrap_or_default()
+/// What GNOME Shell calls the extension.
+const UUID: &str = "smooth@alesloa.github.io";
+
+pub fn exe() -> PathBuf {
+    util::process_path(std::process::id()).map(PathBuf::from).unwrap_or_default()
 }
 fn wrong(m: impl std::fmt::Display) -> Error {
-    Error::new(E_FAIL, m.to_string())
+    Error::new(m.to_string())
+}
+
+fn program() -> PathBuf {
+    glib::home_dir().join(".local/bin/smooth")
+}
+/// The entry in the list of apps, and the one that starts with the desktop.
+fn menu() -> PathBuf {
+    glib::user_data_dir().join("applications/smooth.desktop")
+}
+fn startup() -> PathBuf {
+    glib::user_config_dir().join("autostart/smooth.desktop")
+}
+fn icons() -> PathBuf {
+    glib::user_data_dir().join("icons/hicolor")
+}
+fn icon(size: u32) -> PathBuf {
+    icons().join(format!("{size}x{size}/apps/smooth.png"))
+}
+fn extension() -> PathBuf {
+    glib::user_data_dir().join("gnome-shell/extensions").join(UUID)
+}
+
+/// What a `.desktop` file says about a copy of the program.
+fn entry(exe: &Path) -> String {
+    // Within quotes four signs need a `\`, which itself has to be written twice in such a file. `%` begins a field.
+    let mut path = String::new();
+    for c in exe.to_string_lossy().chars() {
+        match c {
+            '"' | '`' | '$' => path += "\\\\",
+            '\\' => path += "\\\\\\",
+            '%' => path.push('%'),
+            _ => {}
+        }
+        path.push(c);
+    }
+    include_str!("../res/smooth.desktop").replace("{comment}", tr("A shell for Ubuntu")).replace("{exec}", &format!("\"{path}\""))
 }
 
 pub fn autostart() -> bool {
-    let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
-    !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()
+    let f = glib::KeyFile::new();
+    let on = |k: &str| f.boolean("Desktop Entry", k).ok();
+    // The second one is the switch that Tweaks and Startup Applications have for it.
+    f.load_from_file(startup(), glib::KeyFileFlags::NONE).is_ok() && on("Hidden") != Some(true) && on("X-GNOME-Autostart-enabled") != Some(false)
 }
 pub fn set_autostart(on: bool) -> Done {
-    util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
     if on {
-        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
+        write(&startup(), entry(&exe()).as_bytes())
     } else {
-        util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
+        erase(&startup());
         Ok(())
     }
 }
 
-fn folder(var: &str, rest: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os(var).unwrap_or_default()).join(rest)
-}
-fn home() -> PathBuf {
-    folder("LOCALAPPDATA", r"Programs\Smooth")
-}
-fn shortcut() -> PathBuf {
-    folder("APPDATA", r"Microsoft\Windows\Start Menu\Programs\Smooth.lnk")
-}
-
-/// Ask the running copy to leave, and wait until its file is free.
-fn stop(file: &Path) -> Done {
-    call(Call::Quit);
-    for _ in 0..60 {
-        if !file.exists() || std::fs::OpenOptions::new().write(true).open(file).is_ok() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
+/// Write a file, unless it is there already.
+fn write(to: &Path, bytes: &[u8]) -> Done {
+    if std::fs::read(to).is_ok_and(|b| b == bytes) {
+        return Ok(());
     }
-    Err(wrong(tr("Smooth is still running")))
+    write_atomic(to, bytes).map_err(|e| wrong(format!("{}: {e}", to.display())))
+}
+/// Delete a file, and the folders above it if nothing else is in them. Those that every user has stay.
+fn erase(f: &Path) {
+    let _ = std::fs::remove_file(f);
+    let stay = [glib::home_dir(), glib::user_data_dir(), glib::user_config_dir()];
+    let above = f.ancestors().skip(1).take_while(|d| !stay.iter().any(|s| s.starts_with(d)));
+    // Only goes if it is empty.
+    above.take_while(|d| std::fs::remove_dir(d).is_ok()).for_each(drop);
 }
 
-/// Copy this program to the user's programs, with a shortcut and an entry in Installed apps.
+/// Which version of the extension this is: a sum of all its files.
+fn fingerprint() -> String {
+    let all: Vec<u8> = files::EXTENSION.iter().flat_map(|(name, b)| [name.as_bytes(), &b.len().to_le_bytes(), b].concat()).collect();
+    util::sha256(&all)[..16].into()
+}
+/// The files of the extension as they are written. GNOME Shell reads `metadata.json` when it loads the extension, so
+/// the sum in there is the one of what is running, whatever has happened to the files since.
+fn written() -> Vec<(&'static str, Vec<u8>)> {
+    let stamped = |b: &[u8]| {
+        let mut m: Map<String, Value> = serde_json::from_slice(b).unwrap_or_default();
+        m.insert("fingerprint".into(), fingerprint().into());
+        serde_json::to_vec_pretty(&m).unwrap_or_default()
+    };
+    files::EXTENSION.iter().map(|(name, b)| (*name, if *name == "metadata.json" { stamped(b) } else { b.to_vec() })).collect()
+}
+/// Whether the files on the disk are the ones of this version.
+fn extension_is_ours() -> bool {
+    written().iter().all(|(name, b)| std::fs::read(extension().join(name)).is_ok_and(|f| f == *b))
+}
+fn write_extension() -> Done {
+    let dir = extension();
+    // Somebody who works on the extension may have a link to its source there. That is not ours to write to.
+    if dir.is_symlink() {
+        std::fs::remove_file(&dir).map_err(wrong)?;
+    }
+    if !extension_is_ours() {
+        // Nothing of another version may stay between them.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    written().iter().try_for_each(|(name, b)| write(&dir.join(name), b))
+}
+fn erase_extension() {
+    let dir = extension();
+    if !dir.is_symlink() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    erase(&dir);
+}
+
+/// Switch the extension on or off, as GNOME's own app for that does it. Only our own name is touched.
+fn enable(on: bool) -> Done {
+    for (key, add) in [("enabled-extensions", on), ("disabled-extensions", false)] {
+        let s = util::settings("org.gnome.shell", key).ok_or_else(|| wrong("org.gnome.shell"))?;
+        let mut all: Vec<String> = s.strv(key).iter().map(|u| u.to_string()).collect();
+        if all.iter().any(|u| u == UUID) == add {
+            continue;
+        }
+        all.retain(|u| u != UUID);
+        all.extend(add.then(|| UUID.to_string()));
+        if s.default_value(key) == Some(all.to_variant()) {
+            s.reset(key);
+        } else {
+            s.set_strv(key, all).map_err(wrong)?;
+        }
+    }
+    // Or it would be lost when we end.
+    gio::Settings::sync();
+    Ok(())
+}
+/// Ask GNOME Shell something. `None` where it does not run.
+fn shell(interface: &str, method: &str, about: glib::Variant) -> Option<glib::Variant> {
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+    let (name, path, flags) = ("org.gnome.Shell", "/org/gnome/Shell", gio::DBusCallFlags::NO_AUTO_START);
+    bus.call_sync(Some(name), path, interface, method, Some(&about), None, flags, 2000, gio::Cancellable::NONE).ok()?.try_child_value(0)
+}
+/// An error where the extension cannot work: in another desktop, or in another version of GNOME than it is for.
+fn fits() -> Done {
+    let metadata = files::EXTENSION.iter().find(|f| f.0 == "metadata.json").map_or(&[][..], |f| f.1);
+    let made: Value = serde_json::from_slice(metadata).unwrap_or_default();
+    let made: Vec<&str> = made["shell-version"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+    let here = shell("org.freedesktop.DBus.Properties", "Get", ("org.gnome.Shell", "ShellVersion").to_variant());
+    let fits = match here.and_then(|v| v.as_variant()?.get::<String>()) {
+        Some(v) => made.contains(&v.split('.').next().unwrap_or_default()),
+        // It may be too busy to answer.
+        None => crate::app::gnome(),
+    };
+    if fits {
+        return Ok(());
+    }
+    Err(wrong(tr("Smooth needs a desktop with GNOME {}").replace("{}", &made.join(", "))))
+}
+/// What GNOME Shell knows about the extension: its state, whether it is switched on, and what is wrong with it.
+fn known() -> Option<(f64, bool, String)> {
+    let all = glib::VariantDict::new(Some(&shell("org.gnome.Shell.Extensions", "GetExtensionInfo", (UUID,).to_variant())?));
+    Some((all.lookup("state").ok()??, all.lookup("enabled").ok()??, all.lookup("error").ok().flatten().unwrap_or_default()))
+}
+/// Whether GNOME Shell runs the extension. It looks for new ones only when somebody logs in.
+fn loaded() -> bool {
+    const ACTIVE: f64 = 1.0;
+    for _ in 0..30 {
+        match known() {
+            None => return false,
+            Some((ACTIVE, ..)) => return true,
+            // It is just being switched on.
+            Some(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    false
+}
+
+/// Ask the running copy to leave, and wait until it has.
+fn stop() -> Done {
+    match call(Call::Quit) {
+        Some(pid) if !guard::ended(pid, Duration::from_secs(6)) => Err(wrong(tr("Smooth is still running"))),
+        _ => Ok(()),
+    }
+}
+
+/// What belongs to the installed copy: the entry in the list of apps, its icon and the extension.
+fn write_beside() -> Done {
+    write(&menu(), entry(&program()).as_bytes())?;
+    files::ICONS.iter().try_for_each(|(size, b)| write(&icon(*size), b))?;
+    look_again();
+    write_extension()
+}
+/// Whoever shows icons looks at the time of this folder to see whether there are new ones.
+fn look_again() {
+    let _ = std::fs::File::open(icons()).and_then(|d| d.set_modified(SystemTime::now()));
+}
+
+/// Copy this program to the user's programs, with an entry in the list of apps and the extension for GNOME Shell.
 pub fn install() -> Done {
-    // Shortcuts are written by a COM object.
-    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
-    let (from, to) = (exe(), home().join("smooth.exe"));
+    // Before anything is written that would be of no use. Where nobody is logged in there is only GNOME's schema to go by.
+    if crate::app::gnome() || util::settings("org.gnome.shell", "enabled-extensions").is_none() {
+        fits()?;
+    }
+    let (from, to) = (exe(), program());
+    let first = !menu().exists();
     if from != to {
-        stop(&to)?;
-        std::fs::create_dir_all(home()).map_err(wrong)?;
-        std::fs::copy(&from, &to).map_err(wrong)?;
+        stop()?;
+        // Next to it and then in its place: the file of a program that runs cannot be written to.
+        let new = crate::update::new(&to);
+        std::fs::create_dir_all(to.parent().unwrap_or(&to)).map_err(wrong)?;
+        std::fs::copy(&from, &new).and_then(|_| std::fs::rename(&new, &to)).map_err(|e| wrong(format!("{}: {e}", to.display())))?;
     }
-    let path = to.to_string_lossy();
-    apps::write_link(&shortcut(), &path, "", tr("A shell for Windows 11"))?;
-    let size = to.metadata().map(|m| m.len() / 1024).unwrap_or(0) as u32;
-    for (k, v) in [
-        ("DisplayName", APP),
-        ("DisplayVersion", env!("CARGO_PKG_VERSION")),
-        ("Publisher", env!("CARGO_PKG_AUTHORS")),
-        ("DisplayIcon", &path),
-        ("InstallLocation", &home().to_string_lossy()),
-        ("UninstallString", &format!("\"{path}\" --uninstall")),
-    ] {
-        util::reg_set_text(HKEY_CURRENT_USER, REMOVE, k, v)?;
+    write_beside()?;
+    enable(true)?;
+    let there = loaded();
+    // From now on the desktop starts the installed copy, not the downloaded one.
+    if first || !there || autostart() {
+        write(&startup(), entry(&to).as_bytes())?;
     }
-    for (k, v) in [("EstimatedSize", size), ("NoModify", 1), ("NoRepair", 1)] {
-        util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, k, v)?;
-    }
-    if from != to {
-        // From now on Windows starts the installed copy, not the downloaded one.
-        if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() {
-            util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{path}\""))?;
-        }
-        Command::new(&to).spawn().map_err(wrong)?;
+    if !there {
+        say(tr(AGAIN));
+    } else if from != to {
+        // Whoever reads what we say here waits until nobody can say anything more.
+        guard::apart(&to).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(wrong)?;
     }
     Ok(())
 }
 
-/// After an update: *Installed apps* in Windows should show the version that is there now.
+/// After an update: what lies outside the data folder should be of the version that is there now.
 pub fn refresh() {
-    let to = home().join("smooth.exe");
-    if exe() != to || util::reg_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion").is_none() {
+    if exe() != program() || !menu().exists() {
         return;
     }
-    let size = to.metadata().map(|m| m.len() / 1024).unwrap_or(0) as u32;
-    let _ = util::reg_set_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion", env!("CARGO_PKG_VERSION"));
-    let _ = util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, "EstimatedSize", size);
+    if let Err(e) = write_beside() {
+        eprintln!("{e}");
+    }
 }
+
+/// What to tell the user if GNOME Shell still runs the extension of another version. `hello` is what it answered to
+/// the greeting. One that comes straight from its source does not say which it is.
+pub fn outdated(hello: &Value) -> Option<&'static str> {
+    if hello["fingerprint"].as_str()? == fingerprint() {
+        return None;
+    }
+    refresh();
+    Some(tr(if extension_is_ours() { "Log out and in again to finish the update" } else { INSTALL }))
+}
+/// What to tell the user if the extension does not answer, and waiting for it would not help.
+pub fn obstacle() -> Option<Error> {
+    if let Err(e) = fits() {
+        return Some(e);
+    }
+    match known() {
+        // GNOME has words for what is wrong with it.
+        Some((.., e)) if !e.is_empty() => Some(wrong(e)),
+        _ if util::setting_on("org.gnome.shell", "disable-user-extensions") == Some(true) => Some(wrong(tr("Extensions are switched off in GNOME, and Smooth needs one"))),
+        // Only this one is switched off, or it was never there. Installing helps in both cases, logging in alone does not.
+        Some((_, false, _)) => Some(wrong(tr(INSTALL))),
+        _ => (!extension().exists()).then(|| wrong(tr(INSTALL))),
+    }
+}
+/// And if it has not come after all.
+pub fn absent() -> Error {
+    obstacle().unwrap_or_else(|| wrong(tr(if extension_is_ours() { AGAIN } else { INSTALL })))
+}
+const AGAIN: &str = "Smooth is installed. Log out and in again to start it.";
+const INSTALL: &str = "Run smooth --install first, then log out and in again";
 
 /// Undo all of it. Settings and lists are deleted only when the user says so.
 pub fn uninstall() -> Done {
-    let ask = |text: &str, kind| unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(APP), kind | MB_SETFOREGROUND) };
-    if ask(tr("Remove Smooth from this computer?"), MB_YESNO | MB_ICONQUESTION) != IDYES {
+    if !ask(tr("Remove Smooth from this computer?"))? {
         return Ok(());
     }
-    let to = home().join("smooth.exe");
-    call(Call::Quit);
-    std::thread::sleep(Duration::from_millis(1500));
-    taskbar::restore();
+    let to = program();
+    stop()?;
     if claude_undo().is_ok() {
         // Both were only there to give the status line back.
         for f in [earlier_line(), before_us(&claude_settings())] {
@@ -131,35 +303,65 @@ pub fn uninstall() -> Done {
         }
     }
     set_autostart(false)?;
-    let _ = std::fs::remove_file(shortcut());
+    // Without GNOME there is nothing to switch off, and the rest has to go all the same.
+    let _ = enable(false);
+    erase_extension();
+    erase(&menu());
+    files::ICONS.iter().for_each(|(size, _)| erase(&icon(*size)));
+    look_again();
     crate::update::clean_beside(&to);
-    util::reg_delete_tree(HKEY_CURRENT_USER, REMOVE);
+    erase(&to);
+    // What copies find each other by. It would go with the session.
+    for f in [crate::win::door(), guard::latch()] {
+        let _ = std::fs::remove_file(&f);
+        // Only goes if nothing is left in it.
+        let _ = f.parent().map(std::fs::remove_dir);
+    }
     // A folder chosen by a variable may hold more than our files.
     let ours = std::env::var_os("SMOOTH_HOME").is_none() && util::data_dir().exists();
-    if ours && ask(tr("Delete your settings, notes and lists too?"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
+    if ours && ask(tr("Delete your settings, notes and lists too?"))? {
         let _ = std::fs::remove_dir_all(util::data_dir());
     } else if ours {
         smooth_core::store::forget(&util::data_dir());
     }
-    ask(tr("Smooth has been removed."), MB_OK | MB_ICONINFORMATION);
-    if exe() == to {
-        // A running program cannot delete itself, so a command does it a moment later:
-        // this one file, and its folder if nothing else is in it.
-        let line = format!("/C ping -n 4 127.0.0.1 >nul & del /q \"{}\" & rmdir \"{}\"", to.display(), home().display());
-        Command::new("cmd.exe").raw_arg(line).current_dir(std::env::temp_dir()).creation_flags(CREATE_NO_WINDOW.0).spawn().map_err(wrong)?;
-    } else {
-        let _ = std::fs::remove_file(&to);
-        let _ = std::fs::remove_dir(home());
-    }
+    say(tr("Smooth has been removed."));
     Ok(())
 }
 
-pub fn failed(e: &Error) {
-    if std::env::var_os("SMOOTH_TEST").is_some() {
-        return eprintln!("{e}");
+/// A question to the user, in the terminal or in a window. No answer means no.
+fn ask(text: &str) -> smooth_platform::Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        let window = Command::new("zenity").args(["--question", "--no-markup", "--default-cancel", "--title", APP, "--text", text]).stderr(Stdio::null()).status();
+        return window.map(|s| s.success()).map_err(|e| wrong(format!("zenity: {e}")));
     }
-    unsafe {
-        MessageBoxW(None, &HSTRING::from(e.message()), w!("Smooth"), MB_OK | MB_ICONERROR);
+    print!("{text} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim().eq_ignore_ascii_case("y"))
+}
+/// A word to the user, in the terminal or as a notification.
+fn say(text: &str) {
+    println!("{text}");
+    if !std::io::stdout().is_terminal() {
+        notify(text);
+    }
+}
+pub fn failed(e: &Error) {
+    eprintln!("{e}");
+    if std::env::var_os("SMOOTH_TEST").is_none() && !std::io::stderr().is_terminal() {
+        notify(&e.to_string());
+    }
+}
+fn notify(text: &str) {
+    // Not that it is from the app Smooth: GNOME takes away what an app has said when its program ends, and we are about to.
+    let hints = HashMap::<&str, glib::Variant>::new();
+    let what = (APP, 0u32, "smooth", APP, glib::markup_escape_text(text).as_str(), Vec::<String>::new(), hints, -1i32).to_variant();
+    let name = "org.freedesktop.Notifications";
+    let told = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
+        .and_then(|b| b.call_sync(Some(name), "/org/freedesktop/Notifications", name, "Notify", Some(&what), None, gio::DBusCallFlags::NONE, 2000, gio::Cancellable::NONE));
+    if let Err(e) = told {
+        eprintln!("Notify: {e}");
     }
 }
 
@@ -169,7 +371,7 @@ pub fn failed(e: &Error) {
 const FLAG: &str = "--claude-statusline";
 
 fn claude_settings() -> PathBuf {
-    std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| folder("USERPROFILE", ".claude")).join("settings.json")
+    std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| glib::home_dir().join(".claude")).join("settings.json")
 }
 /// How the settings of Claude Code were before Smooth first changed them.
 fn before_us(settings: &Path) -> PathBuf {
@@ -179,12 +381,12 @@ fn before_us(settings: &Path) -> PathBuf {
 fn earlier_line() -> PathBuf {
     util::data_dir().join("claude-line.txt")
 }
-fn read_settings() -> Result<serde_json::Map<String, serde_json::Value>, String> {
+fn read_settings() -> Result<Map<String, Value>, String> {
     let p = claude_settings();
     match std::fs::read_to_string(&p) {
         Ok(t) if t.trim().is_empty() => Ok(Default::default()),
         Ok(t) => match serde_json::from_str(t.trim_start_matches('\u{feff}')) {
-            Ok(serde_json::Value::Object(m)) => Ok(m),
+            Ok(Value::Object(m)) => Ok(m),
             // Better not to touch a file we do not understand.
             _ => Err(format!("{}: {}", tr("This file cannot be read"), p.display())),
         },
@@ -192,11 +394,14 @@ fn read_settings() -> Result<serde_json::Map<String, serde_json::Value>, String>
         Err(e) => Err(e.to_string()),
     }
 }
-fn write_settings(m: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(&serde_json::Value::Object(m)).map_err(|e| e.to_string())?;
-    write_atomic(&claude_settings(), (text + "\n").as_bytes()).map_err(|e| e.to_string())
+fn write_settings(m: Map<String, Value>) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(&Value::Object(m)).map_err(|e| e.to_string())?;
+    // It may be a link to where somebody keeps all their settings, and it may be for their eyes only.
+    let p = std::fs::canonicalize(claude_settings()).unwrap_or_else(|_| claude_settings());
+    let allowed = p.metadata().map(|m| m.permissions());
+    write_atomic(&p, (text + "\n").as_bytes()).and_then(|_| allowed.map_or(Ok(()), |a| std::fs::set_permissions(&p, a))).map_err(|e| e.to_string())
 }
-fn line_of(m: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
+fn line_of(m: &Map<String, Value>) -> Option<&str> {
     m.get("statusLine")?.get("command")?.as_str()
 }
 /// Connected, and to a copy of Smooth that is still there: whoever moves or deletes it can connect again.
@@ -204,10 +409,20 @@ pub fn claude_ready() -> bool {
     read_settings().is_ok_and(|m| line_of(&m).is_some_and(|l| l.contains(FLAG) && copy(l).is_none_or(|p| p.is_file())))
 }
 /// Which copy of Smooth a status line runs. `None` if that is not plain to see: whoever has put a command of their own around it knows better.
-fn copy(line: &str) -> Option<&Path> {
-    let before = line.split_once(FLAG)?.0.trim();
-    let p = before.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(before);
-    (Path::new(p).is_absolute() && !p.contains('"') && p.matches(':').count() == 1).then_some(Path::new(p))
+fn copy(line: &str) -> Option<PathBuf> {
+    let words = glib::shell_parse_argv(line.split_once(FLAG)?.0).ok()?;
+    let [p] = &words[..] else { return None };
+    Some(PathBuf::from(p)).filter(|p| p.is_absolute())
+}
+/// A path as a word for a shell, in quotes only where it needs them.
+fn word(path: &Path) -> String {
+    let p = path.to_string_lossy();
+    let plain = p.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c));
+    if plain {
+        p.into()
+    } else {
+        glib::shell_quote(&*p).to_string_lossy().into_owned()
+    }
 }
 /// Called only when the user asks for it.
 pub fn claude_setup() -> Result<(), String> {
@@ -227,12 +442,9 @@ pub fn claude_setup() -> Result<(), String> {
     if p.exists() && !copy.exists() {
         std::fs::copy(&p, &copy).map_err(|e| e.to_string())?;
     }
-    // Runs in whatever shell Claude Code uses: forward slashes work in all of them.
-    let path = util::short_path(&exe()).replace('\\', "/");
-    let path = if path.contains(' ') { format!("\"{path}\"") } else { path };
     let mut line = m.get("statusLine").and_then(|l| l.as_object()).cloned().unwrap_or_default();
     line.insert("type".into(), "command".into());
-    line.insert("command".into(), format!("{path} {FLAG}").into());
+    line.insert("command".into(), format!("{} {FLAG}", word(&exe())).into());
     m.insert("statusLine".into(), line.into());
     write_settings(m)
 }
@@ -252,18 +464,6 @@ pub fn claude_undo() -> Result<(), String> {
     write_settings(m)
 }
 
-/// Windows would look in its own folder first and find the `bash` of its Linux subsystem there.
-fn git_bash() -> Option<PathBuf> {
-    let windows = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()).to_lowercase();
-    let path = std::env::var_os("PATH")?;
-    let told = std::env::var_os("CLAUDE_CODE_GIT_BASH_PATH").map(PathBuf::from);
-    let found = std::env::split_paths(&path).filter(|d| {
-        let d = d.to_string_lossy().to_lowercase();
-        !d.starts_with(&windows) && !d.contains("windowsapps")
-    });
-    told.into_iter().chain(found.map(|d| d.join("bash.exe"))).find(|p| p.is_file())
-}
-
 /// The status line itself: remember the limits, then print what the user's own line prints.
 pub fn claude_line() {
     let mut json = String::new();
@@ -273,11 +473,7 @@ pub fn claude_line() {
         let _ = write_atomic(&crate::jobs::claude_file(), json.as_bytes());
     }
     if let Ok(line) = std::fs::read_to_string(earlier_line()) {
-        let bash = (std::env::var_os("MSYSTEM").is_some() || std::env::var_os("SHELL").is_some()).then(git_bash).flatten();
-        let args = if bash.is_some() { &["-c"][..] } else { &["-NoProfile", "-Command"][..] };
-        let mut c = Command::new(bash.unwrap_or("powershell.exe".into()));
-        c.args(args).arg(line).stdin(Stdio::piped()).creation_flags(CREATE_NO_WINDOW.0);
-        if let Ok(mut p) = c.spawn() {
+        if let Ok(mut p) = Command::new("bash").arg("-c").arg(line).stdin(Stdio::piped()).spawn() {
             if let Some(mut i) = p.stdin.take() {
                 let _ = i.write_all(json.as_bytes());
             }
@@ -285,7 +481,7 @@ pub fn claude_line() {
             return;
         }
     }
-    let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+    let v: Value = serde_json::from_str(&json).unwrap_or_default();
     let ai = smooth_core::config::Config::load(&crate::app::file("config.toml")).ai;
     let left = if ai.count == smooth_core::config::Count::Left { " left" } else { "" };
     let mut out = v.pointer("/model/display_name").and_then(|m| m.as_str()).unwrap_or("Claude").to_string();
@@ -297,21 +493,68 @@ pub fn claude_line() {
 
 #[cfg(test)]
 mod tests {
-    use super::copy;
-    use std::path::Path;
+    use super::*;
 
     #[test]
     fn knows_which_copy_a_status_line_runs() {
-        assert_eq!(copy("C:/Apps/smooth.exe --claude-statusline"), Some(Path::new("C:/Apps/smooth.exe")));
-        assert_eq!(copy("\"C:/My Apps/smooth.exe\" --claude-statusline"), Some(Path::new("C:/My Apps/smooth.exe")));
+        assert_eq!(copy("/opt/smooth --claude-statusline"), Some("/opt/smooth".into()));
+        assert_eq!(copy("'/opt/My Apps/smooth' --claude-statusline"), Some("/opt/My Apps/smooth".into()));
         for own in [
-            "bash -c 'C:/Apps/smooth.exe --claude-statusline | head -1'",
-            "& \"C:/Apps/smooth.exe\" --claude-statusline",
-            "C:/wrap.exe C:/Apps/smooth.exe --claude-statusline",
-            "~/smooth.exe --claude-statusline",
+            "bash -c '/opt/smooth --claude-statusline | head -1'",
+            "env \"/opt/smooth\" --claude-statusline",
+            "/opt/wrap /opt/smooth --claude-statusline",
+            "~/smooth --claude-statusline",
             "ccusage statusline",
         ] {
             assert_eq!(copy(own), None, "{own}");
         }
+    }
+    #[test]
+    fn a_shell_reads_the_path_as_it_is() {
+        assert_eq!(word(Path::new("/opt/smooth-0.6")), "/opt/smooth-0.6");
+        for p in ["/opt/My Apps/smooth", "/opt/it's/smooth", "/opt/$HOME/smooth"] {
+            assert_eq!(copy(&format!("{} {FLAG}", word(Path::new(p)))), Some(p.into()));
+        }
+    }
+    /// The way GNOME reads it: first the file, then the line in it.
+    #[test]
+    fn the_desktop_finds_the_program() {
+        for p in ["/home/me/.local/bin/smooth", "/opt/My Apps/smooth", "/opt/a\"b$c`d\\e/smooth"] {
+            let f = glib::KeyFile::new();
+            f.load_from_data(&entry(Path::new(p)), glib::KeyFileFlags::NONE).unwrap();
+            assert_eq!(glib::shell_parse_argv(f.string("Desktop Entry", "Exec").unwrap()).unwrap(), [p], "{p}");
+        }
+        assert!(entry(Path::new("/opt/100%/smooth")).contains("Exec=\"/opt/100%%/smooth\"\n"));
+    }
+    #[test]
+    fn the_whole_extension_is_in_the_program() {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extension");
+        let mut there = vec![];
+        let mut dirs = vec![from.clone()];
+        while let Some(d) = dirs.pop() {
+            for p in std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()) {
+                if p.is_dir() {
+                    dirs.push(p);
+                } else {
+                    there.push(p.strip_prefix(&from).unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        there.retain(|n| !n.split('/').any(|p| p.starts_with('.')));
+        there.sort();
+        let mut ours: Vec<&str> = files::EXTENSION.iter().map(|f| f.0).collect();
+        ours.sort();
+        assert_eq!(ours, there);
+        for (name, b) in files::EXTENSION {
+            assert!(std::fs::read(from.join(name)).unwrap() == *b, "{name}");
+        }
+        assert!(ours.contains(&"extension.js"));
+    }
+    #[test]
+    fn the_extension_says_which_it_is() {
+        let m: Value = serde_json::from_slice(&written().iter().find(|f| f.0 == "metadata.json").unwrap().1).unwrap();
+        assert_eq!((m["uuid"].as_str(), m["fingerprint"].as_str()), (Some(UUID), Some(&fingerprint()[..])));
+        let hello = |v: Value| outdated(&serde_json::json!({ "version": 1, "fingerprint": v })).is_some();
+        assert!(!hello(Value::Null) && !hello(fingerprint().into()) && hello("another".into()));
     }
 }

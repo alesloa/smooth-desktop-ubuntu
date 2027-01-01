@@ -2,25 +2,25 @@
 use crate::sqlite::Db;
 use smooth_core::agents::Row;
 use std::ffi::CStr;
-use std::fs::File;
+use std::fs::metadata;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// The folder of T3 Code.
 pub fn root() -> Option<PathBuf> {
-    std::env::var_os("T3CODE_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".t3")))
+    std::env::var_os("T3CODE_HOME").map(PathBuf::from).or_else(|| Some(std::env::home_dir()?.join(".t3")))
 }
 fn database(root: &Path) -> PathBuf {
-    root.join(r"userdata\statev2.sqlite")
+    root.join("userdata/statev2.sqlite")
 }
 
 /// Changes whenever something was written, and costs next to nothing to ask for. `None` when T3 Code has
 /// not been used on this computer.
 pub fn stamp(root: &Path) -> Option<(u64, SystemTime)> {
     let db = database(root);
-    // New entries go to a second file first, which is not there while the program is closed. The time
-    // in the folder lags behind, only an open file tells the real one.
-    let m = File::open(db.with_extension("sqlite-wal")).or_else(|_| File::open(&db)).ok()?.metadata().ok()?;
+    // New entries go to a second file first, which is not there while the program is closed. Never open
+    // the database here: closing it again would take away the locks `read` may hold at the same time.
+    let m = metadata(db.with_extension("sqlite-wal")).or_else(|_| metadata(&db)).ok()?;
     Some((m.len(), m.modified().ok()?))
 }
 
@@ -55,7 +55,62 @@ pub fn read(root: &Path) -> Option<Vec<Row>> {
 
 /// The address that shows a thread in T3 Code.
 pub fn link(root: &Path, thread: &str) -> Option<String> {
-    let env = std::fs::read_to_string(root.join(r"userdata\environment-id")).ok()?;
+    let env = std::fs::read_to_string(root.join("userdata/environment-id")).ok()?;
     let e = smooth_core::search::encode;
     Some(format!("t3code://threads/{}/{}", e(env.trim()), e(thread)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::{c_char, c_int, c_void, CString};
+    extern "C" {
+        fn sqlite3_open(path: *const c_char, db: *mut *mut c_void) -> c_int;
+        fn sqlite3_exec(db: *mut c_void, sql: *const c_char, each: *const c_void, arg: *mut c_void, err: *mut *mut c_char) -> c_int;
+        fn sqlite3_close(db: *mut c_void) -> c_int;
+    }
+    /// The tables of T3 Code as far as they are asked for, kept the way it keeps them.
+    const MADE: &CStr = c"PRAGMA journal_mode = WAL;
+CREATE TABLE projection_projects (project_id, title);
+CREATE TABLE orchestration_v2_projection_threads (thread_id, title, project_id, payload_json, active_provider_thread_id, updated_at, archived_at, deleted_at);
+CREATE TABLE orchestration_v2_projection_runs (run_id, thread_id, status, ordinal);
+CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id, kind, status, created_at);
+CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id, payload_json);
+INSERT INTO projection_projects VALUES ('p', 'Garden');
+INSERT INTO orchestration_v2_projection_threads VALUES
+  ('a', 'Water the plants', 'p', '{}', 'x', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), NULL, NULL),
+  ('b', 'Helper', 'p', '{\"lineage\":{\"relationshipToParent\":\"subagent\",\"parentThreadId\":\"a\"}}', NULL, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), NULL, NULL),
+  ('old', 'Long ago', 'p', '{}', NULL, '2001-01-01T00:00:00.000Z', NULL, NULL),
+  ('gone', 'Put away', 'p', '{}', NULL, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'yes', NULL);
+INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 'a', 'completed', 1), ('r2', 'a', 'running', 2), ('r3', 'a', 'queued', 3);
+INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('b', 'user_input', 'pending', '1'), ('a', 'command', 'resolved', '2');
+INSERT INTO orchestration_v2_projection_provider_threads VALUES ('x', '{\"pendingBackgroundTasks\":[{\"kind\":\"command\"}]}');";
+
+    #[test]
+    fn reads_the_threads_while_their_owner_writes() {
+        let root = std::env::temp_dir().join(format!("smooth-agents-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("userdata")).unwrap();
+        assert!(stamp(&root).is_none() && read(&root).is_none() && link(&root, "a").is_none());
+        let path = CString::new(database(&root).to_str().unwrap()).unwrap();
+        let mut db = std::ptr::null_mut();
+        let run = |db, sql: &CStr| unsafe { sqlite3_exec(db, sql.as_ptr(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut()) };
+        assert_eq!(unsafe { sqlite3_open(path.as_ptr(), &mut db) }, 0);
+        assert_eq!(run(db, MADE), 0);
+        let before = stamp(&root).unwrap();
+        // Half way through a change nobody has to wait for the other.
+        assert_eq!(run(db, c"BEGIN IMMEDIATE; UPDATE orchestration_v2_projection_threads SET title = 'New' WHERE thread_id = 'a'"), 0);
+        let mut rows = read(&root).unwrap();
+        assert_eq!(run(db, c"COMMIT"), 0);
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        let (id, project, status) = ("a".into(), "Garden".into(), "running".into());
+        let a = Row { id, title: "Water the plants".into(), project, run: "r2".into(), status, queued: true, background: r#"[{"kind":"command"}]"#.into(), ..Default::default() };
+        let b = Row { id: "b".into(), title: "Helper".into(), project: "Garden".into(), parent: "a".into(), request: "user_input".into(), ..Default::default() };
+        assert_eq!(rows, [a, b]);
+        assert_ne!(stamp(&root).unwrap(), before);
+        assert_eq!(unsafe { sqlite3_close(db) }, 0);
+        assert!(read(&root).unwrap().iter().any(|r| r.title == "New"), "also when its owner is closed");
+        std::fs::write(root.join("userdata/environment-id"), "e 1\n").unwrap();
+        assert_eq!(link(&root, "a").unwrap(), "t3code://threads/e%201/a");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

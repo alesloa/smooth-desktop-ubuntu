@@ -1,53 +1,55 @@
-//! How an app is taken off the computer. Windows keeps a list of uninstallers and a list of apps, and
-//! nothing that ties them together. A wrong guess removes the wrong program, so in doubt there is none.
+//! How an app is taken off the computer. Whoever brought it takes it away again: the package system, snap, flatpak, or
+//! the user alone. What the desktop needs to run stays, and in doubt nothing goes.
 use crate::search::fold;
+use std::collections::{HashMap, HashSet};
 
-/// One line of the list behind "Installed apps".
+/// Who brought an app.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum By {
+    #[default]
+    Package,
+    Snap,
+    Flatpak,
+    /// A flatpak that only this user has.
+    OwnFlatpak,
+    /// Nobody but the user, or a program such as a browser: there is only an entry in the menu.
+    File,
+}
+
+/// What goes when an app goes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
-    /// Its place in the registry, to see later whether it is still there.
+    pub by: By,
+    /// Its name there: of the package, of the snap, the id of the flatpak, or the path of the entry.
     pub key: String,
+    /// What to call it in a question.
     pub name: String,
-    /// The folder it was installed to, if it says so.
-    pub place: String,
-    pub icon: String,
-    pub command: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Remove {
-    /// A part of Windows, or not a program at all.
+    /// A part of the system, or nobody knows how.
     #[default]
     No,
-    /// The full name of a package.
-    Package(String),
     /// The number Steam knows a game by.
     Steam(String),
-    /// Its own uninstaller.
     Entry(Entry),
-    /// It has none that is known for sure. The list of Windows has to do.
-    List,
 }
 
-fn path(s: &str) -> String {
-    s.trim().trim_matches('"').replace('/', "\\").trim_end_matches('\\').to_lowercase()
-}
-/// `C:\Apps\Mail\mail.exe,0` → the path without the number of the icon.
-fn icon(s: &str) -> String {
-    match s.rsplit_once(',') {
-        Some((p, n)) if n.trim().parse::<i32>().is_ok() => path(p),
-        _ => path(s),
+impl Entry {
+    /// What removes it. The system asks for the password, in a window of its own. An entry of the user goes to the trash instead.
+    pub fn command(&self) -> Option<Vec<String>> {
+        let line: &[&str] = match self.by {
+            By::Package => &["pkexec", "apt-get", "remove", "-y", "--"],
+            By::Snap => &["pkexec", "snap", "remove", "--"],
+            By::Flatpak => &["flatpak", "uninstall", "--system", "-y", "--"],
+            By::OwnFlatpak => &["flatpak", "uninstall", "--user", "-y", "--"],
+            By::File => return None,
+        };
+        Some(line.iter().copied().chain([self.key.as_str()]).map(String::from).collect())
     }
 }
-fn inside(file: &str, folder: &str) -> bool {
-    file.strip_prefix(folder).is_some_and(|r| r.starts_with('\\'))
-}
-/// A folder many programs share says nothing about one of them.
-fn shared(folder: &str) -> bool {
-    let all = ["program files", "program files (x86)", "programs", "programdata", "common files", "windows", "users", "appdata", "local", "roaming", "games", "package cache"];
-    let v: Vec<&str> = folder.split('\\').collect();
-    v.len() < 2 || v.len() == 3 && v[1] == "users" || all.contains(v.last().unwrap()) || v[1] == "windows"
-}
+
 /// The name without what changes from version to version: `7-Zip 24.08 (x64)` → `7-zip`.
 fn plain(name: &str) -> String {
     let (mut s, mut depth) = (String::new(), 0);
@@ -64,172 +66,128 @@ fn plain(name: &str) -> String {
         let number = v.contains('.') && v.chars().all(|c| c.is_ascii_digit() || c == '.');
         !number && !["x64", "x86", "64-bit", "32-bit", "version", "wersja", "-"].contains(w)
     };
-    let s = s.split_whitespace().filter(extra).collect::<Vec<_>>().join(" ");
-    s.strip_prefix("microsoft ").map(String::from).unwrap_or(s)
-}
-
-/// All entries, prepared for being asked about many apps.
-pub struct Entries(Vec<Known>);
-struct Known {
-    entry: Entry,
-    name: String,
-    place: String,
-    icon: String,
-    /// The folder of the uninstaller.
-    home: String,
-    /// Other programs live in its folder too, or everybody does.
-    vague: bool,
-}
-impl Entries {
-    pub fn new(list: Vec<Entry>) -> Entries {
-        let known = |entry: Entry| {
-            let tool = path(&split(&entry.command, |_| true).0);
-            let home = tool.rsplit_once('\\').map_or("", |t| t.0).to_string();
-            Known { name: plain(&entry.name), place: path(&entry.place), icon: icon(&entry.icon), home, vague: false, entry }
-        };
-        let mut v: Vec<Known> = list.into_iter().map(known).collect();
-        for i in 0..v.len() {
-            v[i].vague = shared(&v[i].place) || v.iter().any(|o| inside(&o.place, &v[i].place));
-        }
-        Entries(v)
-    }
-    /// The entry that belongs to an app. `file` is its program, or nothing if it only borrows somebody else's.
-    pub fn find(&self, name: &str, file: &str) -> Option<&Entry> {
-        let (file, name) = (path(file), plain(name));
-        let score = |k: &Known| {
-            let mut s = (!name.is_empty() && k.name == name) as usize * 1000;
-            if file.is_empty() {
-                return s;
-            }
-            if k.icon == file {
-                s += 500;
-            }
-            // The deepest folder is the closest one.
-            if !k.place.is_empty() {
-                if !k.vague && inside(&file, &k.place) {
-                    s += 200 + k.place.len().min(250);
-                }
-            } else if inside(&file, &k.home) && !shared(&k.home) {
-                s += 200;
-            }
-            s
-        };
-        let mut best: Vec<(usize, &Entry)> = self.0.iter().map(|k| (score(k), &k.entry)).filter(|e| e.0 > 0).collect();
-        best.sort_by_key(|e| std::cmp::Reverse(e.0));
-        match best[..] {
-            [] => None,
-            [a, b, ..] if a.0 == b.0 && a.1.command != b.1.command => None,
-            [a, ..] => Some(a.1),
-        }
-    }
+    s.split_whitespace().filter(extra).collect::<Vec<_>>().join(" ")
 }
 /// What to ask about: the app, or what goes with it if that is known by another name.
 pub fn title(app: &str, e: &Entry) -> String {
     if plain(app) == plain(&e.name) { app } else { e.name.trim() }.to_string()
 }
 
-/// A command line as a program and the rest. `exists` settles where an unquoted path with spaces ends.
-pub fn split(line: &str, exists: impl Fn(&str) -> bool) -> (String, String) {
-    let line = line.trim();
-    let cut = |at: usize, skip: usize| (line[..at].trim_matches('"').to_string(), line[at + skip..].trim().to_string());
-    if let Some(end) = line.strip_prefix('"').and_then(|r| r.find('"')) {
-        return cut(end + 1, 1);
-    }
-    let ends = |p: &str| [".exe", ".cmd", ".bat", ".com"].iter().any(|x| p.to_lowercase().ends_with(x));
-    let stops = || line.char_indices().filter(|c| c.1 == ' ').map(|c| c.0).chain([line.len()]);
-    // Only what is a program by its name: `C:\Program` must never be tried.
-    let whole = stops().find(|i| ends(&line[..*i]) && exists(&line[..*i])).or_else(|| stops().find(|i| ends(&line[..*i])));
-    cut(whole.or(stops().next()).unwrap_or(0), 0)
+/// Which package each file belongs to, from the answer of `dpkg -S`: path and package.
+pub fn owners(answer: &str) -> Vec<(&str, &str)> {
+    // `mail, mail-common:amd64: /usr/share/applications/mail.desktop`
+    answer
+        .lines()
+        .filter(|l| !l.starts_with("diversion "))
+        .filter_map(|l| {
+            let at = l.find(": /")?;
+            let first = l[..at].split(',').next()?.trim();
+            Some((&l[at + 2..], first.split(':').next()?))
+        })
+        .collect()
 }
-/// Windows Installer writes down how to change a program. This is how to remove it.
-pub fn msi(line: &str) -> String {
-    // Search on `line` directly: `to_lowercase()` can shift UTF-8 byte offsets (e.g. `İ` -> `i\u{307}`).
-    let find = |needle: &[u8]| line.as_bytes().windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle));
-    match find(b"msiexec").and_then(|_| find(b"/i{")) {
-        Some(i) => format!("{}/X{}", &line[..i], &line[i + 2..]),
-        None => line.to_string(),
+
+/// What makes the desktop: whoever removes one of these, or something they need, has none any more.
+const DESKTOP: [&str; 4] = ["ubuntu-desktop", "ubuntu-desktop-minimal", "ubuntu-session", "gnome-shell"];
+
+/// The installed packages that must stay, from the list of the package system (`/var/lib/dpkg/status`): those it calls
+/// essential or important, the desktop, and everything these need.
+pub fn needed(status: &str) -> HashSet<&str> {
+    struct Package<'a> {
+        root: bool,
+        needs: Vec<&'a str>,
+        gives: &'a str,
     }
+    // `libc6 (>= 2.34), python3:any` → the names.
+    fn names(s: &str, by: char) -> impl Iterator<Item = &str> {
+        s.split(by).filter_map(|n| n.trim().split([' ', '(', ':', '[']).next()).filter(|n| !n.is_empty())
+    }
+    let mut all: HashMap<&str, Package> = HashMap::new();
+    for block in status.split("\n\n") {
+        let field = |k: &str| block.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(':')).map_or("", str::trim);
+        if !field("Status").ends_with(" installed") {
+            continue;
+        }
+        let name = field("Package");
+        let root = field("Essential") == "yes" || field("Protected") == "yes" || ["required", "important"].contains(&field("Priority")) || DESKTOP.contains(&name);
+        let needs = [field("Pre-Depends"), field("Depends")].into_iter().flat_map(|f| f.split(',')).filter(|c| !c.trim().is_empty()).collect();
+        all.insert(name, Package { root, needs, gives: field("Provides") });
+    }
+    let mut givers: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (name, p) in &all {
+        names(p.gives, ',').for_each(|g| givers.entry(g).or_default().push(name));
+    }
+    let mut stay = HashSet::new();
+    let mut next: Vec<&str> = all.iter().filter(|p| p.1.root).map(|p| *p.0).collect();
+    while let Some(name) = next.pop() {
+        if !stay.insert(name) {
+            continue;
+        }
+        for choice in &all[name].needs {
+            // Where another one would do as well, neither has to stay.
+            let can: HashSet<&str> = names(choice, '|').flat_map(|n| all.get_key_value(n).map(|k| *k.0).into_iter().chain(givers.get(n).into_iter().flatten().copied())).collect();
+            if can.len() == 1 {
+                next.extend(can);
+            }
+        }
+    }
+    stay
+}
+/// The packages that would go, from the answer of `apt-get -s remove`.
+pub fn going(answer: &str) -> Vec<&str> {
+    answer.lines().filter_map(|l| l.strip_prefix("Remv ")?.split([' ', ':']).next()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn e(name: &str, place: &str, icon: &str, command: &str) -> Entry {
-        Entry { key: format!("{name}|{command}"), name: name.into(), place: place.into(), icon: icon.into(), command: command.into() }
-    }
-    fn found(l: &[Entry], name: &str, file: &str) -> Option<&'static str> {
-        Entries::new(l.to_vec()).find(name, file).map(|e| &*e.name.clone().leak())
+    fn e(by: By, key: &str, name: &str) -> Entry {
+        Entry { by, key: key.into(), name: name.into() }
     }
     #[test]
-    fn by_name_icon_and_place() {
-        let l = [
-            e("7-Zip 24.08 (x64)", "", r"C:\Program Files\7-Zip\7zFM.exe", r#""C:\Program Files\7-Zip\Uninstall.exe""#),
-            e("Microsoft Visual Studio Code (User)", r"C:\Users\a\AppData\Local\Programs\Microsoft VS Code\", "", r#""C:\Users\a\AppData\Local\Programs\Microsoft VS Code\unins000.exe""#),
-            e("Dock version 3.1", "", "", r"D:\Dock App\uninst.exe"),
-            e("Mail", r"C:\Program Files\", "", r"C:\Program Files\Mail\un.exe"),
-        ];
-        assert_eq!(found(&l, "7-Zip File Manager", r"C:\Program Files\7-Zip\7zFM.exe"), Some("7-Zip 24.08 (x64)"));
-        assert_eq!(found(&l, "7-Zip Help", r"C:\Program Files\7-Zip\7-zip.chm"), Some("7-Zip 24.08 (x64)"));
-        assert_eq!(found(&l, "Visual Studio Code", r"c:\users\a\appdata\local\programs\microsoft vs code\Code.exe"), Some("Microsoft Visual Studio Code (User)"));
-        assert_eq!(found(&l, "Dock", r"E:\elsewhere\dock.exe"), Some("Dock version 3.1"));
-        assert_eq!(found(&l, "Dock Tool", r"D:\Dock App\tool.exe"), Some("Dock version 3.1"));
-        assert_eq!(found(&[e("Microsoft Drive", "", "", r"C:\x\1.2\setup.exe /u")], "Drive", r"C:\x\drive.exe"), Some("Microsoft Drive"));
-        // The folder of all programs says nothing about any of them.
-        assert_eq!(found(&l, "Paint", r"C:\Program Files\Paint\paint.exe"), None);
-        assert_eq!(found(&l, "Paint", ""), None);
-    }
-    #[test]
-    fn the_neighbour_is_left_alone() {
-        let l = [
-            e("Loop Hero", r"C:\Program Files (x86)\Steam\steamapps\common\Loop Hero", "", r#""C:\Program Files (x86)\Steam\steam.exe" steam://uninstall/1282730"#),
-            e("Portal", r"C:\Program Files (x86)\Steam\steamapps\common\Portal", "", r#""C:\Program Files (x86)\Steam\steam.exe" steam://uninstall/400"#),
-            // Says it lives where all the others do.
-            e("Launcher", r"D:\Stuff", "", r"D:\Stuff\Launcher\un.exe"),
-            e("Editor", r"D:\Stuff\Editor", "", r"D:\Stuff\Editor\un.exe"),
-            e("Twin A", "", "", r"D:\Twins\un.exe /a"),
-            e("Twin B", "", "", r"D:\Twins\un.exe /b"),
-        ];
-        assert_eq!(found(&l, "Steam", r"C:\Program Files (x86)\Steam\steam.exe"), None);
-        assert_eq!(found(&l, "Portable", r"D:\Stuff\Portable\p.exe"), None);
-        assert_eq!(found(&l, "Editor", r"D:\Stuff\Editor\e.exe"), Some("Editor"));
-        assert_eq!(found(&l, "Twin", r"D:\Twins\twin.exe"), None);
-        assert_eq!(found(&l, "Twin B", r"D:\Twins\b.exe"), Some("Twin B"));
-        // A part of a name is not the name, and a longer folder is another one.
-        assert_eq!(found(&l, "Edit", r"D:\Stuff\Editor2\e.exe"), None);
-    }
-    #[test]
-    fn a_web_app_is_not_its_browser() {
-        let l = [
-            e("Browser", r"C:\Program Files\B\Application", r"C:\Program Files\B\Application\b.exe,0", r#""C:\Program Files\B\Application\1.2\setup.exe" --uninstall"#),
-            e("Notes", r"C:\Users\a\AppData\Local\B\Web", "", r#""C:\Program Files\B\Application\b.exe" --uninstall-app-id=x"#),
-        ];
-        // Borrowed programs come without a path.
-        assert_eq!(found(&l, "Notes", ""), Some("Notes"));
-        assert_eq!(found(&l, "Other notes", ""), None);
-        assert_eq!(found(&l, "Browser", r"C:\Program Files\B\Application\b.exe"), Some("Browser"));
-    }
-    #[test]
-    fn command_lines() {
-        let real = |p: &str| p == r"C:\Program Files\My App\uninst.exe" || p == r"C:\Program";
-        let s = |l: &str| split(l, real);
-        let t = |a: &str, b: &str| (a.to_string(), b.to_string());
-        assert_eq!(s(r#""C:\A b\u.exe"  /uninstall "x y""#), t(r"C:\A b\u.exe", r#"/uninstall "x y""#));
-        assert_eq!(s(r"C:\Program Files\My App\uninst.exe -fC:\x.isu"), t(r"C:\Program Files\My App\uninst.exe", r"-fC:\x.isu"));
-        assert_eq!(s(r"C:\Gone app\u.exe /S"), t(r"C:\Gone app\u.exe", "/S"));
-        assert_eq!(s("MsiExec.exe /X{1}"), t("MsiExec.exe", "/X{1}"));
-        assert_eq!(s("winget uninstall x"), t("winget", "uninstall x"));
-        assert_eq!(s(""), t("", ""));
-        assert_eq!(s("\""), t("", ""));
-        assert_eq!(s("\"ż"), t("ż", ""));
-        assert_eq!(msi("MsiExec.exe /I{AB}"), "MsiExec.exe /X{AB}");
-        assert_eq!(msi("MsiExec.exe /X{AB}"), "MsiExec.exe /X{AB}");
-        assert_eq!(msi(r"C:\a.exe /i{AB}"), r"C:\a.exe /i{AB}");
-        assert_eq!(msi(r"C:\İ\MsiExec.exe /I{AB}"), r"C:\İ\MsiExec.exe /X{AB}");
-        assert_eq!(msi("İİ MsiExec.exe /I{Я}"), "İİ MsiExec.exe /X{Я}");
+    fn whoever_brought_it_takes_it_away() {
+        let line = |by| e(by, "x", "").command().map(|c| c.join(" ")).unwrap_or_default();
+        assert_eq!(line(By::Package), "pkexec apt-get remove -y -- x");
+        assert_eq!(line(By::Snap), "pkexec snap remove -- x");
+        assert_eq!(line(By::Flatpak), "flatpak uninstall --system -y -- x");
+        assert_eq!(line(By::OwnFlatpak), "flatpak uninstall --user -y -- x");
+        assert_eq!(line(By::File), "");
     }
     #[test]
     fn the_question_names_what_goes() {
-        assert_eq!(title("Dock", &e("Dock version 3.1", "", "", "")), "Dock");
-        assert_eq!(title("7-Zip Help", &e("7-Zip 24.08", "", "", "")), "7-Zip 24.08");
+        assert_eq!(title("Dock", &e(By::Package, "", "Dock version 3.1")), "Dock");
+        assert_eq!(title("7-Zip Help", &e(By::Package, "", "7-Zip 24.08")), "7-Zip 24.08");
+    }
+    #[test]
+    fn reads_whose_a_file_is() {
+        let t = "gimp: /usr/share/applications/gimp.desktop\nmail, mail-common:amd64: /usr/share/a: b.desktop\ndiversion by x from: /a\nlib:amd64: /c\ndpkg-query: no path found matching pattern /d\n";
+        assert_eq!(owners(t), [("/usr/share/applications/gimp.desktop", "gimp"), ("/usr/share/a: b.desktop", "mail"), ("/c", "lib")]);
+    }
+    #[test]
+    fn what_the_desktop_needs_stays() {
+        let p = |name: &str, more: &str| format!("Package: {name}\nStatus: install ok installed\n{more}");
+        let status = [
+            p("bash", "Essential: yes\nPre-Depends: libc (>= 2)"),
+            p("libc", ""),
+            p("login", "Priority: required\nDepends: pam | other-pam"),
+            p("ubuntu-desktop-minimal", "Depends: files:any (>= 1), viewer | reader, sound-server\nRecommends: calculator"),
+            p("files", "Depends: thumbs"),
+            p("thumbs", ""),
+            p("viewer", ""),
+            p("reader", ""),
+            p("pam", ""),
+            p("pipes", "Provides: sound-server (= 1), other"),
+            p("calculator", "Depends: files"),
+            "Package: gone\nStatus: deinstall ok config-files\nEssential: yes".into(),
+        ]
+        .join("\n\n");
+        let mut v: Vec<&str> = needed(&status).into_iter().collect();
+        v.sort();
+        assert_eq!(v, ["bash", "files", "libc", "login", "pam", "pipes", "thumbs", "ubuntu-desktop-minimal"]);
+    }
+    #[test]
+    fn reads_what_would_go() {
+        let t = "NOTE: This is only a simulation!\nThe following packages will be REMOVED:\n  gimp gimp-data\nRemv gimp [3.0] [gimp-data:amd64 ]\nRemv gimp-data:amd64 [3.0]\n";
+        assert_eq!(going(t), ["gimp", "gimp-data"]);
     }
 }

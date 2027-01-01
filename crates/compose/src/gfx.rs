@@ -1,132 +1,61 @@
-//! Devices shared by the whole process, and surfaces to paint on.
+//! What the whole process shares for painting, and surfaces to paint on.
+use crate::comp::*;
 use crate::painter::{Painter, Shared};
+use cairo::{Format, ImageSurface};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use windows::core::*;
-use windows::Foundation::Size;
-use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
-use windows::Win32::Foundation::{HMODULE, POINT};
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Direct3D::*;
-use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::WinRT::Composition::*;
-use windows::UI::Composition::*;
-use windows_numerics::{Matrix3x2, Vector2};
 
+/// Painting happens on the processor, into main memory: a page is a few milliseconds of work, once, and every
+/// movement after that belongs to the compositor.
 pub struct Gfx {
     pub compositor: Compositor,
-    pub factory: ID2D1Factory1,
-    device: RefCell<ID2D1Device>,
-    d3d: RefCell<ID3D11Device>,
-    surfaces: CompositionGraphicsDevice,
     pub shared: Rc<Shared>,
-    /// Bumped when the graphics device is replaced; every surface must be painted again.
-    generation: Cell<u64>,
 }
 
-/// Painting happens on the processor: a page is a few milliseconds of work, once, and every
-/// movement after that belongs to the system compositor. A device on the graphics card paints no
-/// faster and costs some 80 MB of driver memory, a dozen threads, and on laptops an awake card.
-fn d3d_device() -> Result<ID3D11Device> {
-    unsafe {
-        let mut dev = None;
-        let mut last = Error::empty();
-        for kind in [D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE] {
-            match D3D11CreateDevice(None, kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, None) {
-                Ok(()) => break,
-                Err(e) => last = e,
-            }
-        }
-        dev.ok_or(last)
-    }
+/// Runs `draw` on empty pixels, premultiplied BGRA.
+pub(crate) fn onto(w: u32, h: u32, draw: impl FnOnce(&cairo::Context)) -> Result<Vec<u8>> {
+    let wrong = |e: cairo::Error| Error(format!("cannot paint {w}×{h} pixels: {e}"));
+    let mut px = vec![0u8; w as usize * h as usize * 4];
+    // The surface writes into `px` and is gone before anybody else gets to see that.
+    let s = unsafe { ImageSurface::create_for_data_unsafe(px.as_mut_ptr(), Format::ARgb32, w as i32, h as i32, w as i32 * 4) }.map_err(wrong)?;
+    let cr = cairo::Context::new(&s).map_err(wrong)?;
+    draw(&cr);
+    let end = cr.status();
+    drop(cr);
+    s.finish();
+    end.map_err(wrong)?;
+    Ok(px)
+}
+fn painted(shared: &Shared, w: u32, h: u32, scale: f32, size: (f32, f32), draw: impl FnOnce(&mut Painter)) -> Result<Vec<u8>> {
+    onto(w, h, |cr| {
+        cr.scale(scale as f64, scale as f64);
+        draw(&mut Painter::new(cr, shared, scale, size));
+    })
 }
 
 impl Gfx {
-    /// The calling thread needs a dispatcher queue.
     pub fn new() -> Result<Rc<Gfx>> {
-        unsafe {
-            let compositor = Compositor::new()?;
-            let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let d3d = d3d_device()?;
-            let device = factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
-            let surfaces = compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&device)?;
-            Ok(Rc::new(Gfx { compositor, shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), surfaces, generation: Cell::new(1) }))
-        }
+        Ok(Rc::new(Gfx { compositor: Compositor::new()?, shared: Rc::new(Self::fonts()?) }))
     }
     /// Only what is needed to measure text.
     pub fn fonts() -> Result<Shared> {
-        unsafe { Shared::new(&D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?) }
+        Ok(Shared::new())
     }
-    pub fn generation(&self) -> u64 {
-        self.generation.get()
-    }
-    /// Call when the display changes or painting fails. Returns true when everything must be repainted.
+    /// Call when the display changes or painting fails. Returns true when everything must be repainted, which never
+    /// happens: nobody takes main memory away.
     pub fn recover(&self) -> bool {
-        unsafe {
-            if self.d3d.borrow().GetDeviceRemovedReason().is_ok() {
-                return false;
-            }
-            let made = (|| -> Result<()> {
-                let d3d = d3d_device()?;
-                let device = self.factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
-                self.surfaces.cast::<ICompositionGraphicsDeviceInterop>()?.SetRenderingDevice(&device)?;
-                *self.d3d.borrow_mut() = d3d;
-                *self.device.borrow_mut() = device;
-                Ok(())
-            })();
-            if made.is_ok() {
-                self.generation.set(self.generation.get() + 1);
-            }
-            made.is_ok()
-        }
+        false
     }
     /// Give back memory kept for speed; called when nothing is open.
     pub fn trim(&self) {
-        unsafe {
-            self.device.borrow().ClearResources(0);
-            if let Ok(d) = self.d3d.borrow().cast::<IDXGIDevice3>() {
-                d.Trim();
-            }
-        }
+        self.shared.trim();
     }
     pub fn layer(self: &Rc<Self>) -> Result<Layer> {
-        Ok(Layer {
-            visual: self.compositor.CreateSpriteVisual()?,
-            brush: self.compositor.CreateSurfaceBrush()?,
-            gfx: self.clone(),
-            surface: RefCell::new(None),
-            size: Cell::new((0, 0)),
-            painted: Cell::new(0),
-        })
+        Ok(Layer { visual: self.compositor.CreateSpriteVisual()?, brush: self.compositor.CreateSurfaceBrush()?, gfx: self.clone(), surface: RefCell::new(None), painted: Cell::new(false) })
     }
     /// Paint into memory instead of on screen. Pixels are premultiplied BGRA.
     pub fn offscreen(&self, w: u32, h: u32, scale: f32, draw: impl FnOnce(&mut Painter)) -> Result<Vec<u8>> {
-        unsafe {
-            let dc = self.device.borrow().CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
-            let mut props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..Default::default() };
-            let size = D2D_SIZE_U { width: w, height: h };
-            let target = dc.CreateBitmap(size, None, 0, &props)?;
-            props.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
-            let read = dc.CreateBitmap(size, None, 0, &props)?;
-            dc.SetTarget(&target);
-            dc.BeginDraw();
-            dc.Clear(None);
-            let base = Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: 0.0, M32: 0.0 };
-            draw(&mut Painter::new(&dc, self, base, scale, (w as f32 / scale, h as f32 / scale)));
-            dc.EndDraw(None, None)?;
-            read.CopyFromBitmap(None, &target, None)?;
-            let m = read.Map(D2D1_MAP_OPTIONS_READ)?;
-            let mut out = Vec::with_capacity((w * h * 4) as usize);
-            for y in 0..h as usize {
-                out.extend_from_slice(std::slice::from_raw_parts(m.bits.add(y * m.pitch as usize), w as usize * 4));
-            }
-            read.Unmap()?;
-            Ok(out)
-        }
+        painted(&self.shared, w, h, scale, (w as f32 / scale, h as f32 / scale), draw)
     }
 }
 
@@ -136,53 +65,58 @@ pub struct Layer {
     brush: CompositionSurfaceBrush,
     gfx: Rc<Gfx>,
     surface: RefCell<Option<CompositionDrawingSurface>>,
-    size: Cell<(i32, i32)>,
-    painted: Cell<u64>,
+    painted: Cell<bool>,
 }
 
 impl Layer {
-    /// Paint `w`×`h` DIPs at `scale`. The surface is reused while the size stays the same.
+    /// Paint `w`×`h` DIPs at `scale`.
     pub fn paint(&self, w: f32, h: f32, scale: f32, draw: impl FnOnce(&mut Painter)) -> Result<()> {
-        let px = ((w * scale).ceil().max(1.0) as i32, (h * scale).ceil().max(1.0) as i32);
-        unsafe {
-            let mut slot = self.surface.borrow_mut();
-            if slot.is_none() {
-                let s = self.gfx.surfaces.CreateDrawingSurface(Size { Width: px.0 as f32, Height: px.1 as f32 }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)?;
-                self.brush.SetSurface(&s)?;
-                self.brush.SetStretch(CompositionStretch::None)?;
-                self.brush.SetHorizontalAlignmentRatio(0.0)?;
-                self.brush.SetVerticalAlignmentRatio(0.0)?;
-                self.visual.SetBrush(&self.brush)?;
-                *slot = Some(s);
-                self.size.set(px);
-            }
-            let interop: ICompositionDrawingSurfaceInterop = slot.as_ref().unwrap().cast()?;
-            if self.size.get() != px {
-                interop.Resize(windows::Win32::Foundation::SIZE { cx: px.0, cy: px.1 })?;
-                self.size.set(px);
-            }
-            self.visual.SetSize(Vector2 { X: px.0 as f32, Y: px.1 as f32 })?;
-            let mut at = POINT::default();
-            let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut at)?;
-            dc.SetDpi(96.0, 96.0);
-            let base = Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: at.x as f32, M32: at.y as f32 };
-            dc.SetTransform(&base);
-            dc.Clear(None);
-            draw(&mut Painter::new(&dc, &self.gfx, base, scale, (w, h)));
-            interop.EndDraw()?;
-            self.painted.set(self.gfx.generation());
-            Ok(())
+        let px = ((w * scale).ceil().max(1.0), (h * scale).ceil().max(1.0));
+        let mut slot = self.surface.borrow_mut();
+        if slot.is_none() {
+            let s = self.gfx.compositor.CreateDrawingSurface()?;
+            self.brush.SetSurface(&s)?;
+            self.brush.SetStretch(CompositionStretch::None)?;
+            self.visual.SetBrush(&self.brush)?;
+            *slot = Some(s);
         }
+        self.visual.SetSize(Vector2 { X: px.0, Y: px.1 })?;
+        // The pixels go on to the compositor as they are, so keeping them for the next time would mean copying them.
+        let bgra = painted(&self.gfx.shared, px.0 as u32, px.1 as u32, scale, (w, h), draw)?;
+        slot.as_ref().unwrap().Draw(px.0 as u32, px.1 as u32, bgra)?;
+        self.painted.set(true);
+        Ok(())
     }
     /// Pixels that scale with the visual, for things that get magnified.
     pub fn stretch(&self) -> Result<()> {
         self.brush.SetStretch(CompositionStretch::Fill)
     }
-    /// The device was replaced since this was painted.
+    /// Nothing has been painted here yet.
     pub fn stale(&self) -> bool {
-        self.painted.get() != self.gfx.generation()
+        !self.painted.get()
     }
     pub fn brush(&self) -> &CompositionSurfaceBrush {
         &self.brush
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrong_sizes_are_an_error_and_not_the_end() {
+        let gfx = Gfx::new().unwrap();
+        assert!(gfx.offscreen(40_000, 1, 1.0, |_| ()).is_err());
+        assert_eq!(gfx.offscreen(2, 3, 1.0, |p| assert_eq!(p.size, (2.0, 3.0))).unwrap(), [0; 24]);
+    }
+    #[test]
+    fn a_layer_is_stale_until_it_was_painted() {
+        let l = Gfx::new().unwrap().layer().unwrap();
+        assert!(l.stale());
+        let mut seen = (0.0, 0.0);
+        l.paint(10.2, 4.0, 1.25, |p| seen = p.size).unwrap();
+        assert!(!l.stale());
+        assert_eq!(seen, (10.2, 4.0));
     }
 }

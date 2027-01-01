@@ -1,16 +1,17 @@
 //! What is playing, from whichever app plays it.
+//!
+//! Every player has a name of its own on the session bus, `org.mpris.MediaPlayer2.…`, where it says what it plays and
+//! takes commands.
+use crate::audio::Who;
 use crate::image::{self, Pixels};
-use crate::Post;
-use std::sync::mpsc::{channel, Sender};
-use std::sync::Arc;
-use std::time::Instant;
-use windows::core::*;
-use windows::Foundation::TypedEventHandler;
-use windows::Media::Control::*;
-use windows::Storage::Streams::*;
-
-type Session = GlobalSystemMediaTransportControlsSession;
-type Manager = GlobalSystemMediaTransportControlsSessionManager;
+use crate::{util, Post};
+use gio::prelude::*;
+use glib::Variant;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -23,6 +24,8 @@ pub struct Track {
     pub position: f64,
     pub duration: f64,
     pub at: Instant,
+    /// How many seconds of it go by in one second.
+    pub rate: f64,
     pub can_next: bool,
     pub can_prev: bool,
     pub can_seek: bool,
@@ -31,7 +34,7 @@ pub struct Track {
 }
 impl Track {
     pub fn now(&self) -> f64 {
-        let p = self.position + if self.playing { self.at.elapsed().as_secs_f64() } else { 0.0 };
+        let p = self.position + if self.playing { self.at.elapsed().as_secs_f64() * self.rate } else { 0.0 };
         if self.duration > 0.0 {
             p.min(self.duration)
         } else {
@@ -46,17 +49,17 @@ impl PartialEq for Track {
             (a, b) => a.is_none() && b.is_none(),
         };
         same_cover
-            && (&self.app, &self.title, &self.artist, self.playing, self.duration, self.can_next, self.can_prev, self.can_seek, self.sources)
-                == (&o.app, &o.title, &o.artist, o.playing, o.duration, o.can_next, o.can_prev, o.can_seek, o.sources)
+            && (&self.app, &self.title, &self.artist, self.playing, self.duration, self.rate, self.can_next, self.can_prev, self.can_seek, self.sources)
+                == (&o.app, &o.title, &o.artist, o.playing, o.duration, o.rate, o.can_next, o.can_prev, o.can_seek, o.sources)
             && (self.now() - o.now()).abs() < 1.5
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
-    /// Sessions came or went; look again.
+    /// Players came or went; look again.
     Sessions,
-    /// Something about the current one changed.
+    /// Something about one of them changed.
     Changed,
     /// Title or cover changed.
     Song,
@@ -66,7 +69,6 @@ pub enum Cmd {
     Seek(f64),
     /// Follow the next app that has something to play.
     Other,
-    Players,
     Preview(u64, Button),
 }
 
@@ -89,232 +91,393 @@ pub struct Player {
     pub can_next: bool,
 }
 
-struct Transport {
-    key: u64,
-    app: String,
-    session: Session,
-    token: i64,
+const NAME: &str = "org.mpris.MediaPlayer2";
+const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
+const PATH: &str = "/org/mpris/MediaPlayer2";
+/// Repeats what the other players say, for the command line.
+const ECHO: &str = "org.mpris.MediaPlayer2.playerctld";
+/// The largest picture we read, in bytes.
+const MOST: u64 = 20_000_000;
+/// Players count in millionths of a second.
+const TICKS: f64 = 1e6;
+
+type Bus = gio::DBusConnection;
+type Dict = HashMap<String, Variant>;
+
+/// Asks one question. A player that hangs must not hold up the others for long.
+fn ask(bus: &Bus, who: &str, path: &str, interface: &str, method: &str, args: Variant) -> Option<Variant> {
+    bus.call_sync(Some(who), path, interface, method, Some(&args), None, gio::DBusCallFlags::NO_AUTO_START, 1000, gio::Cancellable::NONE).ok()
 }
-impl Transport {
-    fn new(key: u64, session: Session, tx: &Sender<Cmd>) -> Result<Self> {
-        let app = session.SourceAppUserModelId()?.to_string();
-        let tx = tx.clone();
-        let token = session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = tx.send(Cmd::Players);
-            Ok(())
-        }))?;
-        Ok(Self { key, app, session, token })
-    }
+fn ask_bus<T: glib::variant::FromVariant>(bus: &Bus, method: &str, args: Variant) -> Option<T> {
+    ask(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", method, args)?.try_child_value(0)?.get()
+}
 
-    fn state(&self) -> Result<Player> {
-        let info = self.session.GetPlaybackInfo()?;
-        let c = info.Controls()?;
-        let playing = info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-        Ok(Player {
-            key: self.key,
-            app: self.app.clone(),
-            playing,
-            can_play_pause: c.IsPlayPauseToggleEnabled()? || if playing { c.IsPauseEnabled()? } else { c.IsPlayEnabled()? },
-            can_prev: c.IsPreviousEnabled()?,
-            can_next: c.IsNextEnabled()?,
-        })
+/// What a player says about itself.
+#[derive(Clone, Debug)]
+struct Says {
+    title: String,
+    artist: String,
+    /// Where the picture is.
+    art: String,
+    /// What the player calls the song.
+    track: String,
+    playing: bool,
+    /// Seconds at the moment `at`.
+    position: f64,
+    at: Instant,
+    duration: f64,
+    rate: f64,
+    can_play: bool,
+    can_pause: bool,
+    can_next: bool,
+    can_prev: bool,
+    can_seek: bool,
+}
+impl Says {
+    fn new(all: &Dict) -> Says {
+        let song: Dict = all.get("Metadata").and_then(|m| m.get()).unwrap_or_default();
+        let text = |k: &str| util::beginning(song.get(k).and_then(|v| v.str()).unwrap_or_default().trim()).to_string();
+        let is = |k: &str| all.get(k).and_then(|v| v.get()).unwrap_or(false);
+        // Who may not be controlled at all does not always say so for each button.
+        let control = all.get("CanControl").and_then(|v| v.get()).unwrap_or(true);
+        let duration = song.get("mpris:length").map_or(0.0, number) / TICKS;
+        Says {
+            title: text("xesam:title"),
+            // A list as it should be, or a single name as some send it.
+            artist: song.get("xesam:artist").and_then(|v| v.get::<Vec<String>>()).map(|a| util::beginning(&a.join(", ")).to_string()).unwrap_or_else(|| text("xesam:artist")),
+            art: text("mpris:artUrl"),
+            track: text("mpris:trackid"),
+            playing: all.get("PlaybackStatus").and_then(|v| v.str()) == Some("Playing"),
+            position: (all.get("Position").map_or(0.0, number) / TICKS).max(0.0),
+            at: Instant::now(),
+            duration: duration.max(0.0),
+            // Some say 0 while they are paused, and some always.
+            rate: all.get("Rate").map(number).filter(|r| *r > 0.0).unwrap_or(1.0),
+            can_play: control && is("CanPlay"),
+            can_pause: control && is("CanPause"),
+            can_next: control && is("CanGoNext"),
+            can_prev: control && is("CanGoPrevious"),
+            can_seek: control && is("CanSeek") && duration > 0.0,
+        }
     }
+    fn read(bus: &Bus, owner: &str) -> Option<Says> {
+        let all: Dict = ask(bus, owner, PATH, "org.freedesktop.DBus.Properties", "GetAll", (PLAYER,).to_variant())?.try_child_value(0)?.get()?;
+        Some(Says::new(&all))
+    }
+    fn now(&self) -> f64 {
+        self.position + if self.playing { self.at.elapsed().as_secs_f64() * self.rate } else { 0.0 }
+    }
+}
+/// Not every player takes the type that is asked for.
+fn number(v: &Variant) -> f64 {
+    v.get::<i64>()
+        .map(|n| n as f64)
+        .or_else(|| v.get::<u64>().map(|n| n as f64))
+        .or_else(|| v.get::<f64>())
+        .or_else(|| v.get::<i32>().map(f64::from))
+        .or_else(|| v.get::<u32>().map(f64::from))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0)
+}
 
-    fn press(&self, button: Button) -> Result<()> {
-        let s = &self.session;
-        let info = s.GetPlaybackInfo()?;
-        let c = info.Controls()?;
-        let playing = info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+struct Session {
+    key: u64,
+    name: String,
+    /// The connection behind the name. A new program under an old name has another one.
+    owner: String,
+    app: String,
+    says: Says,
+    /// Counts up whenever one starts to play, so the highest was used last.
+    used: u64,
+}
+impl Session {
+    fn new(bus: &Bus, key: u64, name: String, owner: String) -> Option<Session> {
+        let says = Says::read(bus, &owner)?;
+        let entry = ask(bus, &owner, PATH, "org.freedesktop.DBus.Properties", "Get", (NAME, "DesktopEntry").to_variant());
+        let id = entry.and_then(|e| e.try_child_value(0)?.as_variant()?.get::<String>()).unwrap_or_default();
+        let pid = ask_bus(bus, "GetConnectionUnixProcessID", (owner.as_str(),).to_variant()).unwrap_or(0);
+        // `org.mpris.MediaPlayer2.vlc.instance4711`
+        let program = name.strip_prefix(NAME).and_then(|n| n.split('.').nth(1)).unwrap_or_default().to_string();
+        let app = Who { id, program, pid, ..Default::default() }.app();
+        Some(Session { key, name, owner, app, says, used: 0 })
+    }
+    /// An app keeps its place on the bus long after it has stopped.
+    fn offers(&self) -> bool {
+        !self.says.title.is_empty()
+    }
+    fn state(&self) -> Player {
+        let s = &self.says;
+        Player { key: self.key, app: self.app.clone(), playing: s.playing, can_play_pause: if s.playing { s.can_pause } else { s.can_play }, can_prev: s.can_prev, can_next: s.can_next }
+    }
+    fn tell(&self, bus: &Bus, method: &str, args: Option<Variant>) {
+        let m = gio::DBusMessage::new_method_call(Some(&self.owner), PATH, Some(PLAYER), method);
+        m.set_flags(gio::DBusMessageFlags::NO_REPLY_EXPECTED | gio::DBusMessageFlags::NO_AUTO_START);
+        if let Some(a) = args {
+            m.set_body(&a);
+        }
+        let _ = bus.send_message(&m, gio::DBusSendMessageFlags::NONE);
+    }
+    fn press(&self, bus: &Bus, button: Button) {
+        let s = &self.says;
         match button {
-            Button::Previous if c.IsPreviousEnabled()? => {
-                s.TrySkipPreviousAsync()?;
-            }
-            Button::Next if c.IsNextEnabled()? => {
-                s.TrySkipNextAsync()?;
-            }
-            Button::Pause if playing && c.IsPauseEnabled()? => {
-                s.TryPauseAsync()?;
-            }
-            Button::Play if !playing && c.IsPlayEnabled()? => {
-                s.TryPlayAsync()?;
-            }
-            Button::Play | Button::Pause if playing == (button == Button::Pause) && c.IsPlayPauseToggleEnabled()? => {
-                s.TryTogglePlayPauseAsync()?;
-            }
+            Button::Previous if s.can_prev => self.tell(bus, "Previous", None),
+            Button::Next if s.can_next => self.tell(bus, "Next", None),
+            Button::Pause if s.playing && s.can_pause => self.tell(bus, "Pause", None),
+            Button::Play if !s.playing && s.can_play => self.tell(bus, "Play", None),
             _ => {}
         }
-        Ok(())
     }
-}
-impl Drop for Transport {
-    fn drop(&mut self) {
-        let _ = self.session.RemovePlaybackInfoChanged(self.token);
+    fn seek(&self, bus: &Bus, to: f64) {
+        match glib::variant::ObjectPath::try_from(self.says.track.as_str()) {
+            Ok(track) if !track.ends_with("/NoTrack") => self.tell(bus, "SetPosition", Some((track, (to * TICKS) as i64).to_variant())),
+            // Without a name for the song it can only be told how far to go from here.
+            _ => self.tell(bus, "Seek", Some((((to - self.says.now()) * TICKS) as i64,).to_variant())),
+        }
+    }
+    fn track(&self, cover: Option<Arc<Pixels>>, sources: usize) -> Track {
+        let s = &self.says;
+        Track {
+            app: self.app.clone(),
+            title: s.title.clone(),
+            artist: s.artist.clone(),
+            cover,
+            playing: s.playing,
+            position: s.position,
+            duration: s.duration,
+            at: s.at,
+            rate: s.rate,
+            can_next: s.can_next,
+            can_prev: s.can_prev,
+            can_seek: s.can_seek,
+            sources,
+        }
     }
 }
 
-const TICKS: f64 = 1e7;
+/// Which one the user most likely means: one that plays, and of those the one that was started last.
+/// Each is given as (plays, when it was started).
+fn current(all: &[(bool, u64)]) -> Option<usize> {
+    (0..all.len()).max_by_key(|i| all[*i])
+}
 
-fn cover(r: &IRandomAccessStreamReference) -> Option<Pixels> {
-    let s = r.OpenReadAsync().ok()?.join().ok()?;
-    let n = s.Size().ok()?;
-    if n == 0 || n > 20_000_000 {
-        return None;
+/// Brings the list up to date with who is on the bus. Those that stayed keep their keys, so a stale preview click
+/// never controls a replacement.
+fn sync(bus: &Bus, sessions: &mut Vec<Session>, sequence: &mut u64) {
+    let mut names: Vec<String> = ask_bus(bus, "ListNames", ().to_variant()).unwrap_or_default();
+    names.retain(|n| n.strip_prefix(NAME).is_some_and(|n| n.starts_with('.')) && n != ECHO);
+    names.sort();
+    let mut old = std::mem::take(sessions);
+    for name in names {
+        let Some(owner) = ask_bus::<String>(bus, "GetNameOwner", (name.as_str(),).to_variant()) else { continue };
+        // Some take two names.
+        if sessions.iter().any(|s| s.owner == owner) {
+            continue;
+        }
+        if let Some(i) = old.iter().position(|s| s.name == name && s.owner == owner) {
+            sessions.push(old.swap_remove(i));
+            continue;
+        }
+        *sequence += 1;
+        sessions.extend(Session::new(bus, *sequence, name, owner));
     }
-    let rd = DataReader::CreateDataReader(&s.GetInputStreamAt(0).ok()?).ok()?;
-    rd.LoadAsync(n as u32).ok()?.join().ok()?;
-    let mut b = vec![0u8; n as usize];
-    rd.ReadBytes(&mut b).ok()?;
-    image::decode(&b, 400).ok()
 }
 
-struct Watch {
-    session: Session,
-    tokens: [i64; 3],
+/// Runs a thread that hears when players come, go, and change. It puts who has changed into `news`.
+fn hear(tx: Sender<Cmd>, news: Arc<Mutex<HashSet<String>>>) {
+    crate::util::thread("players", move || {
+        let context = glib::MainContext::new();
+        let _ = context.with_thread_default(|| {
+            let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else { return };
+            let none = gio::DBusSignalFlags::NONE;
+            let send = tx.clone();
+            let came = bus.subscribe_to_signal(
+                Some("org.freedesktop.DBus"),
+                Some("org.freedesktop.DBus"),
+                Some("NameOwnerChanged"),
+                Some("/org/freedesktop/DBus"),
+                Some(NAME),
+                gio::DBusSignalFlags::MATCH_ARG0_NAMESPACE,
+                move |_| {
+                    let _ = send.send(Cmd::Sessions);
+                },
+            );
+            let (send, who) = (tx.clone(), news.clone());
+            let tell = move |sender: &str, c: Cmd| {
+                if let Ok(mut n) = who.lock() {
+                    n.insert(sender.to_string());
+                }
+                let _ = send.send(c);
+            };
+            let changed = tell.clone();
+            let changed = bus.subscribe_to_signal(None, Some("org.freedesktop.DBus.Properties"), Some("PropertiesChanged"), Some(PATH), Some(PLAYER), none, move |s| {
+                if let Some(c) = matters(s.parameters) {
+                    changed(s.sender_name, c);
+                }
+            });
+            let moved = bus.subscribe_to_signal(None, Some(PLAYER), Some("Seeked"), Some(PATH), None, none, move |s| tell(s.sender_name, Cmd::Changed));
+            // Whoever came before we listened.
+            let _ = tx.send(Cmd::Sessions);
+            glib::MainLoop::new(Some(&context), false).run();
+            drop((came, changed, moved));
+        });
+    });
 }
-impl Watch {
-    fn new(session: Session, tx: &Sender<Cmd>) -> Result<Watch> {
-        let send = |c: Cmd| {
-            let tx = tx.clone();
-            move || {
-                let _ = tx.send(c);
-                Ok(())
+/// What a change of properties means for us. Many players also report how loud they are and the like.
+fn matters(changed: &Variant) -> Option<Cmd> {
+    let (_, new, gone) = changed.get::<(String, Dict, Vec<String>)>()?;
+    let has = |k: &str| new.contains_key(k) || gone.iter().any(|g| g == k);
+    if has("Metadata") {
+        return Some(Cmd::Song);
+    }
+    ["PlaybackStatus", "Rate", "CanPlay", "CanPause", "CanGoNext", "CanGoPrevious", "CanSeek", "CanControl"].into_iter().any(has).then_some(Cmd::Changed)
+}
+
+fn cover(url: &str) -> Option<Pixels> {
+    let bytes = if let Some(d) = url.strip_prefix("data:") {
+        let (kind, body) = d.split_once(',')?;
+        let body = glib::uri_unescape_string(body, None::<&str>)?;
+        if kind.ends_with(";base64") {
+            glib::base64_decode(&body)
+        } else {
+            body.as_bytes().to_vec()
+        }
+    } else if far(url) {
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).user_agent(concat!("Smooth/", env!("CARGO_PKG_VERSION"))).build().into();
+        agent.get(url).call().ok()?.into_body().into_with_config().limit(MOST).read_to_vec().ok()?
+    } else {
+        let path = if url.starts_with('/') { url.into() } else { gio::File::for_uri(url).path()? };
+        let mut bytes = vec![];
+        image::open(&path).ok()?.take(MOST).read_to_end(&mut bytes).ok()?;
+        bytes
+    };
+    image::decode(&bytes, 400).ok()
+}
+/// Whether a picture has to come over the network.
+fn far(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// The picture of the current song. One from the network comes later; its thread then sends `Cmd::Song`.
+struct Cover {
+    url: String,
+    picture: Option<Arc<Pixels>>,
+    come: Arc<Mutex<Option<(String, Pixels)>>>,
+}
+impl Cover {
+    /// `again`: read it even if it is where the last one was, for players that write every cover into the same file.
+    fn look(&mut self, url: &str, again: bool, tx: &Sender<Cmd>) {
+        if let Some((from, p)) = self.come.lock().ok().and_then(|mut c| c.take()) {
+            if from == self.url {
+                self.picture = Some(Arc::new(p));
             }
-        };
-        let (a, b, c) = (send(Cmd::Song), send(Cmd::Changed), send(Cmd::Changed));
-        let tokens = [
-            session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| a()))?,
-            session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| b()))?,
-            session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| c()))?,
-        ];
-        Ok(Watch { session, tokens })
+        }
+        let new = self.url != url;
+        if !new && (!again || far(url)) {
+            return;
+        }
+        self.url = url.to_string();
+        if !far(url) {
+            let p = if url.is_empty() { None } else { cover(url) };
+            // Keep the same picture object when nothing changed, so nothing is redrawn.
+            if self.picture.as_deref() != p.as_ref() {
+                self.picture = p.map(Arc::new);
+            }
+            return;
+        }
+        self.picture = None;
+        let (url, come, tx) = (self.url.clone(), self.come.clone(), tx.clone());
+        crate::util::thread("cover", move || {
+            if let Some(p) = cover(&url) {
+                if let Ok(mut c) = come.lock() {
+                    *c = Some((url, p));
+                }
+                let _ = tx.send(Cmd::Song);
+            }
+        });
     }
-}
-impl Drop for Watch {
-    fn drop(&mut self) {
-        let _ = self.session.RemoveMediaPropertiesChanged(self.tokens[0]);
-        let _ = self.session.RemovePlaybackInfoChanged(self.tokens[1]);
-        let _ = self.session.RemoveTimelinePropertiesChanged(self.tokens[2]);
-    }
-}
-
-fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usize) -> Result<Track> {
-    let i = s.GetPlaybackInfo()?;
-    let c = i.Controls()?;
-    let t = s.GetTimelineProperties()?;
-    let playing = i.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-    let end = t.EndTime()?.Duration as f64 / TICKS - t.StartTime()?.Duration as f64 / TICKS;
-    // The position is as old as its timestamp says.
-    let stamp = t.LastUpdatedTime()?.UniversalTime as f64 / TICKS - 11_644_473_600.0;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-    let age = if playing && stamp > 1e9 { (now - stamp).clamp(0.0, 6.0 * 3600.0) } else { 0.0 };
-    Ok(Track {
-        app: s.SourceAppUserModelId()?.to_string(),
-        title: song.0.clone(),
-        artist: song.1.clone(),
-        cover: song.2.clone(),
-        playing,
-        position: (t.Position()?.Duration as f64 / TICKS + age).max(0.0),
-        duration: end.max(0.0),
-        at: Instant::now(),
-        can_next: c.IsNextEnabled()?,
-        can_prev: c.IsPreviousEnabled()?,
-        can_seek: c.IsPlaybackPositionEnabled()? && end > 0.0,
-        sources,
-    })
 }
 
 pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let own = tx.clone();
     crate::util::thread("media", move || {
-        let Ok(m) = Manager::RequestAsync().and_then(|a| a.join()) else { return };
-        let send = own.clone();
-        let _ = m.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = send.send(Cmd::Sessions);
-            Ok(())
-        }));
-        let send = own.clone();
-        let _ = m.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = send.send(Cmd::Sessions);
-            Ok(())
-        }));
-        let mut watch: Option<Watch> = None;
+        let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else { return };
+        let news: Arc<Mutex<HashSet<String>>> = Default::default();
+        hear(own.clone(), news.clone());
+        let mut sessions: Vec<Session> = vec![];
+        let (mut sequence, mut started) = (0, 0);
         let mut picked: Option<String> = None;
-        let mut song = (String::new(), String::new(), None);
+        let mut art = Cover { url: String::new(), picture: None, come: Default::default() };
+        let mut song = (0, String::new());
         let mut last: Option<Track> = None;
+        let mut players = vec![];
         let mut cmd = Cmd::Sessions;
-        let mut transports = Vec::new();
-        let mut players = Vec::new();
-        let mut sequence = 0;
-        let mut all: Vec<Session> = vec![];
         loop {
             if cmd == Cmd::Sessions {
-                all = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
-                // A stale preview click must never control a replacement session.
-                transports = all
-                    .iter()
-                    .filter_map(|s| {
-                        sequence += 1;
-                        Transport::new(sequence, s.clone(), &own).ok()
-                    })
-                    .collect();
+                sync(&bus, &mut sessions, &mut sequence);
+            }
+            let who = news.lock().map(|mut n| std::mem::take(&mut *n)).unwrap_or_default();
+            for s in sessions.iter_mut().filter(|s| who.contains(&s.owner)) {
+                let was = s.says.playing;
+                if let Some(says) = Says::read(&bus, &s.owner) {
+                    s.says = says;
+                }
+                if !was && s.says.playing {
+                    s.used = 0;
+                }
+            }
+            for s in sessions.iter_mut().filter(|s| s.used == 0 && s.says.playing) {
+                started += 1;
+                s.used = started;
             }
             if let Cmd::Preview(key, button) = cmd {
-                if let Some(p) = transports.iter().find(|p| p.key == key) {
-                    let _ = p.press(button);
+                if let Some(s) = sessions.iter().find(|s| s.key == key) {
+                    s.press(&bus, button);
                 }
             }
-            if matches!(cmd, Cmd::Sessions | Cmd::Players) {
-                let next: Vec<_> = transports.iter().filter_map(|p| p.state().ok()).collect();
-                if players != next {
-                    players = next;
-                    post_players(players.clone());
-                }
+            let all: Vec<&Session> = sessions.iter().filter(|s| s.offers()).collect();
+            let next: Vec<Player> = all.iter().map(|s| s.state()).collect();
+            if players != next {
+                players = next;
+                post_players(players.clone());
             }
-            let name = |s: &Session| s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+            let choose = |picked: &Option<String>| {
+                let mine = picked.as_ref().and_then(|p| all.iter().position(|s| s.name == *p));
+                mine.or_else(|| current(&all.iter().map(|s| (s.says.playing, s.used)).collect::<Vec<_>>()))
+            };
+            let mut at = choose(&picked);
             if cmd == Cmd::Other && all.len() > 1 {
-                let at = watch.as_ref().and_then(|w| all.iter().position(|s| name(s) == name(&w.session))).unwrap_or(0);
-                picked = Some(name(&all[(at + 1) % all.len()]));
+                picked = at.map(|i| all[(i + 1) % all.len()].name.clone());
+                at = choose(&picked);
             }
-            if matches!(cmd, Cmd::Sessions | Cmd::Other) || watch.is_none() {
-                let chosen = picked.as_ref().and_then(|p| all.iter().find(|s| name(s) == *p).cloned()).or_else(|| m.GetCurrentSession().ok());
-                let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c);
-                if !same {
-                    watch = chosen.and_then(|c| Watch::new(c, &own).ok());
-                    cmd = Cmd::Song;
-                }
+            let now = at.map(|i| all[i]);
+            match (cmd, now) {
+                (Cmd::Toggle, Some(s)) => s.tell(&bus, "PlayPause", None),
+                (Cmd::Next, Some(s)) => s.tell(&bus, "Next", None),
+                (Cmd::Prev, Some(s)) => s.tell(&bus, "Previous", None),
+                (Cmd::Seek(t), Some(s)) => s.seek(&bus, t),
+                _ => {}
             }
-            if let Some(w) = &watch {
-                let s = &w.session;
-                let _ = match cmd {
-                    Cmd::Toggle => s.TryTogglePlayPauseAsync().map(|_| ()),
-                    Cmd::Next => s.TrySkipNextAsync().map(|_| ()),
-                    Cmd::Prev => s.TrySkipPreviousAsync().map(|_| ()),
-                    Cmd::Seek(t) => s.TryChangePlaybackPositionAsync((t * TICKS) as i64).map(|_| ()),
-                    _ => Ok(()),
-                };
-                if cmd == Cmd::Song {
-                    if let Ok(p) = s.TryGetMediaPropertiesAsync().and_then(|a| a.join()) {
-                        let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
-                        let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
-                        let new = p.Thumbnail().ok().and_then(|t| cover(&t));
-                        // Keep the same picture object when nothing changed, so nothing is redrawn.
-                        let keep = song.0 == title && song.1 == artist && song.2.as_deref() == new.as_ref();
-                        if !keep {
-                            song = (title, artist, new.map(Arc::new));
-                        }
-                    }
-                }
-            } else {
-                song = Default::default();
+            art.look(now.map_or("", |s| &s.says.art), cmd == Cmd::Song, &own);
+            let track = now.map(|s| s.track(art.picture.clone(), all.len()));
+            if track != last {
+                last = track.clone();
+                post(track);
             }
-            let now = watch.as_ref().and_then(|w| read(&w.session, &song, all.len()).ok()).filter(|t| !t.title.is_empty());
-            if now != last {
-                last = now.clone();
-                post(now);
-            }
-            cmd = match rx.recv() {
+            // Many players announce a song first and only then start to count from zero.
+            let new = now.map_or((0, String::new()), |s| (s.key, format!("{}\n{}", s.says.track, s.says.title)));
+            let unsure = new != song && now.is_some();
+            let owner = now.map(|s| s.owner.clone());
+            song = new;
+            let got = if unsure { rx.recv_timeout(Duration::from_millis(700)) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) };
+            cmd = match got {
                 Ok(c) => c,
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Ok(mut n) = news.lock() {
+                        n.extend(owner);
+                    }
+                    Cmd::Changed
+                }
                 Err(_) => break,
             };
             // Players announce every change several times over.
@@ -327,4 +490,98 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         }
     });
     tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn says(all: &[(&str, Variant)]) -> Says {
+        Says::new(&all.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+    }
+    fn track(playing: bool, position: f64, duration: f64, rate: f64, ago: f64) -> Track {
+        let at = Instant::now() - Duration::from_secs_f64(ago);
+        Track { app: String::new(), title: "a".into(), artist: String::new(), cover: None, playing, position, duration, at, rate, can_next: false, can_prev: false, can_seek: false, sources: 1 }
+    }
+    #[test]
+    fn the_one_that_plays_and_was_started_last() {
+        assert_eq!(current(&[]), None);
+        assert_eq!(current(&[(false, 0)]), Some(0));
+        // Two play: the later one. It is paused: back to the other.
+        assert_eq!(current(&[(true, 1), (true, 2), (false, 0)]), Some(1));
+        assert_eq!(current(&[(true, 1), (false, 2), (false, 0)]), Some(0));
+        // None plays: the one that played last stays, so that the button starts the same song again.
+        assert_eq!(current(&[(false, 1), (false, 2), (false, 0)]), Some(1));
+    }
+    #[test]
+    fn position_goes_on_by_itself() {
+        let near = |t: Track, s: f64| assert!((t.now() - s).abs() < 0.05, "{} {s}", t.now());
+        near(track(true, 10.0, 200.0, 1.0, 5.0), 15.0);
+        near(track(true, 10.0, 200.0, 1.5, 4.0), 16.0);
+        near(track(false, 10.0, 200.0, 1.0, 5.0), 10.0);
+        near(track(true, 198.0, 200.0, 1.0, 5.0), 200.0);
+        // A radio station has no end.
+        near(track(true, 198.0, 0.0, 1.0, 5.0), 203.0);
+        // The same place, told at another time, is no news; a jump is.
+        assert!(track(true, 10.0, 200.0, 1.0, 5.0) == track(true, 15.0, 200.0, 1.0, 0.0));
+        assert!(track(true, 10.0, 200.0, 1.0, 5.0) != track(true, 60.0, 200.0, 1.0, 0.0));
+    }
+    #[test]
+    fn reads_what_players_say() {
+        let mut song = Dict::new();
+        song.insert("xesam:title".into(), "Northern Lights".to_variant());
+        song.insert("xesam:artist".into(), vec!["The Quiet Hours", "Somebody"].to_variant());
+        song.insert("mpris:length".into(), 214_000_000i64.to_variant());
+        song.insert("mpris:trackid".into(), glib::variant::ObjectPath::try_from("/song/1").unwrap().to_variant());
+        let yes = true.to_variant();
+        let s = says(&[
+            ("Metadata", song.to_variant()),
+            ("PlaybackStatus", "Playing".to_variant()),
+            ("Position", 83_500_000i64.to_variant()),
+            ("Rate", 0f64.to_variant()),
+            ("CanSeek", yes.clone()),
+            ("CanPause", yes.clone()),
+        ]);
+        assert_eq!((s.title.as_str(), s.artist.as_str(), s.track.as_str()), ("Northern Lights", "The Quiet Hours, Somebody", "/song/1"));
+        assert_eq!((s.position, s.duration, s.rate, s.playing), (83.5, 214.0, 1.0, true));
+        assert!(s.can_seek && s.can_pause && !s.can_next && !s.can_play);
+        // The wrong types, no length, and nothing to be done about it.
+        song.insert("xesam:artist".into(), "Somebody".to_variant());
+        song.insert("mpris:length".into(), 1_500_000f64.to_variant());
+        let s = says(&[("Metadata", song.to_variant()), ("CanControl", false.to_variant()), ("CanSeek", yes.clone()), ("CanGoNext", yes)]);
+        assert_eq!((s.artist.as_str(), s.duration), ("Somebody", 1.5));
+        assert!(!s.can_seek && !s.can_next && !s.playing);
+        assert!(says(&[]).title.is_empty());
+        // Numbers without an end would stand still on the screen or paint nothing, and a book is no title.
+        let mut song = Dict::new();
+        song.insert("mpris:length".into(), f64::INFINITY.to_variant());
+        song.insert("xesam:title".into(), "ż".repeat(9000).to_variant());
+        let s = says(&[("Metadata", song.to_variant()), ("Position", f64::NAN.to_variant()), ("Rate", f64::INFINITY.to_variant())]);
+        assert_eq!((s.duration, s.position, s.rate, s.title.chars().count()), (0.0, 0.0, 1.0, 5000));
+    }
+    #[test]
+    fn hears_only_what_matters() {
+        let changed = |k: &str, gone: &[&str]| {
+            let new: Dict = if k.is_empty() { Dict::new() } else { [(k.to_string(), 1i64.to_variant())].into() };
+            matters(&(PLAYER, new, gone.to_vec()).to_variant())
+        };
+        assert_eq!(changed("Volume", &[]), None);
+        assert_eq!(changed("PlaybackStatus", &[]), Some(Cmd::Changed));
+        assert_eq!(changed("Metadata", &["PlaybackStatus"]), Some(Cmd::Song));
+        assert_eq!(changed("", &["Metadata"]), Some(Cmd::Song));
+    }
+    #[test]
+    fn covers_from_files_and_from_within() {
+        let p = Pixels { w: 2, h: 1, bgra: vec![0, 0, 255, 255, 255, 0, 0, 255] };
+        let png = image::png(&p).unwrap();
+        assert_eq!(cover(&format!("data:image/png;base64,{}", glib::base64_encode(&png))).as_ref(), Some(&p));
+        let path = std::env::temp_dir().join(format!("smooth cover {}.png", std::process::id()));
+        std::fs::write(&path, &png).unwrap();
+        assert_eq!(cover(&gio::File::for_path(&path).uri()).as_ref(), Some(&p));
+        assert_eq!(cover(path.to_str().unwrap()).as_ref(), Some(&p));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(cover(&gio::File::for_path(&path).uri()), None);
+        assert_eq!(cover("data:nonsense"), None);
+        // A player can name any file, also one without an end.
+        assert_eq!(cover("file:///dev/zero"), None);
+    }
 }

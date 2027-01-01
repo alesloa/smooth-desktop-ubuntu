@@ -11,9 +11,9 @@ use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
 use smooth_core::{quickadd, Rect};
+use smooth_platform::util::RECT;
 use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::RECT;
 
 /// Where an action was started.
 #[derive(Clone, Copy)]
@@ -91,7 +91,7 @@ impl App {
                 self.expect();
                 self.close(false);
                 if let Some(a) = self.st.app(&id).cloned() {
-                    if matches!(a.remove, Remove::Package(_)) {
+                    if matches!(a.remove, Remove::Entry(_)) {
                         self.say(&tr("Uninstalling {}").replace("{}", &a.name), "");
                     }
                     jobs::uninstall(&self.link, a);
@@ -116,12 +116,12 @@ impl App {
                 pids.dedup();
                 let failed = pids.into_iter().filter(|p| !wins::end_task(*p)).count();
                 if failed > 0 {
-                    self.say(tr("Windows did not allow it"), &self.st.app_name(&id));
+                    self.say(tr("Ubuntu did not allow it"), &self.st.app_name(&id));
                 }
             }
             Act::EndProcess(pid) => {
                 if !wins::end_task(pid) {
-                    self.say(tr("Windows did not allow it"), "");
+                    self.say(tr("Ubuntu did not allow it"), "");
                 }
             }
             Act::Window(h) => {
@@ -213,11 +213,21 @@ impl App {
             }
             Act::NoteOpen(id) => {
                 let note = self.st.notes.iter().find(|n| n.id == id).or(self.st.toast.as_ref().map(|t| &t.note)).cloned();
-                self.dismiss(id);
                 match note {
-                    Some(notify::Note { link: Some(l), .. }) => self.act(Act::Url(l), at),
-                    Some(n) if !n.aumid.is_empty() => self.show(&self.st.sender(&n)),
-                    _ => {}
+                    // Only its sender knows where it leads.
+                    Some(_) if id != 0 => {
+                        self.expect();
+                        self.close(false);
+                        self.to.notes(notify::Cmd::Open(id));
+                        self.forget(id);
+                    }
+                    Some(n) => {
+                        self.dismiss(id);
+                        if !n.aumid.is_empty() {
+                            self.show(&self.st.sender(&n))
+                        }
+                    }
+                    None => {}
                 }
             }
             Act::NoteDismiss(id) => self.dismiss(id),
@@ -325,11 +335,6 @@ impl App {
                 let _ = self.to.power.send(power::Pick::Mode(m));
                 self.dirty |= topic::POWER;
             }
-            Act::Plan(id) => {
-                self.st.plans.iter_mut().for_each(|p| p.active = p.id == id);
-                let _ = self.to.power.send(power::Pick::Plan(id));
-                self.dirty |= topic::POWER;
-            }
 
             Act::Tray(i) => {
                 let again = self.tray_click.take().is_some_and(|(k, t)| k == i && t.elapsed() < tray::double_click_time());
@@ -340,6 +345,7 @@ impl App {
                 self.tray_icon(i, at, if again { tray::Click::Double } else { tray::Click::Left });
             }
             Act::TrayMenu(i) => self.tray_icon(i, at, tray::Click::Right),
+            Act::TrayItem(icon, item) => tray::choose(&icon, item),
 
             Act::Wallpaper(p) => util::thread("set wallpaper", move || {
                 wallpaper::set(&p);
@@ -351,7 +357,7 @@ impl App {
             Act::Url(u) => {
                 self.expect();
                 self.close(false);
-                let shot = u.starts_with("ms-screenclip:");
+                let shot = u == SCREENSHOT;
                 util::thread("open", move || {
                     if shot {
                         // Our own panel should not be in the picture.
@@ -379,7 +385,7 @@ impl App {
             Act::Set(f) => self.set(|c| f(c)),
             Act::Autostart(on) => {
                 if let Err(e) = crate::install::set_autostart(on) {
-                    self.say(tr("That did not work"), &e.message());
+                    self.say(tr("That did not work"), &e.to_string());
                 }
                 self.st.autostart = crate::install::autostart();
                 self.dirty |= topic::VIEW;
@@ -411,17 +417,11 @@ impl App {
                 crate::pick::colour(&self.link);
             }
             Act::Quit => self.quit(),
-            Act::RestartExplorer => util::thread("explorer", || {
-                let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();
-                pids.dedup();
-                for p in pids {
-                    wins::end(p);
-                }
-                // Windows usually starts it again by itself.
-                std::thread::sleep(Duration::from_secs(3));
-                if taskbar::explorer_bars().is_empty() {
-                    util::run("explorer.exe", "", false);
-                }
+            Act::RestartFiles => util::thread("files", || {
+                util::run("nautilus", "--quit", false);
+                std::thread::sleep(Duration::from_secs(1));
+                // Without a window, ready for whoever wants a folder opened.
+                util::run("nautilus", "--gapplication-service", false);
             }),
         }
     }
@@ -486,16 +486,28 @@ impl App {
     fn dismiss(&mut self, id: u32) {
         if id != 0 {
             self.to.notes(notify::Cmd::Remove(id));
-            self.st.notes.retain(|n| n.id != id);
         }
+        self.forget(id);
+    }
+    /// Show it no longer.
+    fn forget(&mut self, id: u32) {
+        self.st.notes.retain(|n| n.id != id);
         if self.st.toast.as_ref().is_some_and(|t| t.note.id == id) {
             self.st.toast = None;
         }
         self.dirty |= topic::NOTES;
     }
-    fn tray_icon(&mut self, i: usize, at: At, c: tray::Click) {
+    pub fn tray_icon(&mut self, i: usize, at: At, c: tray::Click) {
         // Keyboard users can have their pointer on an entirely different monitor.
         if let (Some(t), Some(screen)) = (self.st.tray.get(i).cloned(), self.screen(at.monitor)) {
+            // Programs send their menu instead of drawing it. The answer may take a moment.
+            if tray::shows_menu(&t, c) {
+                let link = self.link.clone();
+                return util::thread("tray menu", move || {
+                    let menu = tray::menu(&t);
+                    link.send(jobs::Msg::TrayMenu(at, t, menu));
+                });
+            }
             let point = |x: f32, y: f32| (screen.m.x + (x * screen.scale).round() as i32, screen.m.y + (y * screen.scale).round() as i32);
             let (x, y) = point(at.x, at.y);
             let ((left, top), (right, bottom)) = (point(at.from.x, at.from.y), point(at.from.right(), at.from.bottom()));
@@ -591,7 +603,7 @@ impl App {
                 }
             }
             Field::Limits => {
-                // Explorer copies paths in quotes.
+                // Some programs copy paths in quotes.
                 let from = text.trim().trim_matches('"').to_string();
                 if from.starts_with("http://") {
                     self.say(tr("Only addresses that start with https:// work"), "");

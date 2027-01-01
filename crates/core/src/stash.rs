@@ -151,35 +151,17 @@ impl StashItem {
 
 /// Is this file a picture, by its name?
 pub fn is_picture(path: &str) -> bool {
-    let end = path.rsplit(['\\', '/']).next().and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase());
+    let end = path.rsplit('/').next().and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase());
     matches!(end.as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "avif" | "ico"))
 }
 
-/// Did a picture on the clipboard come from a program that takes screenshots? Windows does some of it
-/// through helpers; for those `keys` counts, the seconds since the keys for a screenshot were pressed.
+/// Did a picture on the clipboard come from a program that takes screenshots? GNOME Shell takes most of them itself,
+/// and puts no other pictures there. Where nobody knows who it was, `keys` counts, the seconds since the keys for a
+/// screenshot were pressed.
 pub fn is_shot(program: &str, keys: Option<u64>) -> bool {
-    let p = program.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
-    let p = p.strip_suffix(".exe").unwrap_or(&p);
-    const TAKERS: [&str; 16] = [
-        "snippingtool",
-        "screenclippinghost",
-        "screensketch",
-        "sharex",
-        "greenshot",
-        "lightshot",
-        "flameshot",
-        "picpick",
-        "snagit",
-        "snipaste",
-        "pixpin",
-        "ksnip",
-        "gyazo",
-        "monosnap",
-        "fscapture",
-        "winsnap",
-    ];
-    const HELPERS: [&str; 7] = ["", "explorer", "csrss", "svchost", "dllhost", "shellexperiencehost", "applicationframehost"];
-    TAKERS.iter().any(|t| p.starts_with(t)) || HELPERS.contains(&p) && keys.is_some_and(|s| s <= 60)
+    let p = program.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    const TAKERS: [&str; 8] = ["gnome-shell", "gnome-screenshot", "flameshot", "ksnip", "spectacle", "swappy", "screengrab", "xfce4-screenshooter"];
+    TAKERS.iter().any(|t| p.starts_with(t)) || p.is_empty() && keys.is_some_and(|s| s <= 60)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -353,7 +335,7 @@ mod tests {
         s.push(text("Zażółć gęślą jaźń"), 1, None);
         s.push(image(1), 2, Some(SHOT));
         s.push(image(2), 3, Some(Picture { shot: false, ..SHOT }));
-        s.push(StashKind::Files(vec![r"C:\Trip\Beach.JPG".into(), r"C:\Trip\plan.pdf".into()]), 4, None);
+        s.push(StashKind::Files(vec!["/home/a/Trip/Beach.JPG".into(), "/home/a/Trip/plan.pdf".into()]), 4, None);
         s.push(text("https://example.com/plan"), 5, None);
         s.items[4].pinned = true;
         let all: Vec<u64> = s.find("", Sort::All);
@@ -375,19 +357,18 @@ mod tests {
         assert!(of(text("#7aa2f7")).color().is_some() && of(text("#7aa2f")).color().is_none() && of(text("#general")).color().is_none());
         assert_eq!(of(text("  one\r\n\ttwo  ")).line(), "one two");
         assert_eq!(of(StashKind::Files(vec!["a.txt".into(), "b.png".into()])).face(), Some("b.png"));
-        assert!(is_picture(r"C:\a.b\c.PnG") && !is_picture(r"C:\a.png\c") && !is_picture("png"));
+        assert!(is_picture("/a.b/c.PnG") && !is_picture("/a.png/c") && !is_picture("png"));
     }
     #[test]
     fn screenshots() {
         for (program, keys, is) in [
-            (r"C:\Program Files\WindowsApps\Microsoft.ScreenSketch\SnippingTool\SnippingTool.exe", None, true),
-            ("ShareX.exe", None, true),
-            (r"C:\Windows\explorer.exe", Some(3), true),
+            ("/usr/bin/gnome-shell", None, true),
+            ("/snap/flameshot/290/usr/bin/flameshot", None, true),
             ("", Some(60), true),
             ("", Some(61), false),
             ("", None, false),
             // Someone pressed the keys, gave up, and copied a picture from a page.
-            ("msedge.exe", Some(5), false),
+            ("/usr/lib/firefox/firefox", Some(5), false),
         ] {
             assert_eq!(is_shot(program, keys), is, "{program}");
         }

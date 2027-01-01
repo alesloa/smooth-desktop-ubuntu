@@ -3,6 +3,7 @@
 use crate::state::{Field, State, What};
 use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
+use smooth_compose::comp::*;
 use smooth_compose::glass::{fade, go, scale, zoom};
 use smooth_compose::parts::{glide, soft_edges, Caret, Frame, Lens, Marquee, Wave};
 use smooth_compose::play;
@@ -14,9 +15,6 @@ use smooth_motion::{Motion, Spring};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use windows::core::*;
-use windows::UI::Composition::*;
-use windows_numerics::{Vector2, Vector3};
 
 /// What painting needs to know.
 pub struct Cx<'a> {

@@ -1,18 +1,26 @@
 //! Right-click menus.
+use crate::layout;
 use crate::search;
 use crate::state::*;
 use crate::ui::*;
-use smooth_compose::painter::Shared;
+use smooth_compose::painter::{Bitmap, Shared};
 use smooth_core::i18n::tr;
-use smooth_core::rect;
 use smooth_core::removal::{self, Remove};
 use smooth_core::stash::StashKind;
+use smooth_core::{rect, Rect};
+use smooth_platform::image::Pixels;
+use smooth_platform::tray::{Mark, MenuItem};
+use std::sync::Arc;
 
 struct Item {
     glyph: char,
     label: String,
     act: Act,
     bad: bool,
+    /// There, but not to be chosen now.
+    off: bool,
+    /// Instead of the glyph.
+    picture: Option<Arc<Pixels>>,
 }
 const ROW: f32 = 34.0;
 const GAP: f32 = 9.0;
@@ -30,8 +38,8 @@ pub fn question(st: &State, id: &str) -> String {
     tr("Uninstall {}?").replace("{}", &name)
 }
 fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
-    let i = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: false });
-    let bad = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: true });
+    let i = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: false, off: false, picture: None });
+    let bad = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: true, off: false, picture: None });
     match m {
         Menu::App(id) => {
             let t = st.tasks.iter().find(|t| t.id == *id);
@@ -44,7 +52,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             } else if !open {
                 v.push(i(g::WINDOW, tr("Open"), Act::Launch(id.clone())));
             }
-            if !game {
+            if search::can_be_admin(st, id) {
                 v.push(i(g::SHIELD, tr("Run as administrator"), Act::Admin(id.clone())));
             }
             v.extend(search::place(st, id).map(|(glyph, label, act)| i(glyph, label, act)));
@@ -59,10 +67,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             if open {
                 v.push(None);
                 v.push(i(g::CLOSE, if windows > 1 { tr("Close all windows") } else { tr("Close") }, Act::CloseApp(id.clone())));
-                // Explorer is also the desktop.
-                if !id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER) {
-                    v.push(bad(g::STOP, tr("End task"), Act::EndTask(id.clone())));
-                }
+                v.push(bad(g::STOP, tr("End task"), Act::EndTask(id.clone())));
             }
             v
         }
@@ -80,7 +85,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
         }
         Menu::Uninstall(id) => {
             // The question comes first, right under the pointer, so a second click hits nothing.
-            let first = Item { glyph: QUESTION, label: question(st, id), act: Act::None, bad: false };
+            let first = Item { glyph: QUESTION, label: question(st, id), act: Act::None, bad: false, off: false, picture: None };
             vec![Some(first), None, bad(g::DELETE, tr("Uninstall"), Act::Uninstall(id.clone())), i(g::CLOSE, tr("Cancel"), Act::None)]
         }
         Menu::File(path) => {
@@ -91,15 +96,9 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             if st.update.newer().is_some() {
                 v = vec![i(g::DOWNLOAD, tr("Update Smooth"), Act::Open(What::Update)), None];
             }
-            v.extend([
-                i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))),
-                i(g::APPS, tr("What is on the bar"), Act::Open(What::Settings(Page::Bar))),
-                None,
-                i(g::SPEED, tr("Task Manager"), Act::Url("taskmgr.exe".into())),
-                i(g::RESTART, tr("Restart Explorer"), Act::RestartExplorer),
-                None,
-                i(g::CLOSE, tr("Quit"), Act::Quit),
-            ]);
+            v.extend([i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))), i(g::APPS, tr("What is on the bar"), Act::Open(What::Settings(Page::Bar))), None]);
+            v.extend(search::installed(st, &search::MONITORS).map(|id| i(g::SPEED, tr("System Monitor"), Act::Launch(id))));
+            v.extend([i(g::RESTART, tr("Restart Files"), Act::RestartFiles), None, i(g::CLOSE, tr("Quit"), Act::Quit)]);
             v
         }
         Menu::Language => {
@@ -128,6 +127,21 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 rows.push(bad(g::STOP, tr("End task"), Act::EndProcess(*pid)));
             }
             rows
+        }
+        Menu::TrayItems(icon, all) => {
+            let row = |m: &MenuItem| {
+                let act = match &m.submenu {
+                    Some(v) => Act::Open(What::Menu(Menu::TrayItems(icon.clone(), v.clone()))),
+                    None => Act::TrayItem(icon.clone(), m.id),
+                };
+                let glyph = match m.mark {
+                    Mark::Check(true) | Mark::Radio(true) => g::CHECK,
+                    _ if m.submenu.is_some() => g::RIGHT,
+                    _ => NONE,
+                };
+                Item { glyph, label: m.label.clone(), act, bad: false, off: !m.enabled, picture: m.image.clone().filter(|_| glyph == NONE) }
+            };
+            all.iter().map(|m| (!m.separator).then(|| row(m))).collect()
         }
         Menu::Stash(id) => {
             let Some(x) = st.stash.items.iter().find(|i| i.id == *id) else { return vec![] };
@@ -163,13 +177,32 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> (f32, f32) {
     let v = items(st, ctx.monitor, m);
     let w = v.iter().flatten().map(|i| sh.measure(&i.label, 13.0, if i.glyph == QUESTION { 600 } else { 400 }, None).0 - if i.glyph == QUESTION { 28.0 } else { 0.0 });
     let w = w.fold(120.0, f32::max).min(320.0);
-    (w.ceil() + 68.0, v.iter().map(|i| if i.is_some() { ROW } else { GAP }).sum::<f32>() + 14.0)
+    // Next to the bar there is this much room, and nowhere more.
+    let room = ctx.h - layout::STRIP - 4.0 - layout::MARGIN;
+    (w.ceil() + 68.0, (height(&v) + 14.0).min(room))
+}
+fn height(v: &[Option<Item>]) -> f32 {
+    v.iter().map(|i| if i.is_some() { ROW } else { GAP }).sum()
 }
 
 pub fn draw(ui: &mut Ui, m: &Menu) {
+    let v = items(ui.st, ui.ctx.monitor, m);
+    let (a, all) = (ui.p.area().inset(7.0, 7.0), height(&v));
+    if all > a.h + 0.5 {
+        // What a program puts into the menu of its icon may be longer than the screen is tall.
+        ui.out.body = Some((a, all));
+    } else {
+        rows(ui, v, a);
+    }
+}
+pub fn body(ui: &mut Ui, m: &Menu) {
+    let v = items(ui.st, ui.ctx.monitor, m);
+    let a = rect(0.0, 0.0, ui.p.area().w, height(&v));
+    rows(ui, v, a);
+}
+fn rows(ui: &mut Ui, v: Vec<Option<Item>>, mut a: Rect) {
     let c = ui.c;
-    let mut a = ui.p.area().inset(7.0, 7.0);
-    for i in items(ui.st, ui.ctx.monitor, m) {
+    for i in v {
         let Some(i) = i else {
             let r = a.cut_top(GAP);
             ui.p.fill(rect(r.x + 8.0, r.cy() - 0.5, r.w - 16.0, 1.0), 0.0, c.line);
@@ -180,14 +213,48 @@ pub fn draw(ui: &mut Ui, m: &Menu) {
             ui.text(&i.label, r.inset(11.0, 0.0), 13.0, 600, c.text);
             continue;
         }
-        ui.spot(r, &i.label, 11.0, i.act);
+        if !i.off {
+            ui.spot(r, &i.label, 11.0, i.act);
+        }
         let mut q = r.inset(11.0, 0.0);
-        let col = if i.bad { c.bad } else { c.text };
+        let col = if i.bad {
+            c.bad
+        } else if i.off {
+            c.dim
+        } else {
+            c.text
+        };
         let place = q.cut_left(16.0);
         if i.glyph != NONE {
             ui.p.icon(i.glyph, place, 14.0, if i.bad { c.bad } else { c.dim });
         }
+        if let Some(p) = &i.picture {
+            ui.p.image_fit(&Bitmap::new(p.w, p.h, p.bgra.clone()), place.center(16.0, 16.0), 1.0);
+        }
         q.cut_left(12.0);
         ui.text(&i.label, q, 13.0, 400, col);
     }
+}
+
+#[test]
+fn the_menu_of_a_tray_icon() {
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+    let st = State::new(Default::default(), look);
+    let line = |id, label: &str| MenuItem { id, label: label.into(), enabled: true, ..Default::default() };
+    let all = vec![
+        line(1, "Open"),
+        MenuItem { separator: true, ..Default::default() },
+        MenuItem { mark: Mark::Check(true), enabled: false, ..line(2, "Sound") },
+        MenuItem { submenu: Some(vec![line(4, "Away")]), ..line(3, "Status") },
+    ];
+    let rows = items(&st, 1, &Menu::TrayItems(Default::default(), all));
+    let seen: Vec<_> = rows.iter().map(|r| r.as_ref().map(|r| (r.glyph, r.label.as_str(), r.off))).collect();
+    assert_eq!(seen, [Some((NONE, "Open", false)), None, Some((g::CHECK, "Sound", true)), Some((g::RIGHT, "Status", false))]);
+    assert!(matches!(rows[0], Some(Item { act: Act::TrayItem(_, 1), .. })));
+    assert!(matches!(&rows[3], Some(Item { act: Act::Open(What::Menu(Menu::TrayItems(_, v))), .. }) if v[0].id == 4));
+
+    // More than fits above the bar of a small screen.
+    let ctx = Ctx { apps: 0, monitor: 1, w: 1280.0, h: 720.0 };
+    let long = Menu::TrayItems(Default::default(), (0..60).map(|n| line(n, "Server")).collect());
+    assert_eq!(size(&st, &smooth_compose::Gfx::fonts().unwrap(), ctx, &long).1, 720.0 - layout::STRIP - 4.0 - layout::MARGIN);
 }

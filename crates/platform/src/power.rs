@@ -1,16 +1,15 @@
-//! Battery, power modes and plans, screen brightness.
-use crate::Post;
-use std::sync::atomic::{AtomicBool, Ordering};
+//! Battery, power modes, screen brightness.
+use crate::bus::{self, prop, At, Props};
+use crate::{bridge, Post};
+use gio::{BusType, DBusConnection};
+use serde_json::{json, Value};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::OnceLock;
-use windows::core::*;
-use windows::Win32::Devices::Display::*;
-use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::HMONITOR;
-use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::LibraryLoader::*;
-use windows::Win32::System::Power::*;
-use windows::Win32::System::IO::DeviceIoControl;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Battery {
@@ -20,16 +19,46 @@ pub struct Battery {
     pub saver: bool,
     pub minutes: Option<u32>,
 }
+const UPOWER: &str = "org.freedesktop.UPower";
+const DEVICE: &str = "org.freedesktop.UPower.Device";
+/// Numbers of UPower: what a battery is doing.
+const CHARGING: u32 = 1;
+const DISCHARGING: u32 = 2;
+
+/// All batteries as one, as UPower adds them up for the top bar. The interface asks for it, and UPower can be busy, as
+/// after sleep. Then what it said last still counts.
 pub fn battery() -> Option<Battery> {
-    let mut s = SYSTEM_POWER_STATUS::default();
-    unsafe { GetSystemPowerStatus(&mut s).ok()? };
-    // 128: no battery; 255: unknown.
-    (s.BatteryFlag & 128 == 0 && s.BatteryFlag != 255 && s.BatteryLifePercent <= 100).then_some(Battery {
-        percent: s.BatteryLifePercent,
-        charging: s.BatteryFlag & 8 != 0,
-        plugged: s.ACLineStatus == 1,
-        saver: s.SystemStatusFlag == 1,
-        minutes: (s.BatteryLifeTime != u32::MAX).then_some(s.BatteryLifeTime / 60),
+    static LAST: Mutex<Option<Battery>> = Mutex::new(None);
+    latest(&bus::get(BusType::System)?, &mut LAST.lock().unwrap_or_else(PoisonError::into_inner))
+}
+fn latest(bus: &DBusConnection, last: &mut Option<Battery>) -> Option<Battery> {
+    if let Ok(now) = look(bus) {
+        *last = now;
+    }
+    *last
+}
+fn look(bus: &DBusConnection) -> Result<Option<Battery>, glib::Error> {
+    let Some(all) = At { bus, name: UPOWER, path: "/org/freedesktop/UPower/devices/DisplayDevice" }.props_soon(DEVICE)? else { return Ok(None) };
+    if prop(&all, "IsPresent") != Some(true) {
+        return Ok(None);
+    }
+    let lines = At { bus, name: UPOWER, path: "/org/freedesktop/UPower" }.props_soon(UPOWER)?;
+    let profile = At { bus, name: PROFILES, path: PROFILES_PATH }.props_soon(PROFILES)?.and_then(|p| prop::<String>(&p, "ActiveProfile"));
+    Ok(battery_of(&all, || prop(&lines?, "OnBattery"), || profile.is_some_and(|p| mode_of(&p) == Some(Mode::Efficiency))))
+}
+fn battery_of(p: &Props, on_battery: impl FnOnce() -> Option<bool>, saver: impl FnOnce() -> bool) -> Option<Battery> {
+    if prop(p, "IsPresent") != Some(true) {
+        return None;
+    }
+    let state = prop::<u32>(p, "State")?;
+    // 0: it has just been unplugged, and nobody knows yet.
+    let left = prop::<i64>(p, "TimeToEmpty").filter(|s| *s > 0 && state == DISCHARGING);
+    Some(Battery {
+        percent: prop::<f64>(p, "Percentage")?.round().clamp(0.0, 100.0) as u8,
+        charging: state == CHARGING,
+        plugged: !on_battery()?,
+        saver: saver(),
+        minutes: left.map(|s| (s / 60) as u32),
     })
 }
 
@@ -39,81 +68,41 @@ pub enum Mode {
     Balanced,
     Performance,
 }
-const EFFICIENCY: GUID = GUID::from_u128(0x961cc777_2547_4f9d_8174_7d86181b8a7a);
-const BETTER: GUID = GUID::from_u128(0x3af9b8d9_7c97_431d_ad78_34a8bfea439f);
-const BEST: GUID = GUID::from_u128(0xded574b5_45a0_4f42_8737_46345c09c238);
+const PROFILES: &str = "org.freedesktop.UPower.PowerProfiles";
+const PROFILES_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
 
-fn powrprof(name: PCSTR) -> Option<unsafe extern "system" fn() -> isize> {
-    static DLL: OnceLock<Option<isize>> = OnceLock::new();
-    let h = (*DLL.get_or_init(|| unsafe { LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok().map(|h| h.0 as isize) }))?;
-    unsafe { GetProcAddress(HMODULE(h as _), name) }
+fn mode_of(profile: &str) -> Option<Mode> {
+    Some(match profile {
+        "power-saver" => Mode::Efficiency,
+        "balanced" => Mode::Balanced,
+        "performance" => Mode::Performance,
+        _ => return None,
+    })
 }
-/// The slider in Windows' power settings. `None` when the current plan has no modes.
+/// The power mode in the settings of GNOME. `None` when nothing here can change it.
 pub fn mode() -> Option<Mode> {
-    unsafe {
-        let f: unsafe extern "system" fn(*mut GUID) -> u32 = std::mem::transmute(powrprof(s!("PowerGetEffectiveOverlayScheme"))?);
-        let mut g = GUID::zeroed();
-        (f(&mut g) == 0).then_some(match g {
-            EFFICIENCY => Mode::Efficiency,
-            BEST | BETTER => Mode::Performance,
-            _ => Mode::Balanced,
-        })
-    }
+    let bus = bus::get(BusType::System)?;
+    let p = At { bus: &bus, name: PROFILES, path: PROFILES_PATH }.props(PROFILES)?;
+    mode_of(&prop::<String>(&p, "ActiveProfile")?)
 }
 fn set_mode(m: Mode) {
-    unsafe {
-        let Some(f) = powrprof(s!("PowerSetActiveOverlayScheme")) else { return };
-        let f: unsafe extern "system" fn(*const GUID) -> u32 = std::mem::transmute(f);
-        f(&match m {
-            Mode::Efficiency => EFFICIENCY,
-            Mode::Balanced => GUID::zeroed(),
-            Mode::Performance => BEST,
-        });
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Plan {
-    pub id: u128,
-    pub name: String,
-    pub active: bool,
-}
-pub fn plans() -> Vec<Plan> {
-    unsafe {
-        let mut p = std::ptr::null_mut();
-        let active = if PowerGetActiveScheme(None, &mut p).is_ok() && !p.is_null() {
-            let g = *p;
-            let _ = LocalFree(Some(HLOCAL(p as _)));
-            g
-        } else {
-            GUID::zeroed()
-        };
-        let mut out = vec![];
-        for i in 0.. {
-            let (mut g, mut n) = (GUID::zeroed(), 16u32);
-            if PowerEnumerate(None, None, None, ACCESS_SCHEME, i, Some(&mut g as *mut _ as _), &mut n).is_err() {
-                break;
-            }
-            let (mut b, mut n) = ([0u16; 256], 512u32);
-            if PowerReadFriendlyName(None, Some(&g), None, None, Some(b.as_mut_ptr() as _), &mut n).is_ok() {
-                out.push(Plan { id: g.to_u128(), name: crate::util::text(&b), active: g == active });
-            }
-        }
-        out
-    }
-}
-fn set_plan(id: u128) {
-    let _ = unsafe { PowerSetActiveScheme(None, Some(&GUID::from_u128(id))) };
+    let Some(bus) = bus::get(BusType::System) else { return };
+    let profile = match m {
+        Mode::Efficiency => "power-saver",
+        Mode::Balanced => "balanced",
+        Mode::Performance => "performance",
+    };
+    // Refused on a computer that has no such mode; what is asked next tells which one is on.
+    let _ = At { bus: &bus, name: PROFILES, path: PROFILES_PATH }.set(PROFILES, "ActiveProfile", profile);
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum Pick {
     Refresh,
     Mode(Mode),
-    Plan(u128),
 }
-/// Sets and tells the mode and the plans away from the interface: Windows takes a third of a second to say which mode is on.
-pub fn schemes(post: Post<(Option<Mode>, Vec<Plan>)>) -> Sender<Pick> {
+/// Sets and tells the mode away from the interface, which must not wait for a service.
+pub fn schemes(post: Post<Option<Mode>>) -> Sender<Pick> {
     let (tx, rx) = channel::<Pick>();
     crate::util::thread("schemes", move || {
         let mut next = rx.recv().ok();
@@ -122,10 +111,9 @@ pub fn schemes(post: Post<(Option<Mode>, Vec<Plan>)>) -> Sender<Pick> {
                 match p {
                     Pick::Refresh => {}
                     Pick::Mode(m) => set_mode(m),
-                    Pick::Plan(id) => set_plan(id),
                 }
             }
-            let now = (mode(), plans());
+            let now = mode();
             // What was picked meanwhile makes this answer an old one.
             next = rx.try_recv().ok();
             if next.is_none() {
@@ -149,220 +137,104 @@ pub enum Cmd {
     Set(isize, f32),
 }
 
-const QUERY: u32 = 0x23_0498;
-const SET: u32 = 0x23_049C;
-fn ac_plugged() -> Option<bool> {
-    let mut s = SYSTEM_POWER_STATUS::default();
-    unsafe { GetSystemPowerStatus(&mut s).ok()? };
-    match s.ACLineStatus {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
-    }
+/// A screen as the extension tells it.
+#[derive(Debug, PartialEq)]
+struct Place {
+    monitor: isize,
+    /// How bright GNOME has made it. It can do that with the panel of a laptop and with whatever shows HDR.
+    level: Option<f32>,
+    /// What it is plugged into; more than one when it is duplicated.
+    cables: Vec<String>,
 }
-fn panel_level(b: [u8; 3], plugged: Option<bool>) -> f32 {
-    let raw = match b[0] {
-        1 => b[1],
-        2 => b[2],
-        _ => {
-            if plugged == Some(false) {
-                b[2]
-            } else {
-                b[1]
-            }
-        }
+fn places(v: &Value) -> Vec<Place> {
+    let one = |p: &Value| {
+        let cables = p["cables"].as_array()?.iter().filter_map(|c| Some(c.as_str()?.to_string())).collect();
+        Some(Place { monitor: p["id"].as_i64()? as isize, level: p["level"].as_f64().map(|l| l as f32), cables })
     };
-    raw.min(100) as f32 / 100.0
+    v.as_array().into_iter().flatten().filter_map(one).collect()
 }
-/// The laptop's own panel.
-fn panel(set: Option<f32>) -> Option<f32> {
-    unsafe {
-        let h = CreateFileW(w!(r"\\.\LCD"), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None).ok()?;
-        let mut n = 0u32;
-        let r = if let Some(v) = set {
-            let v = v.clamp(0.0, 1.0);
-            let p = (v * 100.0).round() as u8;
-            let b = [3u8, p, p];
-            DeviceIoControl(h, SET, Some(b.as_ptr() as _), 3, None, 0, Some(&mut n), None).ok().map(|_| v)
-        } else {
-            let mut b = [0u8; 3];
-            DeviceIoControl(h, QUERY, None, 0, Some(b.as_mut_ptr() as _), 3, Some(&mut n), None).ok().filter(|_| n == 3).map(|_| panel_level(b, ac_plugged()))
-        };
-        let _ = CloseHandle(h);
+
+/// The language of monitors on a cable, DDC/CI: whom to talk to, who is talking, and the number of the brightness.
+const MONITOR: libc::c_ulong = 0x37;
+const US: u8 = 0x51;
+const BRIGHTNESS: u8 = 0x10;
+/// `ioctl` for the address that reading and writing are about.
+const I2C_SLAVE: libc::c_ulong = 0x0703;
+/// How long a monitor may think after it was told something.
+const THINKING: Duration = Duration::from_millis(50);
+
+fn sum(start: u8, b: &[u8]) -> u8 {
+    b.iter().fold(start, |a, x| a ^ x)
+}
+/// A message to the monitor. Its address goes over the wire as well and so counts for the sum.
+fn message(body: &[u8]) -> Vec<u8> {
+    let mut m = vec![US, 0x80 | body.len() as u8];
+    m.extend_from_slice(body);
+    m.push(sum((MONITOR as u8) << 1, &m));
+    m
+}
+/// The brightness and the most there is, from the answer to a question about it.
+fn answer(b: &[u8; 11]) -> Option<(u16, u16)> {
+    let [from, len, op, wrong, code, _, max_hi, max_lo, now_hi, now_lo, check] = *b;
+    let ours = from == (MONITOR as u8) << 1 && len == 0x88 && op == 2 && wrong == 0 && code == BRIGHTNESS && check == sum(0x50, &b[..10]);
+    let max = u16::from_be_bytes([max_hi, max_lo]);
+    (ours && max > 0).then(|| (u16::from_be_bytes([now_hi, now_lo]).min(max), max))
+}
+/// Ask, and set if asked to, over a wire that takes a message or gives an answer.
+fn talk(wire: &mut (impl Read + Write), set: Option<f32>) -> Option<f32> {
+    let say = |wire: &mut dyn Write, body: &[u8]| {
+        let r = wire.write_all(&message(body));
+        std::thread::sleep(THINKING);
         r
-    }
+    };
+    // Now and then one of them misses a message.
+    let (now, max) = (0..3).find_map(|_| {
+        say(wire, &[1, BRIGHTNESS]).ok()?;
+        let mut b = [0u8; 11];
+        wire.read_exact(&mut b).ok()?;
+        answer(&b)
+    })?;
+    let Some(v) = set else { return Some(now as f32 / max as f32) };
+    let [hi, lo] = ((max as f32 * v).round() as u16).to_be_bytes();
+    say(wire, &[3, BRIGHTNESS, hi, lo]).ok().map(|_| v)
 }
-/// A monitor on a cable, through DDC/CI. Each call takes tens of milliseconds.
-fn external(m: isize, set: Option<f32>) -> Option<f32> {
-    unsafe {
-        let m = HMONITOR(m as _);
-        let mut n = 0;
-        GetNumberOfPhysicalMonitorsFromHMONITOR(m, &mut n).ok()?;
-        let mut v = vec![PHYSICAL_MONITOR::default(); n as usize];
-        GetPhysicalMonitorsFromHMONITOR(m, &mut v).ok()?;
-        let mut out = None;
-        for p in &v {
-            let h = p.hPhysicalMonitor;
-            let (mut lo, mut now, mut hi) = (0, 0, 0);
-            if GetMonitorBrightness(h, &mut lo, &mut now, &mut hi) != 0 && hi > lo {
-                out = Some((now.saturating_sub(lo)) as f32 / (hi - lo) as f32);
-                if let Some(x) = set {
-                    SetMonitorBrightness(h, lo + ((hi - lo) as f32 * x).round() as u32);
-                    out = set;
-                }
-            }
-        }
-        let _ = DestroyPhysicalMonitors(&v);
-        out
-    }
+/// The wires that may lead to a monitor: the one inside DisplayPort first, then the one beside the picture.
+fn wires(drm: &Path, connector: &str) -> Vec<PathBuf> {
+    // Mutter leaves out the letter of the usual kind of HDMI.
+    let kernel = connector.strip_prefix("HDMI-").filter(|n| n.parse::<u32>().is_ok()).map_or(connector.to_string(), |n| format!("HDMI-A-{n}"));
+    let names = |dir: &Path| -> Vec<String> { std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect() };
+    let Some(card) = names(drm).into_iter().find(|n| n.starts_with("card") && n.split_once('-').is_some_and(|(_, c)| c == kernel)) else { return vec![] };
+    let card = drm.join(card);
+    let beside = std::fs::read_link(card.join("ddc")).ok().and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()));
+    names(&card).into_iter().chain(beside).filter(|n| n.starts_with("i2c-")).map(|n| Path::new("/dev").join(n)).collect()
 }
-
-/// Is a screen wired into the computer itself, going by how Windows says it is connected?
-fn built_in(t: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> bool {
-    [DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED].contains(&t)
-}
-/// The names (`\\.\DISPLAY1`) of the screens in use that are built in. `None` when Windows does not say.
-fn built_in_names() -> Option<Vec<String>> {
-    unsafe {
-        let (mut np, mut nm) = (0, 0);
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).ok().ok()?;
-        let (mut paths, mut modes) = (vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize], vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize]);
-        QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None).ok().ok()?;
-        paths.truncate(np as usize);
-        let mut out = vec![];
-        for p in paths.iter().filter(|p| built_in(p.targetInfo.outputTechnology)) {
-            let mut n = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-            n.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-            n.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
-            n.header.adapterId = p.sourceInfo.adapterId;
-            n.header.id = p.sourceInfo.id;
-            if DisplayConfigGetDeviceInfo(&mut n.header) == 0 {
-                out.push(crate::util::text(&n.viewGdiDeviceName));
-            }
-        }
-        Some(out)
-    }
-}
-/// The monitor that is the laptop's own panel. It need not be the main one: with a big screen on the desk it seldom is.
-fn own_panel(all: &[crate::util::Monitor], names: Option<&[String]>) -> Option<isize> {
-    match names {
-        Some(n) => all.iter().find(|m| n.contains(&m.name)).map(|m| m.id),
-        None => all.iter().find(|m| m.primary || all.len() == 1).map(|m| m.id),
-    }
-}
-
-/// Windows counts the brightness of ordinary content on an HDR screen in thousandths of 80 nits.
-/// Its own slider has a hundred steps, from 80 to 480 nits.
-const DIMMEST: u32 = 1000;
-const STEP: u32 = 50;
-fn level_of(white: u32) -> f32 {
-    (white.saturating_sub(DIMMEST) as f32 / STEP as f32 / 100.0).min(1.0)
-}
-fn white_of(level: f32) -> u32 {
-    DIMMEST + STEP * (level.clamp(0.0, 1.0) * 100.0).round() as u32
-}
-
-/// `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2`, which tells HDR from a wide range of colours.
-#[repr(C)]
-struct ColorInfo {
-    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    flags: u32,
-    encoding: u32,
-    bits: u32,
-    mode: u32,
-}
-#[repr(C)]
-struct SetWhite {
-    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    white: u32,
-    last: u8,
-}
-const COLOR_INFO: i32 = 15;
-const HDR: u32 = 2;
-/// Not documented, though Twinkle Tray uses it too. So the answer is always checked.
-const SET_WHITE: i32 = 0xFFFF_FFEE_u32 as i32;
-static REFUSED: AtomicBool = AtomicBool::new(false);
-
-fn header<T>(kind: i32, t: &DISPLAYCONFIG_PATH_TARGET_INFO) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
-    DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(kind), size: size_of::<T>() as u32, adapterId: t.adapterId, id: t.id }
-}
-/// Whether a target shows HDR right now. Versions of Windows without the newer question only know "advanced colour".
-fn shows_hdr(t: &DISPLAYCONFIG_PATH_TARGET_INFO) -> bool {
-    unsafe {
-        let mut c = ColorInfo { header: header::<ColorInfo>(COLOR_INFO, t), flags: 0, encoding: 0, bits: 0, mode: 0 };
-        if DisplayConfigGetDeviceInfo(&mut c.header) == 0 {
-            return c.mode == HDR;
-        }
-        let kind = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO.0;
-        let mut c = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO { header: header::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(kind, t), ..Default::default() };
-        DisplayConfigGetDeviceInfo(&mut c.header) == 0 && c.Anonymous.value & 2 != 0
-    }
-}
-/// The targets behind a screen on a cable that shows HDR; more than one when it is duplicated.
-fn hdr_targets(m: isize) -> Vec<DISPLAYCONFIG_PATH_TARGET_INFO> {
-    let Some(screen) = crate::util::monitors().into_iter().find(|s| s.id == m) else { return vec![] };
-    unsafe {
-        let (mut n, mut k) = (0, 0);
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n, &mut k) != ERROR_SUCCESS {
-            return vec![];
-        }
-        let (mut paths, mut modes) = (vec![DISPLAYCONFIG_PATH_INFO::default(); n as usize], vec![DISPLAYCONFIG_MODE_INFO::default(); k as usize]);
-        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut n, paths.as_mut_ptr(), &mut k, modes.as_mut_ptr(), None) != ERROR_SUCCESS {
-            return vec![];
-        }
-        paths.truncate(n as usize);
-        let here = |p: &DISPLAYCONFIG_PATH_INFO| {
-            let header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                adapterId: p.sourceInfo.adapterId,
-                id: p.sourceInfo.id,
-            };
-            let mut s = DISPLAYCONFIG_SOURCE_DEVICE_NAME { header, ..Default::default() };
-            DisplayConfigGetDeviceInfo(&mut s.header) == 0 && crate::util::text(&s.viewGdiDeviceName) == screen.name
-        };
-        // The panel of a laptop keeps its own brightness, with HDR too.
-        paths.iter().filter(|p| here(p)).map(|p| p.targetInfo).filter(|t| !built_in(t.outputTechnology) && shows_hdr(t)).collect()
-    }
-}
-/// A screen that shows HDR. Some of them take a brightness over the cable and then do nothing with it, so
-/// this is the one Windows has for ordinary content, as in Settings → Display → HDR.
-fn hdr(m: isize, set: Option<f32>) -> Option<f32> {
-    if REFUSED.load(Ordering::Relaxed) {
-        return None;
-    }
+/// A monitor on a cable, through DDC/CI. Each call takes a tenth of a second. Without the right to use the wires,
+/// which Linux does not give by itself, there is nothing to set.
+fn external(cables: &[String], set: Option<f32>) -> Option<f32> {
     let mut out = None;
-    for t in hdr_targets(m) {
-        unsafe {
-            if let Some(v) = set {
-                let s = SetWhite { header: header::<SetWhite>(SET_WHITE, &t), white: white_of(v), last: 1 };
-                if DisplayConfigSetDeviceInfo(&s.header) != 0 {
-                    REFUSED.store(true, Ordering::Relaxed);
-                    return None;
-                }
-                out = set;
-            } else {
-                let kind = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL.0;
-                let mut w = DISPLAYCONFIG_SDR_WHITE_LEVEL { header: header::<DISPLAYCONFIG_SDR_WHITE_LEVEL>(kind, &t), ..Default::default() };
-                if DisplayConfigGetDeviceInfo(&mut w.header) == 0 {
-                    out = Some(level_of(w.SDRWhiteLevel));
-                }
-            }
-        }
+    for c in cables {
+        let level = wires(Path::new("/sys/class/drm"), c).iter().find_map(|w| {
+            let mut f = File::options().read(true).write(true).open(w).ok()?;
+            let there = unsafe { libc::ioctl(f.as_raw_fd(), I2C_SLAVE, MONITOR) } == 0;
+            there.then(|| talk(&mut f, set)).flatten()
+        });
+        out = level.or(out);
     }
     out
 }
 
-/// The laptop panel is asked as such first; everything else only by way of its own cable, never by way of the panel.
-fn level(m: isize, own: Option<isize>, set: Option<f32>) -> Option<f32> {
-    (own == Some(m)).then(|| panel(set)).flatten().or_else(|| hdr(m, set)).or_else(|| external(m, set))
+/// GNOME is asked first; everything else only by way of its own cable.
+fn level(p: &Place, set: Option<f32>) -> Option<f32> {
+    let own = match (p.level, set) {
+        (Some(_), Some(v)) => bridge::call("light.set", json!({ "id": p.monitor, "level": v })).is_ok_and(|r| r == true).then_some(v),
+        (own, _) => own,
+    };
+    own.or_else(|| external(&p.cables, set))
 }
 
 pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
     let (tx, rx) = channel::<Cmd>();
     crate::util::thread("brightness", move || {
-        let mut screens: Vec<Screen> = vec![];
-        let own = |all: &[crate::util::Monitor]| own_panel(all, built_in_names().as_deref());
         while let Ok(first) = rx.recv() {
             // A dragged slider sends many values; only the last one for each screen matters.
             let (mut look, mut set) = (false, vec![]);
@@ -375,19 +247,15 @@ pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
                     }
                 }
             }
-            let mine = if set.is_empty() { None } else { own(&crate::util::monitors()) };
+            let ask = || places(&bridge::call("light.list", Value::Null).unwrap_or_default());
+            let all = ask();
             for (m, v) in set {
-                if level(m, mine, Some(v)).is_some() {
-                    if let Some(s) = screens.iter_mut().find(|s| s.monitor == m) {
-                        s.level = v;
-                    }
+                if let Some(p) = all.iter().find(|p| p.monitor == m) {
+                    level(p, Some(v));
                 }
             }
             if look {
-                let all = crate::util::monitors();
-                let mine = own(&all);
-                screens = all.iter().filter_map(|m| level(m.id, mine, None).map(|level| Screen { monitor: m.id, level })).collect();
-                post(screens.clone());
+                post(ask().iter().filter_map(|p| Some(Screen { monitor: p.monitor, level: level(p, None)? })).collect());
             }
         }
     });
@@ -397,36 +265,128 @@ pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn screen(id: isize, name: &str, primary: bool) -> crate::util::Monitor {
-        crate::util::Monitor { id, name: name.into(), x: 0, y: 0, w: 1920, h: 1200, scale: 1.0, primary }
+    use glib::variant::ToVariant;
+
+    fn upower(state: u32, percent: f64, left: i64) -> Props {
+        Props::from([("IsPresent".into(), true.to_variant()), ("State".into(), state.to_variant()), ("Percentage".into(), percent.to_variant()), ("TimeToEmpty".into(), left.to_variant())])
     }
     #[test]
-    fn the_laptop_panel_need_not_be_the_main_screen() {
-        let desk = [screen(1, "D2", true), screen(2, "D1", false)];
-        assert_eq!(own_panel(&desk, Some(&["D1".to_string()])), Some(2));
-        assert_eq!(own_panel(&desk, Some(&[])), None, "lid shut, or a desktop computer");
-        assert_eq!(own_panel(&desk, None), Some(1));
-        assert_eq!(own_panel(&desk[1..], None), Some(2));
+    fn batteries_as_windows_counts_them() {
+        let of = |state, percent, left, on_battery| battery_of(&upower(state, percent, left), || Some(on_battery), || false);
+        let b = |percent, charging, plugged, minutes| Some(Battery { percent, charging, plugged, saver: false, minutes });
+        assert_eq!(of(DISCHARGING, 77.6, 3 * 3600 + 119, true), b(78, false, false, Some(181)));
+        assert_eq!(of(DISCHARGING, 77.4, 0, true), b(77, false, false, None), "just unplugged");
+        assert_eq!(of(CHARGING, 50.0, 0, false), b(50, true, true, None));
+        assert_eq!(of(CHARGING, 50.0, 900, false), b(50, true, true, None), "time left is not time to full");
+        assert_eq!(of(4, 100.4, 0, false), b(100, false, true, None), "full");
+        assert_eq!(of(5, 80.0, 0, false), b(80, false, true, None), "held at a threshold");
     }
     #[test]
-    fn brightness_of_an_hdr_screen_is_that_of_the_windows_slider() {
-        assert_eq!((level_of(1000), level_of(3500), level_of(6000)), (0.0, 0.5, 1.0));
-        assert_eq!((white_of(0.0), white_of(0.5), white_of(1.0)), (1000, 3500, 6000));
-        assert_eq!((level_of(0), level_of(9000), white_of(-1.0), white_of(2.0)), (0.0, 1.0, 1000, 6000));
-        for n in 0..=100 {
-            assert_eq!(white_of(level_of(1000 + 50 * n)), 1000 + 50 * n);
+    fn a_service_that_is_busy_does_not_hold_up_the_interface() {
+        // It hears nothing until it is told to start.
+        let (near, _far) = bus::line(gio::DBusConnectionFlags::DELAY_MESSAGE_PROCESSING);
+        let before = Some(Battery { percent: 61, charging: false, plugged: false, saver: false, minutes: None });
+        let start = std::time::Instant::now();
+        assert_eq!(latest(&near, &mut before.clone()), before, "the battery is still there");
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        // One that answers that there is no such thing is not busy.
+        let (near, _far) = bus::line(gio::DBusConnectionFlags::NONE);
+        assert_eq!(latest(&near, &mut before.clone()), None);
+    }
+    #[test]
+    fn no_battery_asks_no_further() {
+        let mut p = upower(DISCHARGING, 50.0, 0);
+        p.insert("IsPresent".into(), false.to_variant());
+        assert_eq!(battery_of(&p, || panic!("asked"), || panic!("asked")), None);
+        assert_eq!(battery_of(&Props::new(), || None, || false), None);
+    }
+    #[test]
+    fn profiles_are_modes() {
+        assert_eq!(["power-saver", "balanced", "performance", "x"].map(mode_of), [Some(Mode::Efficiency), Some(Mode::Balanced), Some(Mode::Performance), None]);
+    }
+    #[test]
+    fn a_screen_is_the_one_the_extension_names() {
+        let v = json!([{ "id": 7, "level": 0.5, "cables": ["eDP-1"] }, { "id": 8, "level": null, "cables": ["DP-1", "HDMI-1"] }, { "level": 1 }]);
+        let p = places(&v);
+        assert_eq!(p[0], Place { monitor: 7, level: Some(0.5), cables: vec!["eDP-1".into()] });
+        assert_eq!(p[1], Place { monitor: 8, level: None, cables: vec!["DP-1".into(), "HDMI-1".into()] });
+        assert_eq!((p.len(), places(&Value::Null).len()), (2, 0));
+    }
+
+    /// A monitor on a wire: 0x32 of 0x64, and deaf for the first messages.
+    struct Desk {
+        deaf: u8,
+        max: u16,
+        now: u16,
+        heard: Vec<Vec<u8>>,
+    }
+    impl Write for Desk {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if self.deaf > 0 {
+                self.deaf -= 1;
+                return Err(std::io::ErrorKind::NotConnected.into());
+            }
+            if let [_, _, 3, BRIGHTNESS, hi, lo, _] = b {
+                self.now = u16::from_be_bytes([*hi, *lo]);
+            }
+            self.heard.push(b.to_vec());
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Read for Desk {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            let ([mh, ml], [nh, nl]) = (self.max.to_be_bytes(), self.now.to_be_bytes());
+            let mut a = vec![0x6e, 0x88, 2, 0, BRIGHTNESS, 0, mh, ml, nh, nl];
+            a.push(sum(0x50, &a));
+            b.copy_from_slice(&a);
+            Ok(b.len())
         }
     }
     #[test]
-    fn panel_brightness_follows_policy_and_power_source() {
-        assert_eq!((panel_level([1, 30, 70], Some(true)), panel_level([1, 30, 70], Some(false)), panel_level([1, 30, 70], None)), (0.3, 0.3, 0.3));
-        assert_eq!((panel_level([2, 30, 70], Some(true)), panel_level([2, 30, 70], Some(false)), panel_level([2, 30, 70], None)), (0.7, 0.7, 0.7));
-        assert_eq!((panel_level([3, 30, 70], Some(true)), panel_level([3, 30, 70], Some(false)), panel_level([3, 30, 70], None)), (0.3, 0.7, 0.3));
-        assert_eq!((panel_level([1, 150, 20], Some(false)), panel_level([2, 20, 255], Some(true))), (1.0, 1.0));
-        assert_eq!((panel_level([3, 200, 120], Some(true)), panel_level([3, 200, 120], Some(false)), panel_level([3, 200, 120], None)), (1.0, 1.0, 1.0));
+    fn speaks_the_language_of_monitors() {
+        // As in the examples of the DDC/CI and MCCS standards.
+        assert_eq!(message(&[1, BRIGHTNESS]), [0x51, 0x82, 0x01, 0x10, 0xac]);
+        assert_eq!(message(&[3, BRIGHTNESS, 0, 50]), [0x51, 0x84, 0x03, 0x10, 0x00, 0x32, 0x9a]);
+        let mut d = Desk { deaf: 2, max: 100, now: 50, heard: vec![] };
+        assert_eq!(talk(&mut d, None), Some(0.5));
+        assert_eq!(talk(&mut d, Some(0.254)), Some(0.254));
+        assert_eq!((d.now, d.heard.last().unwrap().len()), (25, 7));
+        d.deaf = 3;
+        assert_eq!(talk(&mut d, None), None, "no DDC, no slider");
     }
     #[test]
-    fn structures_have_the_size_windows_expects() {
-        assert_eq!((size_of::<ColorInfo>(), size_of::<SetWhite>()), (36, 28));
+    fn nonsense_from_a_monitor_is_no_brightness() {
+        let good = |max: u8, now: u8| {
+            let mut b = [0x6e, 0x88, 2, 0, BRIGHTNESS, 0, 0, max, 0, now, 0];
+            b[10] = sum(0x50, &b[..10]);
+            b
+        };
+        assert_eq!((answer(&good(100, 30)), answer(&good(100, 120)), answer(&good(0, 0))), (Some((30, 100)), Some((100, 100)), None));
+        for i in 0..11 {
+            let mut b = good(100, 30);
+            b[i] ^= 0x40;
+            assert_eq!(answer(&b), None, "byte {i}");
+        }
+        let mut unsupported = good(100, 30);
+        unsupported[3] = 1;
+        unsupported[10] ^= 1;
+        assert_eq!((answer(&unsupported), answer(&[0; 11])), (None, None));
+    }
+    #[test]
+    fn finds_the_wires_of_a_screen() {
+        let d = std::env::temp_dir().join(format!("smooth-drm-{}", std::process::id()));
+        for p in ["card1/x", "card1-DP-1/i2c-12", "card1-DP-10/i2c-13", "card1-HDMI-A-1"] {
+            std::fs::create_dir_all(d.join(p)).unwrap();
+        }
+        std::os::unix::fs::symlink("../../../i2c-3", d.join("card1-DP-1/ddc")).unwrap();
+        std::os::unix::fs::symlink("../../../i2c-4", d.join("card1-HDMI-A-1/ddc")).unwrap();
+        let of = |c| wires(&d, c).iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
+        assert_eq!(of("DP-1"), ["/dev/i2c-12", "/dev/i2c-3"]);
+        assert_eq!(of("HDMI-1"), ["/dev/i2c-4"]);
+        assert_eq!((of("DP-2").len(), of("eDP-1").len()), (0, 0));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -155,7 +155,7 @@ pub struct General {
     pub win_key: bool,
     pub alt_tab: bool,
     pub media_keys: bool,
-    /// Win+V opens our list of copied things.
+    /// Super+V opens our list of copied things.
     pub clips_key: bool,
     pub clock: Clock,
     pub week_starts_monday: bool,
@@ -199,7 +199,7 @@ pub struct Bar {
     pub middle_click_closes: bool,
     pub labels: bool,
     pub disk: DiskShows,
-    /// App ids. `None` until the first change: then the taskbar's own pins are used.
+    /// App ids. `None` until the first change: then the pins of the dock are used.
     pub pins: Option<Vec<String>>,
     pub hidden_apps: Vec<String>,
     pub icons: BTreeMap<String, String>,
@@ -493,7 +493,7 @@ mod tests {
     #[test]
     fn round_trip() {
         let mut c = Config::default();
-        c.bar.icons.insert("app".into(), "C:\\x.png".into());
+        c.bar.icons.insert("app".into(), "/home/a/x.png".into());
         c.weather.town = Some(Town { name: "Łódź".into(), region: "PL".into(), lat: 51.7, lon: 19.4 });
         c.bar.pins = Some(vec!["a".into()]);
         assert!(!Config::parse("[bar]\nall_screens = false").bar.floating_panels);

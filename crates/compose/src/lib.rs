@@ -1,8 +1,11 @@
 //! The drawing side of the shell. Containers live in the system compositor, which animates
-//! them on its own; what is inside them is painted with Direct2D only when it changes.
+//! them on its own; what is inside them is painted with cairo and pango only when it changes.
+pub mod comp;
 pub mod effect;
+mod fonts;
 pub mod gfx;
 pub mod glass;
+pub mod glyphs;
 pub mod painter;
 pub mod parts;
 pub mod play;

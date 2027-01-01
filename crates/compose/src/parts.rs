@@ -1,5 +1,6 @@
 //! Small things that move on top of painted content. The compositor runs all of them; once
 //! started they cost the program nothing. Sizes are physical pixels.
+use crate::comp::*;
 use crate::gfx::{Gfx, Layer};
 use crate::glass::{fade, go, put, span, ui_color};
 use crate::painter::TextStyle;
@@ -9,9 +10,6 @@ use smooth_shapes::{rect, Rect};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
-use windows::core::*;
-use windows::UI::Composition::*;
-use windows_numerics::{Vector2, Vector3};
 
 fn v2(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
@@ -172,6 +170,21 @@ impl Wave {
     }
 }
 
+/// No graphics card is sure to take a picture wider than this.
+const WIDEST: f32 = 16384.0;
+
+/// The beginning of a text that is no wider than `most`, and how wide that is.
+fn fitting<'a>(gfx: &Gfx, mut text: &'a str, style: TextStyle, most: f32) -> (&'a str, f32) {
+    loop {
+        let w = gfx.shared.measure(text, style.size, style.weight, None).0.ceil();
+        if w <= most {
+            return (text, w);
+        }
+        let keep = (text.chars().count() as f32 * most / w * 0.98) as usize;
+        text = text.char_indices().nth(keep).map_or("", |(end, _)| &text[..end]);
+    }
+}
+
 /// A line of text too long for its place, passing by with soft edges.
 pub struct Marquee {
     pub visual: SpriteVisual,
@@ -184,8 +197,11 @@ impl Marquee {
         // The edge on the left lies before the text, so its first letter is whole at rest.
         const SOFT: f32 = 8.0;
         let r = rect(r.x - SOFT * scale, r.y, r.w + SOFT * scale, r.h);
-        let one = gfx.shared.measure(text, style.size, style.weight, None).0.ceil() + 36.0;
+        const GAP: f32 = 36.0;
         let (w, h) = (r.w / scale, r.h / scale);
+        // A web page may call its song anything, a whole book too.
+        let (text, long) = fitting(gfx, text, style, (WIDEST / scale - w - GAP).floor());
+        let one = long + GAP;
         let line = gfx.layer()?;
         line.paint(one + w, h, scale, |p| {
             p.text(text, rect(SOFT, 0.0, one, h), style);
@@ -305,5 +321,25 @@ impl Lens {
         a.InsertKeyFrame(1.0, k)?;
         a.SetDuration(span(time.max(Duration::from_millis(1))))?;
         self.props.StartAnimation(h!("k"), &a)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::painter::Align;
+
+    #[test]
+    fn a_title_without_end_still_runs() {
+        let gfx = Gfx::new().unwrap();
+        let style = TextStyle { size: 13.0, weight: 600, color: Color::WHITE, align: Align::Left, wrap: false };
+        for scale in [1.0, 2.0] {
+            assert!(Marquee::new(&gfx, rect(0.0, 0.0, 210.0 * scale, 18.0 * scale), scale, &"Endless ż ".repeat(500), style).is_ok());
+        }
+        assert_eq!(fitting(&gfx, "Short", style, 100.0).0, "Short");
+        let long = "ż€".repeat(2500);
+        let (some, w) = fitting(&gfx, &long, style, 1000.0);
+        assert!(w <= 1000.0 && w > 900.0 && some.starts_with("ż€"), "{w}");
+        assert_eq!(fitting(&gfx, "None", style, 0.0), ("", 0.0));
     }
 }

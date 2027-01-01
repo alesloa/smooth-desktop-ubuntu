@@ -1,187 +1,142 @@
 //! Small helpers shared by the other modules.
-use std::path::PathBuf;
+use crate::bridge;
+use crate::vk::VIRTUAL_KEY;
+use gio::prelude::*;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use windows::core::*;
-use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Com::*;
-use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::*;
-use windows::Win32::System::Time::*;
-use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub fn hwnd(h: isize) -> HWND {
-    HWND(h as _)
-}
-pub fn id(h: HWND) -> isize {
-    h.0 as isize
-}
-/// Text of a fixed-size, zero-terminated buffer.
-pub fn text(buf: &[u16]) -> String {
-    String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())])
-}
-/// Take over a string allocated by COM.
-pub fn take(p: PWSTR) -> String {
-    unsafe {
-        if p.is_null() {
-            return String::new();
-        }
-        let s = p.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(p.0 as _));
-        s
-    }
+/// A box by its edges, in pixels of the desktop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
 }
 
-/// `%LOCALAPPDATA%\Smooth`, or `SMOOTH_HOME` for tests and portable use.
+/// `~/.local/share/smooth`, or `SMOOTH_HOME` for tests and portable use.
 pub fn data_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("SMOOTH_HOME") {
-        return p.into();
-    }
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join(smooth_core::APP)
+    std::env::var_os("SMOOTH_HOME").map(PathBuf::from).unwrap_or_else(|| glib::user_data_dir().join("smooth"))
 }
 
 pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
-const EPOCH: i64 = 11_644_473_600;
 /// Seconds of local time for a moment in UTC, daylight saving included.
 pub fn to_local(utc: i64) -> i64 {
     unsafe {
-        let t = ((utc + EPOCH) * 10_000_000) as u64;
-        let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
-        let (mut s, mut l, mut out) = (SYSTEMTIME::default(), SYSTEMTIME::default(), FILETIME::default());
-        if FileTimeToSystemTime(&ft, &mut s).is_err() || SystemTimeToTzSpecificLocalTime(None, &s, &mut l).is_err() || SystemTimeToFileTime(&l, &mut out).is_err() {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&utc, &mut tm).is_null() {
             return utc;
         }
-        ((out.dwHighDateTime as u64) << 32 | out.dwLowDateTime as u64) as i64 / 10_000_000 - EPOCH
+        utc + tm.tm_gmtoff
     }
 }
 pub fn local_now() -> i64 {
     to_local(now())
 }
 
-pub fn reg_u32(root: HKEY, path: &str, name: &str) -> Option<u32> {
-    let (mut v, mut n) = (0u32, 4u32);
-    unsafe { RegGetValueW(root, &HSTRING::from(path), &HSTRING::from(name), RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as _), Some(&mut n)) }.is_ok().then_some(v)
+/// Settings of the desktop; `None` where a schema or a key does not exist, which would otherwise end the program.
+pub fn settings(schema: &str, key: &str) -> Option<gio::Settings> {
+    let s = gio::SettingsSchemaSource::default()?.lookup(schema, true)?;
+    s.has_key(key).then(|| gio::Settings::new(schema))
 }
-pub fn reg_bytes(root: HKEY, path: &str, name: &str) -> Option<Vec<u8>> {
-    let (path, name) = (HSTRING::from(path), HSTRING::from(name));
-    unsafe {
-        let mut n = 0u32;
-        RegGetValueW(root, &path, &name, RRF_RT_ANY, None, None, Some(&mut n)).ok().ok()?;
-        let mut v = vec![0u8; n as usize];
-        RegGetValueW(root, &path, &name, RRF_RT_ANY, None, Some(v.as_mut_ptr() as _), Some(&mut n)).ok().ok()?;
-        v.truncate(n as usize);
-        Some(v)
-    }
+pub fn setting_text(schema: &str, key: &str) -> Option<String> {
+    settings(schema, key).map(|s| s.string(key).to_string())
 }
-/// The names of the keys under a key.
-pub fn reg_keys(root: HKEY, path: &str) -> Vec<String> {
-    let mut out = vec![];
-    unsafe {
-        let mut k = HKEY::default();
-        if RegOpenKeyExW(root, &HSTRING::from(path), None, KEY_READ, &mut k).is_ok() {
-            // No key has a longer name.
-            let (mut b, mut n) = ([0u16; 256], 256);
-            while RegEnumKeyExW(k, out.len() as u32, Some(PWSTR(b.as_mut_ptr())), &mut n, None, None, None, None).is_ok() {
-                out.push(String::from_utf16_lossy(&b[..n as usize]));
-                n = 256;
-            }
-            let _ = RegCloseKey(k);
-        }
-    }
-    out
-}
-pub fn reg_text(root: HKEY, path: &str, name: &str) -> Option<String> {
-    let b = reg_bytes(root, path, name)?;
-    Some(text(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>()))
-}
-/// Live host backdrop blur requires Windows 11 (build 22000+).
-pub fn win11() -> bool {
-    reg_text(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").and_then(|s| s.parse::<u32>().ok()).is_some_and(|b| b >= 22000)
-}
-pub fn reg_set_text(root: HKEY, path: &str, name: &str, value: &str) -> Result<()> {
-    let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
-    unsafe { RegSetKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name), REG_SZ.0, Some(v.as_ptr() as _), v.len() as u32 * 2).ok() }
-}
-pub fn reg_set_u32(root: HKEY, path: &str, name: &str, value: u32) -> Result<()> {
-    unsafe { RegSetKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name), REG_DWORD.0, Some(&value as *const _ as _), 4).ok() }
-}
-pub fn reg_delete(root: HKEY, path: &str, name: &str) {
-    unsafe {
-        let _ = RegDeleteKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name));
-    }
+pub fn setting_on(schema: &str, key: &str) -> Option<bool> {
+    settings(schema, key).map(|s| s.boolean(key))
 }
 
-/// Removes a key and everything in it.
-pub fn reg_delete_tree(root: HKEY, path: &str) {
-    unsafe {
-        let _ = RegDeleteTreeW(root, &HSTRING::from(path));
-    }
-}
-/// The old eight-letter form of a path, which has no spaces; the path itself where there is none.
-pub fn short_path(p: &std::path::Path) -> String {
-    let mut b = [0u16; 1024];
-    let n = unsafe { windows::Win32::Storage::FileSystem::GetShortPathNameW(&HSTRING::from(p.as_os_str()), Some(&mut b)) } as usize;
-    let long = p.to_string_lossy();
-    if n == 0 || n >= b.len() || !long.contains(' ') {
-        long.into_owned()
-    } else {
-        text(&b[..n])
-    }
-}
-
-/// Whether decimals are written with a comma, as the region settings of Windows have it.
+/// Whether decimals are written with a comma, as the region settings have it.
 pub fn decimal_comma() -> bool {
-    reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sDecimal").is_some_and(|d| d == ",")
+    unsafe {
+        let l = libc::newlocale(libc::LC_NUMERIC_MASK, c"".as_ptr(), std::ptr::null_mut());
+        if l.is_null() {
+            return false;
+        }
+        let p = libc::nl_langinfo_l(libc::RADIXCHAR, l);
+        let comma = !p.is_null() && *p as u8 == b',';
+        libc::freelocale(l);
+        comma
+    }
 }
 
-/// Choices the user made in Windows that the shell follows.
+/// Choices the user made in the settings of the desktop that the shell follows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SystemLook {
     pub dark: bool,
     pub transparency: bool,
     pub animations: bool,
     pub h24: bool,
-    /// The language Windows is in, one of `i18n::locales`.
+    /// The language the desktop is in, one of `i18n::locales`.
     pub language: &'static str,
-    /// The accent colour of Windows as `0xrrggbb`. Programs with moving wallpapers can keep it in step with the picture.
+    /// The accent colour of the desktop as `0xrrggbb`.
     pub accent: Option<u32>,
 }
-/// The language Windows shows itself in, such as `pl-PL`. The region is set on its own there and says nothing about it.
+const LOOKS: &str = "org.gnome.desktop.interface";
+
+/// The language of the desktop, such as `pl-PL`.
 fn ui_language() -> String {
-    language_name(unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() })
-}
-fn language_name(id: u16) -> String {
-    let mut name = [0u16; 85];
-    unsafe { windows::Win32::Globalization::LCIDToLocaleName(id as u32, Some(&mut name), 0) };
-    text(&name)
+    let l = glib::language_names().into_iter().next().unwrap_or_default();
+    let l = l.split(['.', '@']).next().unwrap_or_default();
+    if l.is_empty() || l == "C" || l == "POSIX" {
+        "en".into()
+    } else {
+        l.replace('_', "-")
+    }
 }
 /// The languages of the keyboards the user can switch between.
 pub fn typed_languages() -> Vec<String> {
-    let mut all = [windows::Win32::UI::Input::KeyboardAndMouse::HKL::default(); 32];
-    let n = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList(Some(&mut all)) };
-    all.iter().take(n.max(0) as usize).map(|k| language_name(k.0 as usize as u16)).collect()
+    let Some(s) = settings("org.gnome.desktop.input-sources", "sources") else { return vec![] };
+    let list: Vec<(String, String)> = s.value("sources").get().unwrap_or_default();
+    list.iter().map(|(_, id)| language_of(id).to_string()).collect()
+}
+/// What is written with `pl`, `us+dvorak`, or an input method such as `mozc-jp` and `libpinyin`.
+fn language_of(keyboard: &str) -> &str {
+    let (layout, variant) = keyboard.split_once('+').unwrap_or((keyboard, ""));
+    match layout {
+        "ca" if variant == "eng" => "en",
+        "ch" if variant.starts_with("fr") => "fr",
+        "us" | "gb" | "au" | "za" | "nz" | "ie" => "en",
+        "at" | "ch" => "de",
+        "be" | "ca" => "fr",
+        "cz" => "cs",
+        "br" => "pt",
+        "latam" => "es",
+        "vn" => "vi",
+        "jp" | "mozc-jp" | "anthy" => "ja",
+        "kr" | "hangul" => "ko",
+        "cn" | "libpinyin" | "pinyin" => "zh-CN",
+        "tw" | "chewing" => "zh-TW",
+        other => other,
+    }
+}
+/// What the names of the accent colours stand for in GNOME.
+fn accent(name: &str) -> Option<u32> {
+    Some(match name {
+        "blue" => 0x3584e4,
+        "teal" => 0x2190a4,
+        "green" => 0x3a944a,
+        "yellow" => 0xc88800,
+        "orange" => 0xed5b00,
+        "red" => 0xe62d42,
+        "pink" => 0xd56199,
+        "purple" => 0x9141ac,
+        "slate" => 0x6f8396,
+        "brown" => 0xb39169,
+        _ => return None,
+    })
 }
 pub fn system_look() -> SystemLook {
-    const P: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
-    unsafe {
-        let mut anim = BOOL(1);
-        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut anim as *mut _ as _), Default::default());
-        let h24 = reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sShortTime").is_none_or(|f| f.contains('H'));
-        SystemLook {
-            dark: reg_u32(HKEY_CURRENT_USER, P, "SystemUsesLightTheme") != Some(1),
-            transparency: reg_u32(HKEY_CURRENT_USER, P, "EnableTransparency") != Some(0),
-            animations: anim.as_bool(),
-            h24,
-            language: smooth_core::i18n::detect(&ui_language()),
-            // Kept as 0xaabbggrr.
-            accent: reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM", "AccentColor").map(|c| c.swap_bytes() >> 8),
-        }
+    SystemLook {
+        dark: setting_text(LOOKS, "color-scheme").is_none_or(|c| c == "prefer-dark"),
+        transparency: setting_on("org.gnome.desktop.a11y.interface", "high-contrast") != Some(true),
+        animations: setting_on(LOOKS, "enable-animations") != Some(false),
+        h24: setting_text(LOOKS, "clock-format").is_none_or(|f| f == "24h"),
+        language: smooth_core::i18n::detect(&ui_language()),
+        accent: setting_text(LOOKS, "accent-color").and_then(|a| accent(&a)),
     }
 }
 
@@ -196,205 +151,229 @@ pub struct Monitor {
     pub scale: f32,
     pub primary: bool,
 }
+pub fn number(v: &Value) -> i32 {
+    v.as_f64().unwrap_or(0.0).round() as i32
+}
 pub fn monitors() -> Vec<Monitor> {
-    unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
-        unsafe {
-            let out = &mut *(l.0 as *mut Vec<Monitor>);
-            let mut i = MONITORINFOEXW::default();
-            i.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-            if GetMonitorInfoW(m, &mut i as *mut _ as _).as_bool() {
-                let (mut dx, mut dy) = (96, 96);
-                let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-                let r = i.monitorInfo.rcMonitor;
-                out.push(Monitor {
-                    id: m.0 as isize,
-                    name: text(&i.szDevice),
-                    x: r.left,
-                    y: r.top,
-                    w: r.right - r.left,
-                    h: r.bottom - r.top,
-                    scale: dx as f32 / 96.0,
-                    primary: i.monitorInfo.dwFlags & 1 != 0,
-                });
-            }
-            true.into()
-        }
-    }
-    let mut v: Vec<Monitor> = vec![];
-    unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut v as *mut _ as isize));
-    }
+    let all = bridge::call("desk.monitors", Value::Null).unwrap_or_default();
+    let mut v: Vec<Monitor> = all
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| Monitor {
+            id: m["id"].as_i64().unwrap_or(0) as isize,
+            name: m["name"].as_str().unwrap_or_default().into(),
+            x: number(&m["x"]),
+            y: number(&m["y"]),
+            w: number(&m["w"]),
+            h: number(&m["h"]),
+            scale: m["scale"].as_f64().unwrap_or(1.0) as f32,
+            primary: m["primary"].as_bool().unwrap_or(false),
+        })
+        .collect();
     v.sort_by_key(|m| (!m.primary, m.x, m.y));
     v
 }
 pub fn cursor() -> (i32, i32) {
-    let mut p = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut p);
-    }
-    (p.x, p.y)
+    bridge::call("desk.cursor", Value::Null).map_or((0, 0), |p| (number(&p[0]), number(&p[1])))
 }
-/// Whether a key was pressed since this was last asked, whoever has the keyboard.
+/// Whether a key or a button is down, whoever has the keyboard.
 pub fn pressed(k: VIRTUAL_KEY) -> bool {
-    unsafe { GetAsyncKeyState(k.0 as i32) != 0 }
+    bridge::call("desk.pressed", json!(k.0)).is_ok_and(|v| v.as_bool().unwrap_or(false))
 }
+/// The screen at a point, or the one closest to it.
 pub fn monitor_at(x: i32, y: i32) -> isize {
-    unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST).0 as isize }
+    let away = |m: &Monitor| {
+        let (dx, dy) = ((m.x - x).max(x - (m.x + m.w - 1)).max(0) as i64, (m.y - y).max(y - (m.y + m.h - 1)).max(0) as i64);
+        dx * dx + dy * dy
+    };
+    monitors().iter().min_by_key(|m| away(m)).map_or(0, |m| m.id)
 }
 
-/// Open anything the shell can open: a path, a link, `ms-settings:` pages.
-pub fn open(target: &str) -> bool {
-    run(target, "", false)
+/// As much of a text as anybody reads. Windows takes no more for a notification either. Programs send what web pages tell
+/// them to, and laying out a million letters holds up the whole shell for a quarter of a second each time.
+pub(crate) fn beginning(s: &str) -> &str {
+    s.char_indices().nth(5000).map_or(s, |(i, _)| &s[..i])
 }
-pub fn run(target: &str, args: &str, admin: bool) -> bool {
-    let dir = std::path::Path::new(target).parent().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    unsafe {
-        let r = ShellExecuteW(None, if admin { w!("runas") } else { w!("open") }, &HSTRING::from(target), &HSTRING::from(args), &HSTRING::from(dir), SW_SHOWNORMAL);
-        r.0 as isize > 32
+/// Whether GNOME has done what it was asked for. If it is only late it will, and doing it here too would open two.
+pub(crate) fn done(answer: bridge::Result<Value>) -> bool {
+    answer.map_or_else(|e| e.late(), |v| v.as_bool() != Some(false))
+}
+/// An address for a path; addresses stay as they are.
+pub fn uri(target: &str) -> String {
+    if target.starts_with('/') {
+        gio::File::for_path(target).uri().into()
+    } else {
+        target.into()
     }
+}
+/// Open anything the desktop can open: a path, a link, or a page of the settings such as `settings:display`.
+pub fn open(target: &str) -> bool {
+    if let Some(page) = target.strip_prefix("settings:") {
+        return run("gnome-control-center", page, false);
+    }
+    if target == "screenshot:" {
+        return bridge::call("desk.screenshot", Value::Null).is_ok();
+    }
+    let uri = uri(target);
+    // GNOME Shell lets a program it starts itself come to the front.
+    done(bridge::call("desk.open", json!(uri))) || gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE).is_ok()
+}
+/// Start a program, as administrator if asked to. `args` is a line as a shell would take it.
+pub fn run(target: &str, args: &str, admin: bool) -> bool {
+    let Ok(args) = (if args.trim().is_empty() { Ok(vec![]) } else { glib::shell_parse_argv(args) }) else { return false };
+    let mut argv: Vec<std::ffi::OsString> = if admin { vec!["pkexec".into()] } else { vec![] };
+    argv.push(target.into());
+    argv.extend(args);
+    let words: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    if done(bridge::call("desk.spawn", json!(words))) {
+        return true;
+    }
+    let argv: Vec<&std::ffi::OsStr> = argv.iter().map(|a| a.as_os_str()).collect();
+    gio::Subprocess::newv(&argv, gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE).is_ok()
 }
 /// Open a file with the program that changes such files.
 pub fn edit(path: &str) -> bool {
-    unsafe { ShellExecuteW(None, w!("edit"), &HSTRING::from(path), None, None, SW_SHOWNORMAL).0 as isize > 32 }
+    open(path)
 }
 /// Show a file selected in its folder.
 pub fn reveal(path: &str) {
-    run("explorer.exe", &format!("/select,\"{path}\""), false);
-}
-
-/// Bring a window to the front and give it the keyboard.
-pub fn foreground(w: HWND) {
-    unsafe {
-        // Windows grants the right to do so to whoever sent the last input. While some games run it takes no input from
-        // programs; then only the way Alt+Tab goes is open.
-        let nothing = [INPUT { r#type: INPUT_MOUSE, ..Default::default() }];
-        if SendInput(&nothing, size_of::<INPUT>() as i32) == 1 {
-            let _ = SetForegroundWindow(w);
-        } else {
-            SwitchToThisWindow(w, true);
+    let ask = || -> std::result::Result<(), glib::Error> {
+        let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
+        let what = (vec![uri(path)], "").to_variant();
+        bus.call_sync(
+            Some("org.freedesktop.FileManager1"),
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1",
+            "ShowItems",
+            Some(&what),
+            None,
+            gio::DBusCallFlags::NONE,
+            5000,
+            gio::Cancellable::NONE,
+        )
+        .map(|_| ())
+    };
+    if ask().is_err() {
+        if let Some(dir) = Path::new(path).parent() {
+            open(&dir.to_string_lossy());
         }
     }
 }
 
+/// Bring a window to the front and give it the keyboard.
+pub fn foreground(w: isize) {
+    bridge::tell("wins.activate", json!(w));
+}
+
 pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
-    let r = std::thread::Builder::new().name(name.into()).stack_size(512 * 1024).spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        f();
-    });
-    if let Err(e) = r {
+    if let Err(e) = std::thread::Builder::new().name(name.into()).stack_size(1024 * 1024).spawn(f) {
         eprintln!("cannot start a thread: {e}");
     }
 }
 
 pub fn process_path(pid: u32) -> Option<String> {
-    unsafe {
-        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let (mut b, mut n) = ([0u16; 1024], 1024u32);
-        let r = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n);
-        let _ = CloseHandle(p);
-        r.ok()?;
-        Some(String::from_utf16_lossy(&b[..n as usize]))
-    }
+    let p = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    // The mark of a program that was replaced while it ran, as after an update.
+    let p = p.to_string_lossy();
+    Some(p.strip_suffix(" (deleted)").unwrap_or(&p).to_string())
 }
-/// SHA-256 in small hexadecimal letters; empty if Windows cannot say.
+/// SHA-256 in small hexadecimal letters.
 pub fn sha256(b: &[u8]) -> String {
-    use windows::Win32::Security::Cryptography::*;
-    let mut sum = [0u8; 32];
-    let ok = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, b, &mut sum) }.is_ok();
-    sum.iter().filter(|_| ok).map(|b| format!("{b:02x}")).collect()
+    glib::compute_checksum_for_data(glib::ChecksumType::Sha256, b).map(Into::into).unwrap_or_default()
 }
+/// The name of a file without its ending. In `python3.14` there is none, that is a version.
 pub fn file_stem(path: &str) -> String {
-    std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    let p = Path::new(path);
+    let version = p.extension().is_some_and(|e| e.to_string_lossy().starts_with(|c: char| c.is_ascii_digit()));
+    let name = if version { p.file_name() } else { p.file_stem() };
+    name.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// Seconds since the last key press or mouse move.
 pub fn idle_seconds() -> u32 {
-    unsafe {
-        let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-        let _ = GetLastInputInfo(&mut i);
-        windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(i.dwTime) / 1000
-    }
+    bridge::call("desk.idle", Value::Null).ok().and_then(|v| v.as_u64()).map_or(0, |ms| (ms / 1000) as u32)
 }
 
 pub fn user_name() -> String {
-    use windows::Win32::Security::Authentication::Identity::*;
-    unsafe {
-        let (mut b, mut n) = ([0u16; 256], 256u32);
-        if GetUserNameExW(NameDisplay, Some(PWSTR(b.as_mut_ptr())), &mut n) && n > 0 {
-            return text(&b);
-        }
+    let real = glib::real_name().to_string_lossy().into_owned();
+    if real.is_empty() || real == "Unknown" {
+        glib::user_name().to_string_lossy().into_owned()
+    } else {
+        real
     }
-    std::env::var("USERNAME").unwrap_or_default()
 }
 
 pub mod session {
-    //! Lock, sleep, sign out, restart, shut down.
-    use windows::core::*;
-    use windows::Win32::Foundation::*;
-    use windows::Win32::Security::*;
-    use windows::Win32::System::Power::*;
-    use windows::Win32::System::Shutdown::*;
-    use windows::Win32::System::Threading::*;
+    //! Lock, sleep, sign out, restart, shut down. GNOME asks before the last three, and waits for programs with unsaved work.
+    use gio::prelude::*;
 
+    fn ask(bus: gio::BusType, name: &str, path: &str, interface: &str, method: &str, args: Option<glib::Variant>) {
+        let (name, path, interface, method) = (name.to_string(), path.to_string(), interface.to_string(), method.to_string());
+        super::thread("session", move || {
+            let r = gio::bus_get_sync(bus, gio::Cancellable::NONE)
+                .and_then(|b| b.call_sync(Some(&name), &path, &interface, &method, args.as_ref(), None, gio::DBusCallFlags::ALLOW_INTERACTIVE_AUTHORIZATION, 60_000, gio::Cancellable::NONE));
+            if let Err(e) = r {
+                eprintln!("{method}: {e}");
+            }
+        });
+    }
+    fn manager(method: &str, args: Option<glib::Variant>) {
+        ask(gio::BusType::Session, "org.gnome.SessionManager", "/org/gnome/SessionManager", "org.gnome.SessionManager", method, args);
+    }
     pub fn lock() {
-        unsafe {
-            let _ = LockWorkStation();
-        }
+        ask(gio::BusType::Session, "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver", "Lock", None);
     }
     pub fn sign_out() {
-        unsafe {
-            let _ = ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_FLAG_PLANNED);
-        }
-    }
-    fn allow() -> Result<()> {
-        unsafe {
-            let mut t = HANDLE::default();
-            OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut t)?;
-            let mut p = TOKEN_PRIVILEGES { PrivilegeCount: 1, ..Default::default() };
-            LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut p.Privileges[0].Luid)?;
-            p.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-            let r = AdjustTokenPrivileges(t, false, Some(&p), 0, None, None);
-            let _ = CloseHandle(t);
-            r
-        }
+        manager("Logout", Some((0u32,).to_variant()));
     }
     pub fn sleep() {
-        let _ = allow();
-        std::thread::spawn(|| unsafe { SetSuspendState(false, false, false) });
+        ask(gio::BusType::System, "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "Suspend", Some((true,).to_variant()));
     }
     pub fn restart() {
-        let _ = allow();
-        unsafe {
-            let _ = ExitWindowsEx(EWX_REBOOT | EWX_RESTARTAPPS, SHTDN_REASON_FLAG_PLANNED);
-        }
+        manager("Reboot", None);
     }
     pub fn shut_down() {
-        let _ = allow();
-        unsafe {
-            let _ = ExitWindowsEx(EWX_POWEROFF | EWX_HYBRID_SHUTDOWN, SHTDN_REASON_FLAG_PLANNED);
-        }
+        manager("Shutdown", None);
     }
 }
 
-/// Hand memory that was freed, but kept at hand by the heaps, back to the system.
+/// Hand memory that was freed, but kept at hand by the allocator, back to the system.
 pub fn give_back() {
-    use windows::Win32::System::Memory::*;
-    use windows::Win32::System::SystemServices::*;
-    let how = HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, Flags: 0 };
     unsafe {
-        let _ = HeapSetInformation(None, HeapOptimizeResources, Some(&how as *const _ as _), size_of_val(&how));
+        libc::malloc_trim(0);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     #[test]
-    fn knows_the_language_of_windows() {
-        let name = super::ui_language();
+    fn knows_the_language_of_the_desktop() {
+        let name = ui_language();
         assert!(name.len() >= 2 && name.is_ascii(), "{name}");
     }
     #[test]
+    fn a_keyboard_tells_the_language() {
+        let of = ["de+neo", "at", "ch", "ch+fr_nodeadkeys", "be", "ca", "ca+eng", "us+altgr-intl", "latam", "mozc-jp"].map(language_of);
+        assert_eq!(of, ["de", "de", "de", "fr", "fr", "fr", "en", "en", "es", "ja"]);
+    }
+    #[test]
+    fn versions_are_no_endings() {
+        assert_eq!(["/usr/bin/python3.14", "/x/2.1.55", "/x/tool.bin", "org.gnome.Nautilus.desktop"].map(file_stem), ["python3.14", "2.1.55", "tool", "org.gnome.Nautilus"]);
+    }
+    #[test]
     fn sums() {
-        assert_eq!(super::sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+    #[test]
+    fn paths_become_addresses() {
+        assert_eq!(uri("/tmp/a b.png"), "file:///tmp/a%20b.png");
+        assert_eq!(uri("https://example.org/?a=1"), "https://example.org/?a=1");
+    }
+    #[test]
+    fn a_missing_setting_is_no_crash() {
+        assert!(settings("org.example.nothing", "x").is_none());
+        assert!(settings(LOOKS, "no-such-key").is_none());
     }
 }

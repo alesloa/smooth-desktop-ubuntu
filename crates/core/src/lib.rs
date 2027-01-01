@@ -1,4 +1,4 @@
-//! Everything the shell decides without asking Windows. All of it is unit-tested.
+//! Everything the shell decides without asking the desktop. All of it is unit-tested.
 pub mod agents;
 pub mod bubble;
 pub mod calc;

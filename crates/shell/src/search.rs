@@ -5,33 +5,43 @@ use smooth_core::i18n::tr;
 use smooth_core::removal::Remove;
 use smooth_core::{calc, quickadd, search};
 
-/// Pages of Windows settings people look for, with words they might type.
+/// Pages of the system settings people look for, and programs that do what a page does elsewhere.
 const PAGES: &[(&str, &str, char)] = &[
-    ("Display", "ms-settings:display", g::SCREEN),
-    ("Sound", "ms-settings:sound", g::SPEAKER),
-    ("Bluetooth and devices", "ms-settings:bluetooth", g::BLUETOOTH),
-    ("Wi-Fi", "ms-settings:network-wifi", g::WIFI[4]),
-    ("Network and internet", "ms-settings:network", g::NETWORK),
-    ("Wallpaper", "ms-settings:personalization-background", g::PICTURE),
-    ("Colours", "ms-settings:personalization-colors", g::BRUSH),
-    ("Installed apps", "ms-settings:appsfeatures", g::APPS),
-    ("Default apps", "ms-settings:defaultapps", g::APPS),
-    ("Startup apps", "ms-settings:startupapps", g::APPS),
-    ("Windows Update", "ms-settings:windowsupdate", g::RESTART),
-    ("Power and sleep", "ms-settings:powersleep", g::POWER),
-    ("Storage", "ms-settings:storagesense", g::DISK),
-    ("Mouse", "ms-settings:mousetouchpad", g::SETTINGS),
-    ("Keyboard", "ms-settings:easeofaccess-keyboard", g::KEYBOARD),
-    ("Language and region", "ms-settings:regionlanguage", g::GLOBE),
-    ("Date and time", "ms-settings:dateandtime", g::CLOCK),
-    ("Printers and scanners", "ms-settings:printers", g::FILE),
-    ("Accounts", "ms-settings:yourinfo", g::PERSON),
-    ("Privacy and security", "ms-settings:privacy", g::SHIELD),
-    ("Windows Security", "windowsdefender:", g::SHIELD),
-    ("Night light", "ms-settings:nightlight", g::NIGHT),
-    ("Taskbar", "ms-settings:taskbar", g::APPS),
-    ("About this PC", "ms-settings:about", g::INFO),
+    ("Display", "settings:display", g::SCREEN),
+    ("Sound", "settings:sound", g::SPEAKER),
+    ("Bluetooth and devices", "settings:bluetooth", g::BLUETOOTH),
+    ("Wi-Fi", "settings:wifi", g::WIFI[4]),
+    ("Network and internet", "settings:network", g::NETWORK),
+    ("Wallpaper", "settings:background", g::PICTURE),
+    ("Colours", "settings:background", g::BRUSH),
+    ("Installed apps", "settings:applications", g::APPS),
+    ("Default apps", "settings:applications", g::APPS),
+    ("Startup apps", "settings:applications", g::APPS),
+    ("Software updates", "update-manager.desktop", g::RESTART),
+    ("Power and sleep", "settings:power", g::POWER),
+    ("Storage", "org.gnome.baobab.desktop", g::DISK),
+    ("Mouse", "settings:mouse", g::SETTINGS),
+    ("Keyboard", "settings:keyboard", g::KEYBOARD),
+    ("Language and region", "settings:system region", g::GLOBE),
+    ("Date and time", "settings:system datetime", g::CLOCK),
+    ("Printers and scanners", "settings:printers", g::FILE),
+    ("Accounts", "settings:system users", g::PERSON),
+    ("Privacy and security", "settings:privacy", g::SHIELD),
+    ("Security Center", "desktop-security-center_desktop-security-center.desktop", g::SHIELD),
+    ("Night light", "settings:display night-light", g::NIGHT),
+    ("Dock", "settings:ubuntu", g::APPS),
+    ("About this PC", "settings:system about", g::INFO),
 ];
+/// Programs that show what the computer is busy with, and those that show what fills the disk. Ubuntu comes with the
+/// first of each; others may have been chosen instead.
+pub const MONITORS: [&str; 3] = ["net.nokyan.Resources.desktop", "org.gnome.SystemMonitor.desktop", "io.missioncenter.MissionCenter.desktop"];
+pub const CLEANERS: [&str; 2] = ["org.gnome.baobab.desktop", "org.kde.filelight.desktop"];
+/// Shows this screen on another one. The settings have no page for it.
+pub const CASTERS: [&str; 1] = ["org.gnome.NetworkDisplays.desktop"];
+/// The first of these apps that is there.
+pub fn installed(st: &State, ids: &[&str]) -> Option<String> {
+    ids.iter().find(|id| st.app(id).is_some()).map(|id| id.to_string())
+}
 
 fn hit(title: &str, sub: &str, icon: IconRef, kind: &'static str, act: Act, score: i32) -> Hit {
     Hit { title: title.into(), sub: sub.into(), icon, act, kind, more: vec![], score }
@@ -49,22 +59,26 @@ pub fn place(st: &State, id: &str) -> Option<(char, &'static str, Act)> {
     let a = st.app(id);
     let act = match a {
         // A pinned program goes by its path.
-        None if id.contains(":\\") => Act::Reveal(id.into()),
-        Some(a) if a.target.contains(":\\") => Act::Reveal(a.target.clone()),
+        None if id.starts_with('/') => Act::Reveal(id.into()),
+        Some(a) if a.target.starts_with('/') => Act::Reveal(a.target.clone()),
         Some(a) if !a.place.is_empty() => Act::Url(a.place.clone()),
         _ => return None,
     };
     Some((g::FOLDER, tr("Open file location"), act))
 }
+/// Snaps and flatpaks are locked in, and an administrator has no way from there onto the screen of somebody else.
+pub fn can_be_admin(st: &State, id: &str) -> bool {
+    !id.starts_with("steam:") && st.app(id).is_none_or(|a| a.place.is_empty())
+}
 /// What else can be done with an app: to run it, to have it at hand, to be rid of it.
 pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
     let mut run = vec![];
-    if !id.starts_with("steam:") {
+    if can_be_admin(st, id) {
         run.push((g::SHIELD, tr("Run as administrator"), Act::Admin(id.into())));
     }
     run.extend(place(st, id));
-    if let Some((family, _)) = id.split_once('!') {
-        run.push((g::SETTINGS, tr("App settings"), Act::Url(format!("ms-settings:appsfeatures-app?{family}"))));
+    if let Some(name) = id.strip_suffix(".desktop") {
+        run.push((g::SETTINGS, tr("App settings"), Act::Url(format!("settings:applications {name}"))));
     }
     let mut v = vec![];
     let start = crate::views::start::pinned(st).iter().any(|p| p == id);
@@ -73,10 +87,9 @@ pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
     v.push(if bar { (g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.into())) } else { (g::PIN, tr("Pin to the bar"), Act::Pin(id.into())) });
     let gone = match st.app(id).map_or(&Remove::No, |a| &a.remove) {
         Remove::No => vec![],
-        // Steam asks by itself, and the list of Windows has a button of its own.
+        // Steam asks by itself.
         Remove::Steam(_) => vec![(g::DELETE, tr("Uninstall…"), Act::Uninstall(id.into()))],
-        Remove::List => vec![(g::DELETE, tr("Uninstall…"), Act::Url("ms-settings:appsfeatures".into()))],
-        Remove::Package(_) | Remove::Entry(_) => vec![(g::DELETE, tr("Uninstall…"), Act::Open(What::Menu(Menu::Uninstall(id.into()))))],
+        Remove::Entry(_) => vec![(g::DELETE, tr("Uninstall…"), Act::Open(What::Menu(Menu::Uninstall(id.into()))))],
     };
     [run, v, gone]
 }
@@ -113,13 +126,16 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         v.push(hit(&format!("{}: {}", name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
     }
     for a in &st.apps {
-        if let Some(s) = search::score(q, &a.name) {
+        // What an app is for counts too, if words of it begin like that, but less than what it is called.
+        let least = 550 * words.len() as i32;
+        let by_use = || a.words.iter().filter_map(|w| search::score(q, w)).filter(|s| *s >= least).max().map(|s| s / 4);
+        if let Some(s) = search::score(q, &a.name).or_else(by_use) {
             // Something already open or pinned is more likely to be meant.
             let known = st.tasks.iter().any(|t| t.id == a.id) as i32 * 25;
             v.push(app_hit(st, &a.id, s + known));
         }
     }
-    let commands: [(&'static str, char, Act); 13] = [
+    let commands = [
         ("Settings", g::SETTINGS, Act::Open(What::Settings(Page::General))),
         ("Lock", g::LOCK, Act::Session(Session::Lock)),
         ("Sleep", g::MOON, Act::Session(Session::Sleep)),
@@ -128,23 +144,28 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         ("Sign out", g::SIGN_OUT, Act::Session(Session::SignOut)),
         ("Focus", g::FOCUS, Act::Focus),
         ("Quick settings", g::SETTINGS, Act::Open(What::Quick(Quick::Main))),
-        ("Screenshot", g::PICTURE, Act::Url("ms-screenclip:".into())),
+        ("Screenshot", g::PICTURE, Act::Url(SCREENSHOT.into())),
         ("Clipboard", g::STASH, Act::Open(What::Clips)),
         ("Colour picker", g::PICKER, Act::ColorPicker),
-        ("Task Manager", g::SPEED, Act::Url("taskmgr.exe".into())),
+        ("System Monitor", g::SPEED, installed(st, &MONITORS).map_or(Act::None, Act::Launch)),
         ("Weather", g::SUN, Act::Open(What::Weather)),
     ];
     for (name, glyph, act) in commands {
-        if name == "Weather" && st.weather.is_none() {
+        if name == "Weather" && st.weather.is_none() || matches!(act, Act::None) {
             continue;
         }
         if let Some(s) = search::score(q, tr(name)).max(search::score(q, name)) {
             v.push(hit(tr(name), smooth_core::APP, IconRef::Glyph(glyph), tr("Command"), act, s - 30));
         }
     }
-    for (name, url, glyph) in PAGES {
+    for (name, target, glyph) in PAGES {
+        let program = target.ends_with(".desktop");
+        if program && st.app(target).is_none() {
+            continue;
+        }
+        let act = if program { Act::Launch(target.to_string()) } else { Act::Url(target.to_string()) };
         if let Some(s) = search::score(q, tr(name)).max(search::score(q, name)) {
-            v.push(hit(tr(name), tr("Windows settings"), IconRef::Glyph(*glyph), tr("Settings"), Act::Url(url.to_string()), s - 45));
+            v.push(hit(tr(name), tr("System settings"), IconRef::Glyph(*glyph), tr("Settings"), act, s - 45));
         }
     }
     for w in &st.wins {
@@ -212,18 +233,29 @@ mod tests {
         assert!(st.results.iter().filter(|h| !matches!(h.act, Act::Launch(_))).all(|h| h.more.is_empty()));
     }
     #[test]
+    fn an_app_is_found_by_what_it_is_for() {
+        let mut st = state();
+        st.apps[3].words = vec!["arithmetic".into(), "Notes on numbers".into()];
+        let found = |q: &str| results(&st, q).into_iter().filter(|h| matches!(h.act, Act::Launch(_))).map(|h| h.title).collect::<Vec<_>>();
+        assert_eq!(found("arith"), ["Calculator"]);
+        assert!(found("metic").is_empty());
+        // What is called like that comes first.
+        assert_eq!(found("not").last().map(String::as_str), Some("Calculator"));
+    }
+    #[test]
     fn an_app_can_be_found_and_removed() {
         let mut st = state();
         let what = |st: &State, id: &str| with_app(st, id).concat().iter().map(|m| m.1).collect::<Vec<_>>();
         let (at, off) = ("Open file location", "Uninstall…");
         assert!(![at, off].iter().any(|t| what(&st, "notepad").contains(t)));
-        (st.apps[0].target, st.apps[0].remove) = (r"C:\Notes\n.exe".into(), Remove::Entry(Default::default()));
+        (st.apps[0].target, st.apps[0].remove) = ("/opt/notes/n".into(), Remove::Entry(Default::default()));
         assert!([at, off].iter().all(|t| what(&st, "notepad").contains(t)));
         // Nothing goes without a question.
         assert!(with_app(&st, "notepad")[2].iter().all(|m| matches!(&m.2, Act::Open(What::Menu(Menu::Uninstall(id))) if id == "notepad")));
-        (st.apps[1].id, st.apps[1].place) = ("Notion_x!App".into(), r"C:\Apps\Notion".into());
-        assert!([at, "App settings"].iter().all(|t| what(&st, "Notion_x!App").contains(t)));
-        assert!(what(&st, r"D:\tool.exe").contains(&at));
+        (st.apps[1].id, st.apps[1].place) = ("Notion.desktop".into(), "/opt/notion".into());
+        assert!(what(&st, "notepad").contains(&"Run as administrator") && !what(&st, "Notion.desktop").contains(&"Run as administrator"));
+        assert!([at, "App settings"].iter().all(|t| what(&st, "Notion.desktop").contains(t)));
+        assert!(what(&st, "/opt/tool").contains(&at));
     }
     /// Reads the sources, so that no text of the interface is forgotten.
     #[test]
@@ -253,10 +285,10 @@ mod tests {
     fn refresh_drops_uninstalled_apps_and_keeps_files() {
         let mut st = state();
         let mut prev = results(&st, "notep");
-        prev.push(file_hit(&smooth_platform::files::Hit { name: "notes.txt".into(), path: r"C:\notes.txt".into(), folder: false }));
+        prev.push(file_hit(&smooth_platform::files::Hit { name: "notes.txt".into(), path: "/tmp/notes.txt".into(), folder: false }));
         st.apps.retain(|a| a.id != "notepad");
         let after = refresh(&st, "notep", &prev);
         assert!(!after.iter().any(|h| matches!(&h.act, Act::Launch(id) if id == "notepad")));
-        assert!(after.iter().any(|h| matches!(&h.icon, IconRef::File(p) if p == r"C:\notes.txt")));
+        assert!(after.iter().any(|h| matches!(&h.icon, IconRef::File(p) if p == "/tmp/notes.txt")));
     }
 }

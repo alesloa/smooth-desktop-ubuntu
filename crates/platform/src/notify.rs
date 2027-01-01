@@ -1,34 +1,31 @@
 //! Notifications that other apps show.
-use crate::sqlite::Db;
-use crate::Post;
-use smooth_core::looks::Looks;
-use smooth_core::toast::{face, lines, link, Face};
+//!
+//! GNOME gathers them in its message tray, whoever sent them and by whichever way. The extension tells what is in
+//! there, each time that something changes. GNOME keeps them, so nothing is lost when Smooth ends.
+use crate::{bridge, util, Post};
+use serde_json::{json, Value};
+use smooth_core::toast::Face;
 use std::collections::HashSet;
-use std::ffi::CStr;
-use std::fs::File;
-use std::path::PathBuf;
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::time::{Duration, SystemTime};
-use windows::core::*;
-use windows::UI::Notifications::Management::*;
-use windows::UI::Notifications::*;
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Mutex, MutexGuard, Once};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note {
     pub id: u32,
     pub app: String,
+    /// The id of the app; empty when it is none that GNOME knows.
     pub aumid: String,
     pub title: String,
     pub body: String,
     /// Seconds since 1970, UTC.
     pub at: i64,
     pub face: Option<Face>,
-    /// Where a click leads, when the notification says so itself.
-    pub link: Option<String>,
+    /// GNOME shows no banner for it, because it was told not to disturb or not to show those of this app.
+    pub quiet: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// Windows does not let us read them.
+    /// The extension is not there, so nobody lets us read them.
     Denied,
     /// Everything there is, and which of it is new.
     All(Vec<Note>, Vec<u32>),
@@ -38,197 +35,181 @@ pub enum Cmd {
     Look,
     Remove(u32),
     Clear,
+    /// What a click on it is for: the sender does what it had in mind, or its window comes to the front. It is gone
+    /// afterwards, unless the sender wants it to stay.
+    Open(u32),
 }
 
-/// The list that Windows itself keeps.
-fn database() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\Windows\Notifications\wpndatabase.db"))
-}
-type Stamp = (u64, SystemTime);
-/// Changes whenever a notification comes or goes, and costs next to nothing to ask for. The time in the
-/// folder lags behind, only an open file tells the real one.
-fn stamp() -> Option<(Stamp, Option<Stamp>)> {
-    let of = |p: PathBuf| {
-        let m = File::open(p).ok()?.metadata().ok()?;
-        Some((m.len(), m.modified().ok()?))
-    };
-    let db = database()?;
-    // New entries go to a second file first, which is not always there.
-    Some((of(db.clone())?, of(db.with_extension("db-wal"))))
-}
-
-/// Read them from the list that Windows itself keeps. The official way to the words of a notification brings
-/// some builds of Windows 11 down, along with whoever asked, as soon as there are three of them. It also leaves
-/// out the pictures. `None` when the list cannot be read or looks different than expected. `known` are those
-/// from the last time.
-fn read(ids: &[u32], known: &[Note]) -> Option<Vec<Note>> {
-    const ONE: &CStr = c"SELECT n.Payload, h.PrimaryId, n.ArrivalTime FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Id = ?1 ORDER BY n.ArrivalTime DESC LIMIT 1";
-    let db = Db::open(&database()?)?;
-    let mut out = vec![];
-    for id in ids {
-        let Some([xml, sender, at]) = db.rows(ONE, *id as i64)?.pop().and_then(|r| <[String; 3]>::try_from(r).ok()) else { continue };
-        let mut lines = lines(&xml);
-        let title = if lines.is_empty() { String::new() } else { lines.remove(0) };
-        out.push(Note {
-            id: *id,
-            app: known.iter().find(|n| n.aumid == sender).map_or_else(|| crate::apps::sender_name(&sender), |n| n.app.clone()),
-            aumid: sender,
-            title,
-            body: lines.join("\n"),
-            at: at.parse::<i64>().unwrap_or(0) / 10_000_000 - 11_644_473_600,
-            face: face(&xml),
-            link: link(&xml),
-        });
+/// Words with the few tags and signs that a notification may have in them.
+fn plain(markup: &str) -> String {
+    let mut out = String::with_capacity(markup.len());
+    let mut rest = markup;
+    while let Some(i) = rest.find(['<', '&']) {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let (sign, n) = if rest.starts_with('<') { tag(rest).map(|n| (None, n)) } else { entity(rest).map(|(c, n)| (Some(c), n)) }.unwrap_or((rest.chars().next(), 1));
+        out.extend(sign);
+        rest = &rest[n..];
     }
-    Some(out)
+    out + rest
 }
-/// The official way, in case the other one stops working.
-fn ask(n: &UserNotification) -> Result<Note> {
-    // Windows does not say who sent it when the program was not installed as a package.
-    let info = n.AppInfo().ok();
-    let mut lines = vec![];
-    for b in n.Notification()?.Visual()?.Bindings()? {
-        for t in b.GetTextElements()? {
-            let t = t.Text()?.to_string();
-            if !t.trim().is_empty() {
-                lines.push(t.trim().to_string());
-            }
+/// How long the tag at the beginning is, if it is one that notifications may have.
+fn tag(s: &str) -> Option<usize> {
+    // No tag has another one in it. Looking further each time would take minutes for a text full of `<`.
+    let end = 1 + s[1..].find(['<', '>'])?;
+    let name = s[1..end].trim_start_matches('/').split([' ', '/']).next()?;
+    (s[end..].starts_with('>') && ["b", "i", "u", "a", "img"].contains(&name)).then_some(end + 1)
+}
+fn entity(s: &str) -> Option<(char, usize)> {
+    let end = s.bytes().take(12).position(|b| b == b';')?;
+    let c = match &s[1..end] {
+        "quot" => '"',
+        "apos" => '\'',
+        "lt" => '<',
+        "gt" => '>',
+        "amp" => '&',
+        n => {
+            let n = n.strip_prefix('#')?;
+            char::from_u32(n.strip_prefix(['x', 'X']).map_or_else(|| n.parse().ok(), |h| u32::from_str_radix(h, 16).ok())?)?
         }
-    }
-    let title = if lines.is_empty() { String::new() } else { lines.remove(0) };
-    Ok(Note {
-        id: n.Id()?,
-        app: info.as_ref().and_then(|i| i.DisplayInfo().ok()?.DisplayName().ok()).map(|s| s.to_string()).unwrap_or_default(),
-        aumid: info.and_then(|i| i.AppUserModelId().ok()).map(|s| s.to_string()).unwrap_or_default(),
-        title,
-        body: lines.join("\n"),
-        at: n.CreationTime()?.UniversalTime / 10_000_000 - 11_644_473_600,
-        face: None,
-        link: None,
+    };
+    Some((c, end + 1))
+}
+fn note(v: &Value) -> Option<Note> {
+    let all = |k: &str| v[k].as_str().unwrap_or_default();
+    let text = |k: &str| util::beginning(all(k).trim()).to_string();
+    Some(Note {
+        id: v["id"].as_u64()? as u32,
+        app: text("name"),
+        aumid: text("app"),
+        title: text("title"),
+        body: if v["markup"] == true { util::beginning(plain(all("body")).trim()).into() } else { text("body") },
+        at: v["at"].as_i64()?,
+        // Nobody says that a picture is to be round.
+        face: v["face"].as_str().map(|p| Face { path: p.into(), round: false }),
+        quiet: v["quiet"] == true,
     })
 }
 
-/// Removing or clearing a notification through the listener does not always take: Windows keeps handing
-/// the same ones back, so they would reappear. We remember the ids the user got rid of and leave them out
-/// until Windows drops them for good. `present` are the ids it lists now; `cleared` means the user just
-/// cleared everything.
+/// A list that was on its way when the user removed or cleared something still has it, and it would reappear
+/// for a moment. We remember the ids the user got rid of and leave them out until GNOME drops them.
+/// `present` are the ids it lists now; `cleared` means the user just cleared everything.
 fn still_gone(gone: &mut HashSet<u32>, present: &[u32], cleared: bool) {
     if cleared {
         gone.extend(present.iter().copied());
     }
-    // Once Windows forgets one, so do we, so a later notification may reuse its id.
     gone.retain(|id| present.contains(id));
 }
 
-pub fn start(post: Post<Event>) -> Sender<Cmd> {
-    let (tx, rx) = channel();
-    crate::util::thread("notifications", move || {
-        let Ok(l) = UserNotificationListener::Current() else { return post(Event::Denied) };
-        let allowed = |s: Result<UserNotificationListenerAccessStatus>| s.is_ok_and(|s| s == UserNotificationListenerAccessStatus::Allowed);
-        if !allowed(l.GetAccessStatus()) && !allowed(l.RequestAccessAsync().and_then(|a| a.join())) {
-            post(Event::Denied);
+struct Listener {
+    /// Which `start` it belongs to.
+    turn: u32,
+    post: Post<Event>,
+    last: Vec<Note>,
+    /// All ids of the last list, words or not.
+    present: Vec<u32>,
+    gone: HashSet<u32>,
+    /// The next list is worth telling even when nothing in it has changed.
+    forced: bool,
+}
+impl Listener {
+    fn hear(&mut self, list: &Value) {
+        let mut now: Vec<Note> = list["all"].as_array().into_iter().flatten().filter_map(note).collect();
+        self.present = now.iter().map(|n| n.id).collect();
+        still_gone(&mut self.gone, &self.present, false);
+        now.retain(|n| (!n.title.is_empty() || !n.body.is_empty()) && !self.gone.contains(&n.id));
+        now.sort_by_key(|n| std::cmp::Reverse((n.at, n.id)));
+        let mut new: Vec<u32> = list["fresh"].as_array().into_iter().flatten().filter_map(|i| Some(i.as_u64()? as u32)).collect();
+        new.retain(|i| now.iter().any(|n| n.id == *i));
+        if now != self.last || !new.is_empty() || std::mem::take(&mut self.forced) {
+            self.last = now.clone();
+            (self.post)(Event::All(now, new));
         }
-        let mut last: Vec<Note> = vec![];
-        // What there was at the last look, words or not.
-        let (mut looked, mut late): (Vec<u32>, u32) = (vec![], 0);
-        let mut seen: Option<HashSet<u32>> = None;
-        // The ones the user removed or cleared, kept out until Windows stops listing them.
-        let mut gone: HashSet<u32> = HashSet::new();
-        // Still to be done, if the look right after it fails.
-        let (mut cleared, mut forced) = (false, false);
-        let mut looks = Looks::default();
-        loop {
-            // The change event only works for packaged apps, so look every now and then. Every notification
-            // there is costs several calls into another process, so ask first whether anything was written.
-            match rx.recv_timeout(Duration::from_millis(1500)) {
-                Ok(Cmd::Remove(id)) => {
-                    let _ = l.RemoveNotification(id);
-                    gone.insert(id);
-                    forced = true;
-                    looks.again();
-                }
-                Ok(Cmd::Clear) => {
-                    let _ = l.ClearNotifications();
-                    (cleared, forced) = (true, true);
-                    looks.again();
-                }
-                Ok(Cmd::Look) => looks.again(),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(_) => break,
+    }
+    fn obey(&mut self, c: Cmd) {
+        match c {
+            Cmd::Look => bridge::tell("notify.look", Value::Null),
+            Cmd::Remove(id) => {
+                self.gone.insert(id);
+                bridge::tell("notify.remove", json!([id]));
             }
-            // Before the look: what is written during it counts for the next one.
-            if !looks.due(stamp()) {
-                continue;
+            Cmd::Clear => {
+                still_gone(&mut self.gone, &self.present, true);
+                bridge::tell("notify.remove", json!(self.present));
             }
-            if !allowed(l.GetAccessStatus()) {
-                looks.again();
-                continue;
+            Cmd::Open(id) => {
+                self.forced = true;
+                bridge::tell("notify.open", json!(id));
             }
-            let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join()) else {
-                looks.again();
-                continue;
-            };
-            let ids: Vec<u32> = (&list).into_iter().filter_map(|n| n.Id().ok()).collect();
-            still_gone(&mut gone, &ids, cleared);
-            cleared = false;
-            if !forced && seen.is_some() && ids.len() == looked.len() && ids.iter().all(|i| looked.contains(i)) {
-                continue;
+        }
+    }
+}
+fn listener() -> MutexGuard<'static, Option<Listener>> {
+    static ONE: Mutex<Option<Listener>> = Mutex::new(None);
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// GNOME's own banners stay away from now on, until the sender is dropped.
+pub fn start(post: Post<Event>) -> Sender<Cmd> {
+    static HEAR: Once = Once::new();
+    HEAR.call_once(|| {
+        bridge::on("notify.list", |_, v| {
+            if let Some(l) = listener().as_mut() {
+                l.hear(v);
             }
-            let mut now = match read(&ids, &last) {
-                Some(v) => v,
-                None if late < 5 => {
-                    late += 1;
-                    looks.again();
-                    continue;
-                }
-                None => list.into_iter().filter_map(|n| ask(&n).ok()).collect(),
-            };
-            // One that is not written down yet is there the next time. If it never is, that is that.
-            late = if now.len() < ids.len() && late < 5 { late + 1 } else { 0 };
-            looked = if late == 0 {
-                ids
-            } else {
-                looks.again();
-                vec![]
-            };
-            forced = false;
-            now.retain(|n| !n.title.is_empty() || !n.body.is_empty());
-            // Leave out the ones the user got rid of, so a closed panel stays cleared.
-            now.retain(|n| !gone.contains(&n.id));
-            now.sort_by_key(|n| std::cmp::Reverse(n.at));
-            let ids: HashSet<u32> = now.iter().map(|n| n.id).collect();
-            // What was there before we started is not news.
-            let new = seen.as_ref().map_or(vec![], |s| ids.difference(s).copied().collect());
-            seen = Some(ids);
-            if now != last {
-                last = now.clone();
-                post(Event::All(now, new));
+        });
+    });
+    let (tx, rx) = channel();
+    if !bridge::connected() {
+        post(Event::Denied);
+        return tx;
+    }
+    // One after the other: an end that comes late must not end what has begun since.
+    let mut one = listener();
+    let turn = one.as_ref().map_or(1, |l| l.turn + 1);
+    *one = Some(Listener { turn, post, last: vec![], present: vec![], gone: HashSet::new(), forced: false });
+    bridge::tell("notify.start", json!(bridge::socket().parent()));
+    drop(one);
+    crate::util::thread("notifications", move || {
+        for c in rx {
+            if let Some(l) = listener().as_mut().filter(|l| l.turn == turn) {
+                l.obey(c);
             }
+        }
+        let mut one = listener();
+        if one.as_ref().is_some_and(|l| l.turn == turn) {
+            *one = None;
+            bridge::tell("notify.stop", Value::Null);
         }
     });
     tx
+}
+/// Whether GNOME shows its banners all the same, for whoever does not want them in the pill.
+pub fn banners(on: bool) {
+    bridge::tell("notify.banners", json!(on));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
-    fn cleared_notifications_stay_gone_until_windows_drops_them() {
+    fn cleared_notifications_stay_gone_until_gnome_drops_them() {
         let mut gone = HashSet::new();
         // The user clears while 1, 2 and 3 are listed: all are remembered.
         still_gone(&mut gone, &[1, 2, 3], true);
         assert_eq!(gone, HashSet::from([1, 2, 3]));
-        // Windows keeps handing the same ones back: still left out, so the reopened panel is empty.
+        // A list from before that still has them: left out, so the reopened panel is empty.
         still_gone(&mut gone, &[3, 2, 1], false);
         assert_eq!(gone, HashSet::from([1, 2, 3]));
-        // Windows finally drops 2: forgotten, the other two stay out.
+        // GNOME drops 2: forgotten, the other two stay out.
         still_gone(&mut gone, &[1, 3], false);
         assert_eq!(gone, HashSet::from([1, 3]));
         // A genuinely new notification is not held back.
         still_gone(&mut gone, &[1, 3, 4], false);
         assert!(!gone.contains(&4));
-        // Once they all leave, nothing is remembered and an id may be reused.
+        // Once they all leave, nothing is remembered.
         still_gone(&mut gone, &[], false);
         assert!(gone.is_empty());
     }
@@ -238,8 +219,53 @@ mod tests {
         // The user dismissed 7 while 7 and 8 were listed.
         let mut gone = HashSet::from([7]);
         still_gone(&mut gone, &[7, 8], false);
-        assert!(gone.contains(&7), "held back while Windows still lists it");
+        assert!(gone.contains(&7), "held back while GNOME still lists it");
         still_gone(&mut gone, &[8], false);
-        assert!(gone.is_empty(), "forgotten once Windows drops it");
+        assert!(gone.is_empty(), "forgotten once GNOME drops it");
+    }
+
+    #[test]
+    fn reads_the_words() {
+        assert_eq!(plain("<b>Ola</b> &amp; <i>Jan</i> &lt;3 &#380;&#x142;"), "Ola & Jan <3 żł");
+        assert_eq!(plain(r#"see <a href="https://example.org/?a=1&amp;b">this</a><img src="x" alt="y"/>"#), "see this");
+        // Whatever it is instead stays as it is.
+        for x in ["a < b", "1 & 2", "<c>", "&nbsp;", "<", "&", "x &#; <b", "ą<ą>&ą;"] {
+            assert_eq!(plain(x), x);
+        }
+        // However much of it there is, one look is enough.
+        let start = std::time::Instant::now();
+        for x in ["<", "<b ", "&", "&a"] {
+            let x = x.repeat(1 << 18);
+            assert_eq!(plain(&x), x);
+        }
+        assert!(start.elapsed().as_secs() < 5);
+    }
+    #[test]
+    fn a_book_is_cut_where_nobody_reads_on() {
+        let n = note(&json!({ "id": 1, "at": 1, "name": "x", "title": "ż".repeat(9000), "body": "<b>ł</b>".repeat(9000), "markup": true })).unwrap();
+        assert_eq!((n.title.chars().count(), n.body.chars().count()), (5000, 5000));
+        assert!(n.body.chars().all(|c| c == 'ł'));
+    }
+
+    #[test]
+    fn tells_what_is_new_and_nothing_twice() {
+        let heard: Arc<Mutex<Vec<Event>>> = Default::default();
+        let to = heard.clone();
+        let mut l = Listener { turn: 1, post: Arc::new(move |e| to.lock().unwrap().push(e)), last: vec![], present: vec![], gone: HashSet::new(), forced: false };
+        let one = |id: u32, at: i64, title: &str| json!({ "id": id, "name": "Mail", "app": "mail.desktop", "title": title, "body": "a &amp; b", "markup": true, "at": at, "face": null });
+        let ids = |e: &Event| match e {
+            Event::All(v, new) => (v.iter().map(|n| n.id).collect::<Vec<_>>(), new.clone()),
+            Event::Denied => (vec![], vec![]),
+        };
+        let mut hear = |v: Value| {
+            l.hear(&v);
+            heard.lock().unwrap().drain(..).map(|e| ids(&e)).collect::<Vec<_>>()
+        };
+        assert!(hear(json!({ "all": [], "fresh": [] })).is_empty());
+        // The newest comes first, and what says nothing is left out.
+        let two = json!({ "all": [one(1, 10, "x"), one(2, 20, "y"), { "id": 3, "at": 30, "title": " " }], "fresh": [2, 3] });
+        assert_eq!(hear(two.clone()), [(vec![2, 1], vec![2])]);
+        let same = json!({ "all": two["all"], "fresh": [] });
+        assert!(hear(same).is_empty());
     }
 }

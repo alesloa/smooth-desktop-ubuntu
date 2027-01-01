@@ -1,6 +1,6 @@
 [package]
 name = "smooth-platform"
-description = "Everything the shell asks of Windows, one module per feature"
+description = "Everything the shell asks of GNOME and Linux, one module per feature"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,14 @@ license.workspace = true
 
 [dependencies]
 smooth-core.workspace = true
-windows.workspace = true
-windows-core.workspace = true
-windows-collections.workspace = true
+smooth-bridge.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+glib.workspace = true
+gio.workspace = true
+gio-unix.workspace = true
+gdk-pixbuf.workspace = true
+cairo-rs.workspace = true
+libpulse-binding.workspace = true
+ureq.workspace = true
+x11rb.workspace = true

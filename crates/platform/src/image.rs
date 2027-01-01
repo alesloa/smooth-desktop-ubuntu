@@ -1,21 +1,22 @@
-//! Pictures in and out of memory: icons, files, bitmaps.
-use windows::core::*;
-use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::*;
-use windows::Win32::UI::WindowsAndMessaging::*;
+//! Pictures: reading, writing, and the little that is done with them in main memory.
+use crate::{Error, Result};
+use gdk_pixbuf::{prelude::*, Pixbuf, PixbufLoader};
+use std::cell::Cell;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::rc::Rc;
 
 /// Premultiplied BGRA.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Pixels {
     pub w: u32,
     pub h: u32,
     pub bgra: Vec<u8>,
 }
 impl std::fmt::Debug for Pixels {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}x{}", self.w, self.h)
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Pixels({}×{})", self.w, self.h)
     }
 }
 
@@ -72,129 +73,109 @@ impl Pixels {
     }
 }
 
-pub(crate) fn wic() -> Result<IWICImagingFactory> {
-    unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-}
-fn copy_out(f: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> Result<Pixels> {
-    unsafe {
-        let (mut w, mut h) = (0, 0);
-        src.GetSize(&mut w, &mut h)?;
-        if w == 0 || h == 0 {
-            return Err(E_FAIL.into());
-        }
-        let mut src = src.clone();
-        if max > 0 && w.max(h) > max {
-            let k = max as f64 / w.max(h) as f64;
-            (w, h) = (((w as f64 * k) as u32).max(1), ((h as f64 * k) as u32).max(1));
-            let s = f.CreateBitmapScaler()?;
-            s.Initialize(&src, w, h, WICBitmapInterpolationModeFant)?;
-            src = s.cast()?;
-        }
-        let c = f.CreateFormatConverter()?;
-        c.Initialize(&src, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let mut bgra = vec![0u8; w as usize * h as usize * 4];
-        c.CopyPixels(std::ptr::null(), w * 4, &mut bgra)?;
-        Ok(Pixels { w, h, bgra })
-    }
-}
-/// Decode a picture file, scaled down so that its longer side is at most `max` (0: as it is).
-pub fn load(path: &str, max: u32) -> Result<Pixels> {
-    unsafe {
-        let f = wic()?;
-        let d = f.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
-        // Icon files hold several sizes; take the biggest.
-        let mut best: Option<(u32, IWICBitmapFrameDecode)> = None;
-        for i in 0..d.GetFrameCount()?.min(16) {
-            let fr = d.GetFrame(i)?;
-            let (mut w, mut h) = (0, 0);
-            fr.GetSize(&mut w, &mut h)?;
-            if best.as_ref().is_none_or(|b| w > b.0) {
-                best = Some((w, fr));
-            }
-        }
-        let (_, fr) = best.ok_or(Error::from(E_FAIL))?;
-        copy_out(&f, &fr.cast()?, max)
-    }
-}
-pub fn decode(bytes: &[u8], max: u32) -> Result<Pixels> {
-    unsafe {
-        let f = wic()?;
-        let s = f.CreateStream()?;
-        s.InitializeFromMemory(bytes)?;
-        let d = f.CreateDecoderFromStream(&s, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
-        copy_out(&f, &d.GetFrame(0)?.cast()?, max)
-    }
-}
-pub fn save_png(path: &std::path::Path, p: &Pixels) -> Result<()> {
-    unsafe {
-        let f = wic()?;
-        let bmp = f.CreateBitmapFromMemory(p.w, p.h, &GUID_WICPixelFormat32bppPBGRA, p.w * 4, &p.bgra)?;
-        let c = f.CreateFormatConverter()?;
-        c.Initialize(&bmp, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let s = f.CreateStream()?;
-        s.InitializeFromFilename(&HSTRING::from(path.as_os_str()), GENERIC_WRITE.0)?;
-        let e = f.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-        e.Initialize(&s, WICBitmapEncoderNoCache)?;
-        let mut fr = None;
-        e.CreateNewFrame(&mut fr, std::ptr::null_mut())?;
-        let fr = fr.ok_or(Error::from(E_FAIL))?;
-        fr.Initialize(None)?;
-        fr.SetSize(p.w, p.h)?;
-        let mut fmt = GUID_WICPixelFormat32bppBGRA;
-        fr.SetPixelFormat(&mut fmt)?;
-        fr.WriteSource(&c, std::ptr::null())?;
-        fr.Commit()?;
-        e.Commit()
-    }
+/// The most pixels we open, which is more than any camera makes. A file of a few kilobytes can hold a thousand times
+/// as many, and they would fill the memory.
+pub(crate) const MOST: u64 = 1 << 28;
+/// What is said about a picture that is too large to open.
+const HUGE: &str = "a picture of an impossible size";
+
+fn wrong(e: impl std::fmt::Display) -> Error {
+    Error(e.to_string())
 }
 
-/// Pixels of a GDI bitmap. Frees nothing.
-pub fn from_hbitmap(b: HBITMAP) -> Option<Pixels> {
-    unsafe {
-        let mut m = BITMAP::default();
-        if GetObjectW(b.into(), size_of::<BITMAP>() as i32, Some(&mut m as *mut _ as _)) == 0 || m.bmWidth <= 0 || m.bmHeight == 0 {
-            return None;
-        }
-        let (w, h) = (m.bmWidth, m.bmHeight.abs());
-        let mut bi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
-            ..Default::default()
-        };
-        let mut bgra = vec![0u8; w as usize * h as usize * 4];
-        let dc = GetDC(None);
-        let n = GetDIBits(dc, b, 0, h as u32, Some(bgra.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS);
-        ReleaseDC(None, dc);
-        (n != 0).then_some(Pixels { w: w as u32, h: h as u32, bgra })
-    }
-}
-fn premultiply(p: &mut Pixels) {
-    for q in p.bgra.as_chunks_mut::<4>().0 {
-        let a = q[3] as u32;
-        for c in &mut q[..3] {
-            *c = (*c as u32 * a / 255) as u8;
+/// What the system's reader made of a picture, turned the way the camera was held.
+pub fn from_pixbuf(p: &Pixbuf) -> Pixels {
+    let p = p.apply_embedded_orientation().unwrap_or_else(|| p.clone());
+    let (w, h, line, n) = (p.width() as usize, p.height() as usize, p.rowstride() as usize, p.n_channels() as usize);
+    let src = p.read_pixel_bytes();
+    let mut bgra = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for q in src[y * line..][..w * n].chunks_exact(n) {
+            let a = if n == 4 { q[3] as u32 } else { 255 };
+            let by = |v: u8| ((v as u32 * a + 127) / 255) as u8;
+            bgra.extend_from_slice(&[by(q[2]), by(q[1]), by(q[0]), a as u8]);
         }
     }
+    Pixels { w: w as u32, h: h as u32, bgra }
 }
-pub fn from_hicon(icon: HICON) -> Option<Pixels> {
-    unsafe {
-        let mut i = ICONINFO::default();
-        GetIconInfo(icon, &mut i).ok()?;
-        let color = (!i.hbmColor.is_invalid()).then(|| from_hbitmap(i.hbmColor)).flatten();
-        let mask = from_hbitmap(i.hbmMask);
-        let _ = DeleteObject(i.hbmColor.into());
-        let _ = DeleteObject(i.hbmMask.into());
-        let mut p = color?;
-        if p.bgra.as_chunks::<4>().0.iter().all(|q| q[3] == 0) {
-            // An old icon without alpha: the mask says what is transparent.
-            let m = mask?;
-            for (q, m) in p.bgra.as_chunks_mut::<4>().0.iter_mut().zip(m.bgra.as_chunks::<4>().0) {
-                q[3] = if m[0] == 0 { 255 } else { 0 };
-            }
-        }
-        premultiply(&mut p);
-        Some(p)
+/// Decode a picture file, scaled down so that its longer side is at most `max` (0: as it is). A drawing (SVG) is made
+/// in the size asked for.
+pub fn load(path: &str, max: u32) -> Result<Pixels> {
+    let drawn = path.rsplit('.').next().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
+    read(open(path.as_ref())?, max, drawn)
+}
+pub fn decode(bytes: &[u8], max: u32) -> Result<Pixels> {
+    read(bytes, max, false)
+}
+/// A file somebody else has named. It may be a pipe nobody writes into, or a device without an end; opening one is
+/// enough to wait for ever.
+pub(crate) fn open(path: &Path) -> std::io::Result<File> {
+    if std::fs::metadata(path)?.is_file() {
+        File::open(path)
+    } else {
+        Err(std::io::ErrorKind::InvalidInput.into())
     }
 }
+/// Piece by piece, so that what is no picture is left after the first one, however long it is.
+fn read(mut from: impl Read, max: u32, drawn: bool) -> Result<Pixels> {
+    let l = PixbufLoader::new();
+    let huge = Rc::new(Cell::new(false));
+    let seen = huge.clone();
+    // Asked before anything is decoded, so one pass is enough.
+    l.connect_size_prepared(move |l, w, h| {
+        seen.set(too_large(w as u64, h as u64));
+        if seen.get() {
+            l.set_size(1, 1);
+        } else if max > 0 && (drawn || w.max(h) > max as i32) {
+            let k = max as f64 / w.max(h) as f64;
+            let side = |v: i32| ((v as f64 * k).round() as i32).max(1);
+            l.set_size(side(w), side(h));
+        }
+    });
+    let fed = feed(&l, &mut from);
+    // It has to be closed even when it has failed.
+    let closed = l.close().map_err(wrong);
+    if huge.get() {
+        return Err(Error::new(HUGE));
+    }
+    fed.and(closed)?;
+    Ok(from_pixbuf(&l.pixbuf().ok_or_else(|| Error::new("not a picture"))?))
+}
+fn feed(l: &PixbufLoader, from: &mut impl Read) -> Result<()> {
+    let mut piece = vec![0; 1 << 16];
+    let mut first = true;
+    loop {
+        let n = from.read(&mut piece)?;
+        if n == 0 {
+            return Ok(());
+        }
+        if std::mem::take(&mut first) && png_size(&piece[..n]).is_some_and(|(w, h)| too_large(w, h)) {
+            return Err(Error::new(HUGE));
+        }
+        l.write(&piece[..n]).map_err(wrong)?;
+    }
+}
+fn too_large(w: u64, h: u64) -> bool {
+    w * h > MOST
+}
+/// What a PNG file says about its size. The system's reader decodes all of it even when nobody wants it any more, and
+/// no other kind packs so much into so little.
+fn png_size(b: &[u8]) -> Option<(u64, u64)> {
+    let side = |at: usize| Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?) as u64);
+    b.starts_with(b"\x89PNG\r\n\x1a\n").then_some((side(16)?, side(20)?))
+}
+pub fn save_png(path: &std::path::Path, p: &Pixels) -> Result<()> {
+    std::fs::write(path, png(p)?)?;
+    Ok(())
+}
+/// The bytes of a PNG file.
+pub fn png(p: &Pixels) -> Result<Vec<u8>> {
+    let s = cairo::ImageSurface::create_for_data(p.bgra.clone(), cairo::Format::ARgb32, p.w as i32, p.h as i32, p.w as i32 * 4).map_err(wrong)?;
+    let mut out = vec![];
+    s.write_to_png(&mut out).map_err(wrong)?;
+    Ok(out)
+}
+
 /// Trim transparent margins, so icons from different sources end up the same size.
 pub fn trim(p: Pixels) -> Pixels {
     let (w, h) = (p.w as usize, p.h as usize);
@@ -251,5 +232,46 @@ mod tests {
         p.blur(6);
         assert!(p.bgra.iter().all(|v| *v == 100));
         assert_eq!(p.shrink(4, 4).bgra, vec![100; 64]);
+    }
+    #[test]
+    fn a_png_comes_back_as_it_was() {
+        // Blue, half of it transparent, and nothing at all.
+        let p = Pixels { w: 2, h: 2, bgra: [[255, 0, 0, 255], [128, 0, 0, 128], [0, 0, 0, 0], [10, 20, 30, 255]].concat() };
+        assert_eq!(decode(&png(&p).unwrap(), 0).unwrap().bgra, p.bgra);
+        let wide = Pixels { w: 40, h: 10, bgra: vec![255; 1600] };
+        let small = decode(&png(&wide).unwrap(), 20).unwrap();
+        assert_eq!((small.w, small.h), (20, 5));
+        assert!(decode(b"nothing", 0).is_err());
+    }
+    #[test]
+    fn what_is_no_picture_neither_hangs_nor_fills_the_memory() {
+        let at = |name: &str| std::env::temp_dir().join(format!("smooth-{}-{name}", std::process::id()));
+        // Whoever opens a pipe nobody writes into waits for ever, and `/dev/zero` has no end.
+        let pipe = at("pipe");
+        assert_eq!(unsafe { libc::mkfifo(std::ffi::CString::new(pipe.to_str().unwrap()).unwrap().as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let paths = [pipe.to_string_lossy().into_owned(), "/dev/zero".into(), "/tmp".into(), "/does/not/exist".into()];
+        std::thread::spawn(move || paths.iter().for_each(|p| tx.send(load(p, 64).is_err()).unwrap()));
+        for _ in 0..4 {
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(1)), Ok(true));
+        }
+        std::fs::remove_file(&pipe).unwrap();
+        // The beginning of a PNG file that says it is 40000 pixels wide and as high.
+        let mut huge = png(&Pixels { w: 1, h: 1, bgra: vec![0; 4] }).unwrap();
+        huge[16..24].copy_from_slice(&[0, 0, 0x9c, 0x40, 0, 0, 0x9c, 0x40]);
+        assert_eq!(decode(&huge, 64), Err(Error::new(HUGE)));
+    }
+    #[test]
+    fn drawings_are_made_in_the_size_asked_for_and_pictures_only_shrink() {
+        let path = std::env::temp_dir().join(format!("smooth-{}.svg", std::process::id()));
+        std::fs::write(&path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="16" height="8"/></svg>"#).unwrap();
+        let size = |max: u32| load(path.to_str().unwrap(), max).map(|p| (p.w, p.h));
+        assert_eq!((size(0), size(64), size(4)), (Ok((16, 8)), Ok((64, 32)), Ok((4, 2))));
+        std::fs::write(&path, png(&Pixels { w: 30, h: 2, bgra: vec![9; 240] }).unwrap()).unwrap();
+        let other = path.with_extension("png");
+        std::fs::rename(&path, &other).unwrap();
+        let size = |max: u32| load(other.to_str().unwrap(), max).map(|p| (p.w, p.h));
+        assert_eq!((size(0), size(64), size(10)), (Ok((30, 2)), Ok((30, 2)), Ok((10, 1))));
+        std::fs::remove_file(&other).unwrap();
     }
 }

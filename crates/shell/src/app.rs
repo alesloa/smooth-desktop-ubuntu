@@ -22,16 +22,14 @@ use smooth_core::usage::{self, Turn};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
 use smooth_platform as os;
-use smooth_platform::{audio, keys, media, net, notify, power, taskbar, tray, util, wins};
+use smooth_platform::{audio, bridge, keys, media, net, notify, power, taskbar, tray, util, wins, Error, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::Result;
-use windows::Win32::System::WinRT::*;
-use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Things that happen at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +42,6 @@ pub enum Tick {
     Windows,
     /// Is anything covering a screen?
     Look,
-    Cover,
     Tip,
     /// The pointer left a preview.
     Unhover,
@@ -92,7 +89,7 @@ struct TrayMenu {
     focus: MenuFocus,
 }
 
-/// After this many failures the taskbar comes back while we keep trying.
+/// After this many failures GNOME's bars come back while we keep trying.
 const GIVE_BACK: u32 = 3;
 /// How long a login code is offered.
 const CODE: Duration = Duration::from_secs(45);
@@ -110,7 +107,7 @@ pub struct Unsaved {
 }
 
 /// Something is being started. Until its window comes, the keyboard stays where it was, and that may be
-/// with us. Windows lets the new window have it only sometimes: not after the next key, and that is
+/// with us. GNOME lets the new window have it only sometimes: not after the next key, and that is
 /// already the release of Enter; and not if a program hands the work to a copy that is running, as browsers do.
 struct Passing {
     /// Who had the keyboard at the start, and who gets it back if nothing comes.
@@ -143,12 +140,14 @@ impl Services {
 /// How it was started.
 #[derive(Clone, Copy, Default)]
 pub struct Run {
-    /// Beside the Windows taskbar: no keys taken, nothing hidden.
+    /// Beside Ubuntu's own bar and dock: no keys taken, nothing hidden.
     pub trial: bool,
     /// Never take the keyboard; for automatic checks.
     pub hands_off: bool,
     /// Only on these screens: the first is bit 0. None of them means whatever the settings say.
     pub screens: u32,
+    /// So many copies before this one have lost GNOME right away.
+    pub short: u32,
 }
 
 pub struct App {
@@ -218,7 +217,7 @@ pub struct App {
     pub pasting: Option<crate::clips::Pasting>,
     pub flight: Option<crate::clips::Flight>,
     pub shots: smooth_core::stash::ShotOffers,
-    /// What Windows shows the volume in, and whether the pill does it instead.
+    /// What GNOME shows the volume in, and whether the pill does it instead.
     bubble: (isize, smooth_core::bubble::Bubble),
     /// The last version of a screenshot that is being drawn on.
     pub sketch: Option<u64>,
@@ -234,6 +233,8 @@ pub struct App {
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
     quit: bool,
+    /// Start anew after the end.
+    again: bool,
 }
 
 pub fn file(name: &str) -> PathBuf {
@@ -245,12 +246,11 @@ fn power_source_changed(before: Option<power::Battery>, after: Option<power::Bat
 }
 
 impl App {
-    pub fn new(run: Run) -> Result<App> {
+    fn new(run: Run, host: isize) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
         let cfg = Config::load(&file("config.toml"));
         let look = util::system_look();
-        win::register()?;
-        let host = win::host()?;
+        os::clipboard::watch(Arc::new(|()| win::push(Ev::Clipboard)));
         let (link, rx) = Link::new(host);
         let gfx = Gfx::new()?;
         gfx.shared.set_family(&cfg.look.font);
@@ -288,7 +288,7 @@ impl App {
             dirty: topic::ALL,
             timers: vec![],
             unsaved: Unsaved::default(),
-            lister: wins::Lister::default(),
+            lister: wins::Lister,
             walls: HashMap::new(),
             used_up: HashMap::new(),
             agents_at: None,
@@ -331,6 +331,7 @@ impl App {
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
             quit: false,
+            again: false,
         };
         a.tidy();
         if a.st.stash.forget_codes() {
@@ -340,11 +341,10 @@ impl App {
         a.look();
         a.windows();
         a.build()?;
-        // take_over reserves space after asking Explorer to hide its bar. Reserving it
-        // in build would queue a strip helper per screen ahead of that request.
         a.take_over();
         // Everything else arrives while the bar is already there.
         wins::watch(a.link.post(Msg::Windows));
+        wins::hook(a.link.post(Msg::Shell));
         os::privacy::watch(a.link.post(Msg::InUse));
         os::apps::watch(a.link.post(|()| Msg::AppsChanged));
         a.refresh_apps();
@@ -354,6 +354,8 @@ impl App {
         for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
             a.at(t, now);
         }
+        // Whoever does not want new notifications in the pill gets them from GNOME.
+        notify::banners(!a.st.cfg.alerts.in_pill);
         a.arrived();
         if !a.st.cfg.general.welcomed && !run.hands_off {
             a.open(What::Welcome(0), None, None);
@@ -388,29 +390,10 @@ impl App {
     pub fn main_loop(&mut self) {
         while !self.quit {
             let next = self.settle();
-            // The compositor sends what was changed from inside `GetMessageW`. Waiting in any
-            // other way, however similar, leaves its changes lying around until something else happens.
-            unsafe {
-                let mut m = MSG::default();
-                let due = next.is_some_and(|t| t <= Instant::now());
-                if !due {
-                    let ms = next.map_or(60_000, |t| t.saturating_duration_since(Instant::now()).as_millis().min(60_000) as u32 + 1);
-                    SetTimer(Some(util::hwnd(self.host)), 1, ms, None);
-                    if !GetMessageW(&mut m, None, 0, 0).as_bool() {
-                        self.quit = true;
-                    }
-                    // Without this the key that wakes us up types nothing.
-                    let _ = TranslateMessage(&m);
-                    DispatchMessageW(&m);
-                }
-                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                    if m.message == WM_QUIT {
-                        self.quit = true;
-                    }
-                    let _ = TranslateMessage(&m);
-                    DispatchMessageW(&m);
-                }
-            }
+            // What was changed gathers until now, so that what belongs together appears together.
+            smooth_compose::comp::flush();
+            let latest = Instant::now() + Duration::from_secs(60);
+            win::wait(next.map_or(latest, |t| t.min(latest)));
             while let Some(e) = win::next() {
                 self.event(e);
             }
@@ -610,7 +593,6 @@ impl App {
                 self.look_around();
                 self.after(Tick::Look, 2000);
             }
-            Tick::Cover => taskbar::cover_again(),
             Tick::Tip => self.show_tip(),
             Tick::Unhover => {
                 if self.soft {
@@ -726,9 +708,13 @@ impl App {
                     return;
                 }
                 self.active = on;
+                crate::uia::active(self, h, on);
                 if self.tray_menu.is_some() {
                     self.tray_foreground(false);
                     return;
+                }
+                if on && !win::asked() && self.shown.panel.is_none() && self.shown.menu.is_none() {
+                    win::give_back();
                 }
                 // The first click on an icon may bring its program forward; the second one still needs the icon.
                 if !on && self.tray_click.is_some() {
@@ -749,17 +735,16 @@ impl App {
                     }
                 }
             }
-            Ev::Shell(code, h) => self.shell(code, h),
             Ev::Clipboard => {
                 if self.st.cfg.feeds.clipboard {
                     let _ = self.to.clips.send(());
                 }
             }
-            Ev::Settings(what) => {
-                // SPI_SETDESKWALLPAPER
-                if what == 0x14 {
+            Ev::Settings(wallpaper) => {
+                if wallpaper {
                     self.wallpaper();
                 }
+                smooth_core::i18n::set_typed(&util::typed_languages());
                 let look = util::system_look();
                 if look != self.st.look {
                     self.st.look = look;
@@ -790,21 +775,11 @@ impl App {
                     self.refresh_power();
                 }
             }
-            Ev::Explorer => {
-                // A new taskbar knows nothing about the old one, nor about our strips.
-                if !self.run.trial {
-                    taskbar::cover_again();
-                }
-                for s in &mut self.screens {
-                    s.forget_strip();
-                }
-                self.reserve();
-                self.after(Tick::Cover, 1500);
-            }
-            Ev::Strip => {
-                for s in &mut self.screens {
-                    s.check_strip(&self.st);
-                }
+            Ev::Gone => {
+                // Nothing of ours is left there, so a new copy starts from the beginning, as soon as it is let in.
+                self.keep_timer();
+                self.again = true;
+                self.quit();
             }
             Ev::Ending => {
                 self.screen_time();
@@ -819,13 +794,11 @@ impl App {
         }
     }
 
-    fn shell(&mut self, code: u32, h: isize) {
-        const ACTIVATED: [u32; 2] = [4, 0x8004];
-        const FLASH: u32 = 0x8006;
-        if code == FLASH && self.pass_to(h) {
+    fn shell(&mut self, wins::Hook { code, window: h }: wins::Hook) {
+        if code == wins::FLASH && self.pass_to(h) {
             return;
         }
-        if code == FLASH {
+        if code == wins::FLASH {
             if h != self.st.active && self.st.attention.insert(h) {
                 self.dirty |= topic::APPS;
                 if let Some(id) = self.st.owner.get(&h).cloned() {
@@ -834,11 +807,11 @@ impl App {
             }
             return;
         }
-        if ACTIVATED.contains(&code) {
+        if code == wins::ACTIVATED {
             self.activated();
             for s in &self.screens {
                 // A tray app's own popup must be free to appear over Quick settings.
-                if !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
+                if self.tray_menu.as_ref().is_none_or(|menu| menu.input != s.input) {
                     s.raise();
                 }
             }
@@ -902,7 +875,9 @@ impl App {
     /// Another window came to the front.
     fn activated(&mut self) {
         let h = wins::root_owner(wins::foreground());
-        if self.screens.iter().any(|s| s.input == h) || h == 0 {
+        // Once every window is put away nobody is in front, and that lasts. With one in sight it is only a moment.
+        let bare = h == 0 && self.st.wins.iter().all(|w| w.minimized);
+        if self.screens.iter().any(|s| s.input == h) || h == 0 && !bare {
             return;
         }
         if self.st.active != h {
@@ -969,9 +944,9 @@ impl App {
                     self.dirty |= topic::SOUND;
                 }
             }
-            Msg::Schemes((mode, plans)) => {
-                if (st.mode, &st.plans) != (mode, &plans) {
-                    (st.mode, st.plans) = (mode, plans);
+            Msg::Schemes(mode) => {
+                if st.mode != mode {
+                    st.mode = mode;
                     self.dirty |= topic::POWER;
                 }
             }
@@ -981,6 +956,14 @@ impl App {
             }
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
+            Msg::TrayMenu(at, icon, Some(items)) => self.act(Act::Open(What::Menu(Menu::TrayItems(Box::new(icon), items))), at),
+            // The program may still know what to do with the click itself.
+            Msg::TrayMenu(at, icon, None) => {
+                if let Some(s) = self.screen(at.monitor) {
+                    let (x, y) = (s.m.x + (at.x * s.scale).round() as i32, s.m.y + (at.y * s.scale).round() as i32);
+                    tray::click(&icon, tray::Click::Right, x, y, Default::default());
+                }
+            }
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
             Msg::Windows(wins::Change::Foreground) => {
                 self.tray_foreground(false);
@@ -988,17 +971,12 @@ impl App {
                     self.after(Tick::Windows, 40);
                 }
             }
+            Msg::Shell(h) => self.shell(h),
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
             Msg::Windows(wins::Change::Bubble(h)) => {
                 self.bubble.0 = h;
                 if self.bubble.1.window(Instant::now()) {
                     self.instead_of_bubble();
-                }
-            }
-            Msg::Windows(wins::Change::Taskbar) => {
-                if !self.run.trial {
-                    taskbar::cover();
-                    self.after(Tick::Cover, 300);
                 }
             }
             Msg::Stats(s, top) => {
@@ -1198,13 +1176,15 @@ impl App {
             reduced: !sys.animations,
         };
         self.st.pal = Palette::new(dark, accent, cfg.look.tint);
+        let t = self.st.pal.text;
+        tray::ink([t.r, t.g, t.b].iter().fold(0, |n, v| n << 8 | (v * 255.0).round() as u32));
     }
-    /// Without transparency in Windows there is nothing to blur.
+    /// Without transparency on the desktop there is nothing to blur.
     fn solid(&self) -> bool {
         !self.st.look.transparency || self.st.cfg.look.glass == Glass::Solid
     }
     fn wallpaper_glass(&self) -> bool {
-        self.st.cfg.look.glass == Glass::Wallpaper || (self.st.cfg.look.glass == Glass::Live && !util::win11())
+        self.st.cfg.look.glass == Glass::Wallpaper
     }
     pub fn restyle(&mut self) {
         let solid = self.solid();
@@ -1234,6 +1214,9 @@ impl App {
         for m in self.monitors() {
             self.screens.push(Overlay::new(&self.gfx, &self.st, &m)?);
         }
+        if self.screens.is_empty() {
+            self.after(Tick::Display, 2000);
+        }
         for s in &self.screens {
             crate::drop::accept(s.input);
         }
@@ -1251,10 +1234,12 @@ impl App {
     }
     /// Screens came, went or changed size.
     fn rebuild(&mut self) {
-        let same = {
-            let now = self.monitors();
-            now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m)
-        };
+        let now = self.monitors();
+        if now.is_empty() {
+            // GNOME is late with its answer, or every screen is off. The bar stays as it is until there is one.
+            return self.after(Tick::Display, 2000);
+        }
+        let same = now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m);
         if same {
             if self.gfx.recover() {
                 for s in &mut self.screens {
@@ -1265,9 +1250,6 @@ impl App {
                 for s in &mut self.screens {
                     s.check_thumbs();
                 }
-            }
-            for s in &mut self.screens {
-                s.check_strip(&self.st);
             }
             return;
         }
@@ -1298,9 +1280,9 @@ impl App {
         self.look_around();
     }
 
-    /// Something other than the keys has changed the volume, and Windows is about to say so.
+    /// Something other than the keys has changed the volume, and GNOME is about to say so.
     fn instead_of_bubble(&mut self) {
-        // Whoever leaves the volume keys to Windows wants its bubble, and in a game nothing of ours is in the way.
+        // Whoever leaves the volume keys to GNOME wants its bubble, and in a game nothing of ours is in the way.
         if keys::VOLUME.load(Relaxed) && !self.game {
             wins::hide_bubble(self.bubble.0);
             self.volume_shown();
@@ -1315,7 +1297,7 @@ impl App {
         let alt_tab = !self.run.trial && g.alt_tab;
         keys::ALT_TAB.store(alt_tab, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
-        // The list of Windows does the job when ours has nothing to show.
+        // Without a list of ours the keys do what they do in GNOME.
         let clips = g.clips_key && self.st.cfg.feeds.clipboard;
         keys::CLIPS.store(on && clips, Relaxed);
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
@@ -1332,7 +1314,6 @@ impl App {
         let on = !self.run.trial;
         if on && g.replace_taskbar {
             taskbar::hide();
-            self.after(Tick::Cover, 500);
             // Better before there is a tray host of ours in between, but not at any price.
             taskbar::finish(Duration::from_millis(300));
             tray::start(self.link.post(Msg::Tray));
@@ -1359,8 +1340,8 @@ impl App {
             jobs::apps(&self.link);
         }
     }
-    /// Look at the apps again in `ms`, and twice more: Windows takes some seconds to put a new shortcut into its own
-    /// list, or to drop one, and does not say when it has.
+    /// Look at the apps again in `ms`, and twice more: a package is put in place, or taken away, one file after the
+    /// other, and nobody says when it is done.
     fn apps_changed(&mut self, ms: u64) {
         self.apps_at = None;
         self.apps_again = vec![10_000, 4000];
@@ -1398,11 +1379,11 @@ impl App {
             let own = smooth_core::tasks::own_shortcut(&w.aumid, &st.shortcuts, &apps).map(str::to_string);
             let app = || smooth_core::tasks::match_app(&w.aumid, &w.exe, &apps).map(|i| st.apps[i].id.clone());
             let id = own.or_else(app).unwrap_or_else(|| {
-                // A pinned program that is not in the app list goes by its path.
-                if !w.exe.is_empty() {
-                    w.exe.clone()
-                } else {
+                // A program that is not in the app list goes by what GNOME knows it as, or else by its path.
+                if w.exe.is_empty() || w.aumid.ends_with(".desktop") {
                     w.aumid.clone()
+                } else {
+                    w.exe.clone()
                 }
             });
             owner.insert(w.hwnd, id);
@@ -1417,12 +1398,16 @@ impl App {
         }
         let tasks = smooth_core::tasks::arrange(&mut st.order, &pins, &pairs, &st.cfg.bar.hidden_apps);
         for id in owner.values() {
-            if id.contains(":\\") && !st.apps.iter().any(|a| a.id == *id) && !st.names.contains_key(id) {
+            if id.starts_with('/') && !st.apps.iter().any(|a| a.id == *id) && !st.names.contains_key(id) {
                 st.names.insert(id.clone(), util::file_stem(id));
                 jobs::describe(&self.link, id.clone());
+            } else if id.ends_with(".desktop") && !st.apps.iter().any(|a| a.id == *id) && !st.names.contains_key(id) {
+                // One that is hidden from the menu has a name all the same.
+                let name = os::apps::sender_name(id);
+                st.names.insert(id.clone(), if name.is_empty() { util::file_stem(id) } else { name });
             }
         }
-        for t in smooth_core::tasks::opened(&st.tasks, &tasks).filter(|t| t.id.contains(":\\") && st.icons.borrow().contains_key(&t.id)) {
+        for t in smooth_core::tasks::opened(&st.tasks, &tasks).filter(|t| t.id.starts_with('/') && st.icons.borrow().contains_key(&t.id)) {
             // Its picture was looked for while there was no window to ask.
             self.to.loader.load(t.id.clone(), t.windows.first().copied());
         }
@@ -1463,7 +1448,7 @@ impl App {
         }
         let front_is_game = !covered.is_empty() && {
             let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
-            let known = exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
+            let known = exe.contains("/steamapps/common/") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
             wins::fullscreen(front).is_some() && known || wins::game_running()
         };
         let front_is_shell_overlay = self.game && !front_is_game && wins::shell_overlay(front);
@@ -1664,9 +1649,9 @@ impl App {
             self.prepare(&what);
         }
         self.dirty |= topic::VIEW;
-        // A game can keep recentering the pointer until it loses foreground focus.
+        // A game can hold on to the pointer until it loses the keyboard.
         let switcher = what == What::Switcher;
-        if !self.run.hands_off && (!switcher || self.game || wins::fullscreen(wins::foreground()).is_some() || win::cursor_confined()) {
+        if !self.run.hands_off && (!switcher || self.game || wins::fullscreen(wins::foreground()).is_some()) {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
                 let front = wins::foreground();
                 if front != h {
@@ -1676,7 +1661,6 @@ impl App {
                     win::focus(h);
                 }
                 if switcher && wins::foreground() == h {
-                    win::release_cursor();
                     self.switch_cursor = Some(self.pointer());
                 }
             }
@@ -1767,11 +1751,12 @@ impl App {
         self.dirty |= topic::VIEW;
         self.later(Tick::Trim, 5000);
         let mine = wins::foreground();
-        if back && self.before != 0 && self.screens.iter().any(|s| s.input == mine) {
-            // The window that was in front may be the one that was just closed.
+        if back && self.screens.iter().any(|s| s.input == mine) {
+            // The window that was in front may be the one that was just closed, or there was none.
             let next = Some(self.before).filter(|w| wins::exists(*w)).or_else(|| self.st.wins.iter().find(|w| !w.minimized && wins::exists(w.hwnd)).map(|w| w.hwnd));
-            if let Some(w) = next {
-                wins::activate(w);
+            match next {
+                Some(w) if self.before != 0 => wins::activate(w),
+                _ => win::give_back(),
             }
         }
         self.before = 0;
@@ -1840,8 +1825,7 @@ impl App {
     }
     /// Let the pill say something.
     pub fn toast(&mut self, n: notify::Note) {
-        // The same thing said twice: by a program and by the phone, or as a balloon that Windows
-        // turns into a notification.
+        // The same thing said twice: by a program and by the phone, or by its tray icon as well.
         let text = format!("{}\n{}", n.title, n.body);
         let again = self.said.0 == text && self.said.1.elapsed() < Duration::from_secs(4);
         self.said = (text, Instant::now());
@@ -1862,14 +1846,14 @@ impl App {
                 return;
             }
         }
-        if self.st.cfg.alerts.in_pill && !self.quiet() {
+        if self.st.cfg.alerts.in_pill && !self.quiet() && !n.quiet {
             self.st.toast = Some(Toast { note: n, until: Instant::now() + secs, to: To::Sender });
             self.dirty |= topic::NOTES;
         }
     }
     /// A message of our own.
     pub fn say(&mut self, title: &str, body: &str) {
-        let n = notify::Note { id: 0, app: smooth_core::APP.into(), aumid: String::new(), title: title.into(), body: body.into(), at: util::now(), face: None, link: None };
+        let n = notify::Note { id: 0, app: smooth_core::APP.into(), aumid: String::new(), title: title.into(), body: body.into(), at: util::now(), face: None, quiet: false };
         self.st.toast = Some(Toast { note: n, until: Instant::now() + Duration::from_secs(self.st.cfg.alerts.seconds as u64), to: To::Sender });
         crate::uia::announce(self, &format!("{title} {body}"));
         self.dirty |= topic::NOTES;
@@ -1913,12 +1897,12 @@ impl App {
         let front = wins::foreground();
         let foreground = if front == menu.input {
             Foreground::Panel
-        } else if wins::pid(util::hwnd(front)) == menu.pid {
+        } else if wins::pid(front) == menu.pid {
             Foreground::Owner
         } else {
             Foreground::Elsewhere
         };
-        match menu.focus.change(foreground, settled, wins::exists(menu.window)) {
+        match menu.focus.change(foreground, settled, self.st.tray.iter().any(|i| i.hwnd == menu.window)) {
             tray_menu::Action::KeepWaiting => {}
             tray_menu::Action::TrackOwner => {
                 menu.focus = MenuFocus::App;
@@ -1955,7 +1939,7 @@ impl App {
                 let id = self.st.apps.iter().find(|a| a.target.eq_ignore_ascii_case(&exe)).map_or(exe, |a| a.id.clone());
                 if !self.st.cfg.alerts.muted.contains(&id) {
                     let app = self.st.app_name(&id);
-                    self.toast(notify::Note { id: 0, app, aumid: id, title, body, at: util::now(), face: None, link: None });
+                    self.toast(notify::Note { id: 0, app, aumid: id, title, body, at: util::now(), face: None, quiet: false });
                 }
             }
         }
@@ -2093,9 +2077,7 @@ impl App {
 
     fn timer_done(&mut self) {
         let Some(t) = self.st.timer.take() else { return };
-        unsafe {
-            let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
-        }
+        win::sound("complete");
         let len = smooth_core::i18n::exact(t.total);
         self.say(if t.focus { tr("Focus is over") } else { tr("Time is up") }, &len);
         self.dirty |= topic::TIMER;
@@ -2154,8 +2136,12 @@ impl App {
         }
         if now.reads_notifications() != self.to.notes.is_some() {
             self.to.notes = now.reads_notifications().then(|| notify::start(self.link.post(Msg::Notes)));
+            notify::banners(!now.alerts.in_pill);
             self.st.notes.clear();
             self.st.notes_denied = false;
+        }
+        if was.alerts.in_pill != now.alerts.in_pill {
+            notify::banners(!now.alerts.in_pill);
         }
         if was.alerts.agents != now.alerts.agents {
             self.after(Tick::Agents, 0);
@@ -2238,23 +2224,90 @@ impl App {
 }
 
 /// Whether Smooth should step aside for a game.
-/// While already stepped aside, keep hands off as long as a native Windows shell overlay (Start
-/// menu, Search, Task View) holds foreground focus so a second `Win` press closes the native menu
-/// instead of opening Smooth's bar and Start menu underneath it.
+/// While already stepped aside, keep hands off as long as something of GNOME itself (the overview, a
+/// search) holds foreground focus so a second `Super` press closes it instead of opening Smooth's
+/// bar and Start menu underneath it.
 fn step_aside_game(enabled: bool, was_game: bool, covered: bool, front_is_game: bool, front_is_shell_overlay: bool) -> bool {
     enabled && (covered && front_is_game || was_game && front_is_shell_overlay)
 }
 
-/// Start the interface and stay in it until the end.
-pub fn start(run: Run) -> Result<()> {
-    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
-    // Animations need it for as long as the thread runs.
-    let _queue =
-        unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
-    // For dragging things onto the bar.
-    unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
-    App::new(run)?.main_loop();
-    Ok(())
+/// Start the interface and stay in it until the end. With a number: start another copy, GNOME has lost sight of this
+/// one, and `Run::short` is that for it.
+pub fn start(run: Run) -> Result<Option<u32>> {
+    win::register();
+    let host = win::host()?;
+    let who = serde_json::json!({ "home": util::data_dir(), "trial": run.trial });
+    let mut hello = bridge::connect(who.clone());
+    if let Some(e) = hello.is_err().then(crate::install::obstacle).flatten() {
+        return Err(e);
+    }
+    // After signing in GNOME may still be busy with its extensions.
+    if hello.is_err()
+        && !wait_for(Some(PATIENCE), || {
+            hello = bridge::connect(who.clone());
+            hello.is_ok()
+        })
+    {
+        // Either somebody wants us to end, or there is nobody to talk to.
+        return if !ASKED.load(Relaxed) { Err(crate::install::absent()) } else { Ok(None) };
+    }
+    if let Some(text) = crate::install::outdated(&hello?) {
+        crate::install::failed(&Error::new(text));
+    }
+    let since = Instant::now();
+    let mut a = App::new(run, host)?;
+    a.main_loop();
+    let again = a.again;
+    drop(a);
+    let short = if since.elapsed() < SHORT { run.short + 1 } else { 0 };
+    if again && short > CIRCLES {
+        return Err(Error::new(tr("GNOME has ended the connection right away")));
+    }
+    // Whoever comes next has to find somebody to talk to. An open door is not enough: it may be about to close.
+    Ok((again && wait_for(None, || bridge::connect(who.clone()).is_ok())).then_some(short))
+}
+/// Somebody wanted us to end before we had begun.
+static ASKED: AtomicBool = AtomicBool::new(false);
+/// Whoever loses GNOME sooner than this may have something wrong with it. Or somebody goes through the list of
+/// extensions: each time one is switched off, GNOME takes away those that came after it for a moment.
+const SHORT: Duration = Duration::from_secs(10);
+/// So often in a row it is worth starting again all the same. After that we would go round in circles.
+const CIRCLES: u32 = 5;
+/// How long GNOME may take to let us in.
+const PATIENCE: Duration = Duration::from_secs(15);
+
+/// Ask twice a second until it is so. `false` when the time is over, when GNOME has ended, or when somebody wants us
+/// to end.
+fn wait_for(time: Option<Duration>, mut so: impl FnMut() -> bool) -> bool {
+    let since = Instant::now();
+    while gnome() && time.is_none_or(|t| since.elapsed() < t) {
+        if so() {
+            return true;
+        }
+        let until = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < until {
+            win::wait(until);
+            while let Some(e) = win::next() {
+                if e == Ev::Call(Call::Quit) {
+                    ASKED.store(true, Relaxed);
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+/// Whether GNOME Shell runs in this session.
+pub fn gnome() -> bool {
+    use gio::prelude::*;
+    let ask = || {
+        let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+        let name = Some(&("org.gnome.Shell",).to_variant()).cloned();
+        let dbus = "org.freedesktop.DBus";
+        let r = bus.call_sync(Some(dbus), "/org/freedesktop/DBus", dbus, "NameHasOwner", name.as_ref(), None, gio::DBusCallFlags::NONE, 2000, gio::Cancellable::NONE);
+        r.ok()?.try_child_value(0)?.get::<bool>()
+    };
+    ask().unwrap_or(false)
 }
 
 fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BANDS]) -> Option<[f32; os::audio::BANDS]> {
