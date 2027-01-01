@@ -177,7 +177,10 @@ pub(crate) fn start() {
     std::mem::forget((system, watch));
 }
 fn refresh() {
-    crate::lang::forget();
+    // A window keeps the words it was built with, so the language stays for as long as there is one.
+    if gtk::Window::list_toplevels().is_empty() {
+        crate::lang::forget();
+    }
     let p = read();
     if NOW.replace(Some(p)) != Some(p) {
         sheet();
