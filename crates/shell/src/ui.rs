@@ -29,7 +29,6 @@ pub mod g {
     pub const BELL: char = '\u{EA8F}';
     pub const CALENDAR: char = '\u{E787}';
     pub const ADD: char = '\u{E710}';
-    pub const DOWNLOAD: char = '\u{E896}';
     pub const DELETE: char = '\u{E74D}';
     pub const PIN: char = '\u{E718}';
     pub const UNPIN: char = '\u{E77A}';
@@ -48,6 +47,7 @@ pub mod g {
     pub const PASTE: char = '\u{E77F}';
     pub const CAMERA: char = '\u{E722}';
     pub const MIC: char = '\u{E720}';
+    pub const BOLT: char = '\u{E945}';
     pub const SUN: char = '\u{E706}';
     pub const NIGHT: char = '\u{F08C}';
     pub const TIMER: char = '\u{E916}';
@@ -69,6 +69,11 @@ pub mod g {
     pub const TEXT: char = '\u{E8D2}';
     pub const MORE: char = '\u{E712}';
     pub const LEAF: char = '\u{EC0A}';
+    pub const PULSE: char = '\u{E9D9}';
+    pub const SYSTEM: char = '\u{E770}';
+    pub const DEVICES: char = '\u{E772}';
+    pub const TOOLS: char = '\u{EC7A}';
+    pub const PROMPT: char = '\u{E756}';
     pub const SPEED: char = '\u{EC4A}';
     pub const CODE: char = '\u{E943}';
     pub const HOME: char = '\u{E80F}';
@@ -77,7 +82,6 @@ pub mod g {
     pub const FOCUS: char = '\u{F272}';
     pub const TODO: char = '\u{E9D5}';
     pub const STASH: char = '\u{F0E3}';
-    pub const BOLT: char = '\u{E945}';
     pub const SCREEN: char = '\u{E7F4}';
     pub const PLACE: char = '\u{E707}';
     pub const CAST: char = '\u{EC15}';
@@ -86,6 +90,8 @@ pub mod g {
     pub const EDIT: char = '\u{E70F}';
     pub const KEY: char = '\u{E8D7}';
     pub const STOP: char = '\u{E71A}';
+    pub const VIDEO: char = '\u{E714}';
+    pub const DOWNLOAD: char = '\u{E896}';
     pub const BATTERY: [char; 11] = ['\u{E850}', '\u{E851}', '\u{E852}', '\u{E853}', '\u{E854}', '\u{E855}', '\u{E856}', '\u{E857}', '\u{E858}', '\u{E859}', '\u{E83F}'];
     pub const CHARGING: [char; 11] = ['\u{E85A}', '\u{E85B}', '\u{E85C}', '\u{E85D}', '\u{E85E}', '\u{E85F}', '\u{E860}', '\u{E861}', '\u{E862}', '\u{E83E}', '\u{EA93}'];
 }
@@ -112,6 +118,8 @@ pub struct Spot {
     pub role: Role,
     /// Corner radius of the hover highlight; `None`: no highlight.
     pub glow: Option<f32>,
+    /// Its shape is painted too, and does not move: then the highlight lies exactly on that.
+    pub solid: bool,
     /// A slider's value.
     pub value: f32,
     /// Shown in a bubble while hovering.
@@ -122,6 +130,13 @@ pub struct Spot {
     pub take: Option<u64>,
     /// The sprite that gives way when this is pressed.
     pub pic: Option<String>,
+}
+
+impl Spot {
+    /// Where its highlight goes, in pixels: on whole ones, unless what it lies on is not.
+    pub fn frame(&self, k: f32) -> Rect {
+        if self.solid { self.r.scale(k) } else { crate::surface::px(self.r, k) }
+    }
 }
 
 /// A picture that keeps its identity between redraws, so it can glide to its new place.
@@ -154,6 +169,17 @@ impl PartialEq for Drawn {
     }
 }
 
+/// The end of a text field with the letter that was just typed. It is not painted with the rest, but fades in by itself.
+#[derive(Clone, PartialEq)]
+pub struct Letter {
+    pub id: u32,
+    pub text: String,
+    /// Where it can be seen, and how far to the left of that the text begins.
+    pub at: Rect,
+    pub before: f32,
+    pub style: TextStyle,
+}
+
 /// Everything a view declares besides what it paints.
 #[derive(Default, Clone)]
 pub struct Out {
@@ -163,11 +189,16 @@ pub struct Out {
     pub caret: Option<Rect>,
     /// The selection frame; it glides between places.
     pub ring: Option<(Rect, f32)>,
+    /// What is selected, where no frame says so.
+    pub chosen: Option<Rect>,
     pub sprites: Vec<Sprite>,
     pub wave: Option<(Rect, Color)>,
+    /// The places of the pins in Start, while one of them is being moved too.
+    pub pin_cells: Vec<Rect>,
     pub thumbs: Vec<(isize, Rect)>,
     /// Text too long for its place: it scrolls by.
     pub marquee: Option<(Rect, String, TextStyle)>,
+    pub letter: Option<Letter>,
     /// Text fields: where the text starts, how wide it is, its size.
     pub edits: Vec<(Field, Rect, f32)>,
 }
@@ -178,6 +209,8 @@ pub struct Ui<'a, 'p> {
     pub c: Palette,
     pub out: Out,
     pub ctx: Ctx,
+    /// On the bar every highlight has the corners of the islands, even one that is as wide as it is high.
+    pub bar: bool,
 }
 
 /// What depends on the screen the view is on.
@@ -199,7 +232,7 @@ pub enum Kind {
 
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
-        Ui { p, st, c: st.pal, out: Out::default(), ctx }
+        Ui { p, st, c: st.pal, out: Out::default(), ctx, bar: false }
     }
     pub fn style(size: f32, weight: u16, color: Color, align: Align) -> TextStyle {
         TextStyle { size, weight, align, color, wrap: false }
@@ -224,6 +257,8 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// Make an area clickable.
     pub fn spot(&mut self, r: Rect, label: &str, glow: f32, act: Act) -> &mut Spot {
+        let glow = if self.bar { glow.min(r.w.min(r.h) / 2.0) * smooth_compose::painter::corners() } else { smooth_compose::painter::rounded(r, glow) };
+        let solid = !self.bar && self.p.boxed(r);
         self.out.spots.push(Spot {
             r,
             act,
@@ -232,6 +267,7 @@ impl<'a, 'p> Ui<'a, 'p> {
             detail: String::new(),
             role: Role::Button,
             glow: Some(glow),
+            solid,
             value: 0.0,
             tip: None,
             drag: None,
@@ -241,8 +277,19 @@ impl<'a, 'p> Ui<'a, 'p> {
         self.out.spots.last_mut().unwrap()
     }
     pub fn icon_button(&mut self, r: Rect, glyph: char, label: &str, act: Act) -> &mut Spot {
-        self.p.icon(glyph, r, 15.0, self.c.dim);
+        self.sign(glyph, r, 15.0, self.c.dim);
         self.spot(r, label, r.h / 2.0, act)
+    }
+    /// An icon in the middle of the highlight that `r` gets under the pointer.
+    pub fn sign(&self, glyph: char, r: Rect, size: f32, col: Color) {
+        // On the same whole pixels as the highlight, or it would not be in its middle.
+        let q = crate::surface::px(r, self.p.scale).scale(1.0 / self.p.scale);
+        match glyph {
+            g::CLOSE => self.p.cross(q.cx(), q.cy(), 5.0, 1.2, col),
+            // The middle of a triangle is not the middle of its box.
+            g::PLAY => self.p.icon(glyph, r, size, col),
+            _ => self.p.icon_mid(glyph, q, size, col),
+        }
     }
     pub fn button(&mut self, r: Rect, glyph: Option<char>, label: &str, kind: Kind, act: Act) -> &mut Spot {
         let (bg, fg) = match kind {
@@ -282,7 +329,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         let q = r.h / 2.0;
         self.p.fill(r, q, self.c.track);
         let fill = rect(r.x, r.y, (r.h + (r.w - r.h) * v).max(r.h), r.h);
-        self.p.fill(fill, q, self.c.accent);
+        self.p.fill_part(fill, r, q, self.c.accent);
         if let Some(gl) = glyph {
             self.p.icon(gl, rect(r.x, r.y, r.h, r.h), (r.h * 0.44).min(17.0), self.c.on_accent);
         }
@@ -305,7 +352,7 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     pub fn field(&mut self, r: Rect, f: Field, placeholder: &str, glyph: Option<char>, size: f32) {
         let on = self.st.field == Some(f);
-        self.p.fill(r, (r.h / 2.0).min(14.0), if on { self.c.raised } else { self.c.well });
+        self.p.fill(r, (r.h / 2.0).min(if f == Field::Search { 19.0 } else { 14.0 }), if on { self.c.raised } else { self.c.well });
         let mut a = r.inset(14.0, 0.0);
         if let Some(gl) = glyph {
             self.p.icon(gl, a.cut_left(18.0), 15.0, self.c.dim);
@@ -314,6 +361,11 @@ impl<'a, 'p> Ui<'a, 'p> {
         let s = self.spot(r, placeholder, 14.0, Act::Field(f));
         s.role = Role::Field;
         s.glow = None;
+        if f == Field::FolderName {
+            // Its name stays in the middle, also while it is written.
+            let w = self.p.measure(self.st.draft(f), size, 400).max(self.p.measure(placeholder, size, 400) * self.st.draft(f).is_empty() as u8 as f32) + 8.0;
+            a = a.center(w.min(a.w), a.h);
+        }
         self.edit(a, f, placeholder, size);
     }
     /// The text of a field, its selection, inline IME composition and caret.
@@ -341,13 +393,22 @@ impl<'a, 'p> Ui<'a, 'p> {
         };
         // Keep the caret in view.
         let shift = (caret - a.w + 4.0).max(0.0);
+        // The letter that was just typed is left to the compositor, which lets it fade in.
+        let new = self.st.typed.filter(|t| on && t.0 == f && shift == 0.0 && preedit.is_none() && marked.is_none() && t.1 + 1 == shown.chars().count());
+        let new = new.map(|(_, from, id)| (x(from), x(from + 1), id));
         self.out.edits.push((f, rect(a.x - shift, a.y, a.w + shift, a.h), size));
         self.p.clip(a.inset(-1.0, 0.0));
         if let Some((l, r)) = marked.filter(|_| on) {
             self.p.fill(rect(a.x + l - shift, a.cy() - size * 0.75, r - l, size * 1.5), 4.0, self.c.accent.alpha(0.35));
         }
         if !shown.is_empty() {
-            self.text(&shown, rect(a.x - shift, a.y, a.w + shift + 1000.0, a.h), size, 400, self.c.text);
+            let all = rect(a.x - shift, a.y, a.w + shift + 1000.0, a.h);
+            if let Some((before, end, id)) = new {
+                self.p.unclip();
+                self.p.clip(rect(a.x - 1.0, a.y, before + 1.0, a.h));
+                self.out.letter = Some(Letter { id, text: shown.clone(), at: rect(a.x + before, a.y, end - before + 2.0, a.h), before, style: Self::style(size, 400, self.c.text, Align::Left) });
+            }
+            self.text(&shown, all, size, 400, self.c.text);
         }
         if let Some((l, r)) = preedit {
             let y = a.cy() + size * 0.65;

@@ -7,37 +7,59 @@ use smooth_core::i18n::tr;
 use smooth_core::ics::{self, Event};
 use smooth_core::removal::Remove;
 use smooth_core::stash::{is_shot, Picture, StashKind};
-use smooth_core::usage::{self, Plan};
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
 use smooth_platform::util::{data_dir, hwnd, thread, to_local};
 use smooth_platform::Post;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// Everything that arrives from other threads.
+/// Where a dropped program is pinned.
+pub enum PinTo {
+    Start,
+    Bar(Option<String>),
+}
 pub enum Msg {
     Key(os::keys::Key),
+    /// Programs that were dropped, and where: in Start, or on the bar before this app. And the files that turned out to be none.
+    Pinned(Vec<smooth_core::tasks::Shortcut>, PinTo, Vec<String>),
+    Gesture(smooth_core::gesture::Gesture),
     Track(Option<os::media::Track>),
     Players(Vec<os::media::Player>),
-    Levels([f32; os::audio::BANDS]),
+    Levels(os::audio::Levels),
     Sound(os::audio::Sound),
     Net(os::net::Net),
     Screens(Vec<os::power::Screen>),
     Schemes((Option<os::power::Mode>, Vec<os::power::Plan>)),
     InUse(os::privacy::InUse),
     Notes(os::notify::Event),
+    /// This app was told that a notification of it was clicked, or nobody in it listens.
+    Told(String, bool),
+    /// Whether an administrator could end the start with Windows.
+    Autostart(bool),
     Tray(os::tray::Event),
     Windows(os::wins::Change),
     Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
+    Top(Vec<os::stats::Process>),
+    Release(crate::update::Answer),
+    /// The new version is here and works, or what went wrong.
+    Fetched(Result<smooth_core::release::Version, String>),
+    /// It has taken the place of this one, which can end.
+    Swapped(Result<(), String>),
+    /// Permanent mode was switched, or not.
+    Permanent(crate::permanent::Outcome),
+    /// How much memory the cleaning gave.
+    Freed(u64),
     Copied(Copied),
     /// The pointer moves with something dragged out of the stash.
     Dragged,
+    /// A button of the mouse is held down.
+    Held,
     /// It has been let go; `true` when somebody took it.
     Taken(bool),
     Icon(String, Option<Pixels>),
@@ -55,18 +77,17 @@ pub enum Msg {
     Towns(Vec<Town>),
     Events(Vec<Event>),
     Github(Vec<(Date, u8, u32)>),
-    Limits(Vec<Plan>, Found),
-    Release(crate::update::Answer),
-    /// How much of the new version is here, 0–1.
-    Fetched(f32),
-    /// It is in place, or what went wrong.
-    Updated(Result<(), String>),
     /// The threads of T3 Code, if they could be read.
     Agents(Option<Vec<Agent>>),
     /// A small picture of the desktop, its colour, and blurred ones for glass, by screen.
     Wallpaper(Pixels, Option<Color>, Vec<(isize, Pixels)>),
     Wallpapers(Vec<String>),
+    /// Windows shows another picture than before.
+    OtherWallpaper,
     ChosenIcon(String, String),
+    ChosenTasks(String),
+    /// An app that Windows would not start, and what it says about that.
+    Refused(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
 }
@@ -102,24 +123,27 @@ impl Link {
     }
 }
 
-/// Loads pictures. Windows takes some 35 ms for one icon of a store app, hence several threads.
-pub struct Loader(Sender<(String, Option<isize>)>);
+/// Loads pictures. Windows takes some 35 ms for one icon of a store app, hence several threads. What was asked
+/// for last comes first: that is what is on the screen now.
+pub struct Loader(Arc<(Mutex<Vec<(String, Option<isize>)>>, Condvar)>);
 impl Loader {
     pub fn new(link: &Link) -> Loader {
-        let (tx, rx) = channel::<(String, Option<isize>)>();
-        let rx = Arc::new(Mutex::new(rx));
+        let all = Arc::new((Mutex::new(vec![]), Condvar::new()));
         for _ in 0..4 {
-            let (rx, link) = (rx.clone(), link.clone());
+            let (all, link) = (all.clone(), link.clone());
             thread("pictures", move || loop {
-                let Ok((key, window)) = rx.lock().unwrap().recv() else { return };
+                let mut list = all.1.wait_while(all.0.lock().unwrap(), |l: &mut Vec<(String, Option<isize>)>| l.is_empty()).unwrap();
+                let Some((key, window)) = list.pop() else { continue };
+                drop(list);
                 let p = crate::icons::load(&key, window);
                 link.send(Msg::Icon(key, p));
             });
         }
-        Loader(tx)
+        Loader(all)
     }
     pub fn load(&self, key: String, window: Option<isize>) {
-        let _ = self.0.send((key, window));
+        self.0 .0.lock().unwrap().push((key, window));
+        self.0 .1.notify_one();
     }
 }
 
@@ -196,12 +220,29 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
 
 #[derive(Clone, Copy)]
 pub struct StatsAsk {
+    pub network: bool,
     pub disks: bool,
     pub disk_activity: bool,
-    pub top: Option<bool>,
+    /// Also list which programs take the most.
+    pub top: bool,
 }
 
-/// Measures the computer when asked: `Some(true)` also lists what takes the most memory, `Some(false)` processor.
+/// Whether the main thread follows a held button, until it is let go.
+pub static FOLLOWED: AtomicBool = AtomicBool::new(false);
+/// Tells when a button of the mouse is held: something may be on its way to the bar. A thread of its own, because one look
+/// costs next to nothing here, and waking the main thread four times a second for it was most of what it did at rest.
+pub fn held(link: &Link) {
+    let link = link.clone();
+    thread("held", move || loop {
+        std::thread::sleep(Duration::from_millis(if os::util::idle_seconds() > 15 { 480 } else { 230 }));
+        let down = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(1) < 0 };
+        if down && !FOLLOWED.swap(true, SeqCst) {
+            link.send(Msg::Held);
+        }
+    });
+}
+
+/// Measures the computer when asked.
 pub fn stats(link: &Link) -> Sender<StatsAsk> {
     let (tx, rx) = channel::<StatsAsk>();
     let link = link.clone();
@@ -209,17 +250,15 @@ pub fn stats(link: &Link) -> Sender<StatsAsk> {
         let mut s = os::stats::Sampler::default();
         while let Ok(mut ask) = rx.recv() {
             while let Ok(next) = rx.try_recv() {
-                ask = next;
+                ask = StatsAsk { top: ask.top || next.top, ..next };
             }
-            let now = s.sample(ask.disks, ask.disk_activity);
-            let list = match ask.top {
-                Some(m) => Some(s.top(6, m)),
-                None => {
-                    s.clear_top();
-                    None
-                }
-            };
-            link.send(Msg::Stats(now, list));
+            // The list first: a disk that has to wake up can hold up the rest for seconds.
+            let mut top = ask.top.then(|| s.top(6));
+            if let Some(t) = top.take_if(|_| ask.disks) {
+                link.send(Msg::Top(t));
+            }
+            // Otherwise both at once, or the panel would be painted twice.
+            link.send(Msg::Stats(s.sample_requested(ask.disks, ask.disk_activity, ask.network), top));
         }
     });
     tx
@@ -248,6 +287,25 @@ pub fn apps(link: &Link) {
         if APPS.load(SeqCst) == turn {
             link.send(Msg::Apps(v));
         }
+    });
+}
+/// Have the icons of all apps on the disk, so that Start has them at once. Costs something only the first
+/// time and after a while, and then takes it easy.
+pub fn keep_icons(ids: Vec<String>) {
+    static TURN: AtomicU64 = AtomicU64::new(0);
+    let turn = TURN.fetch_add(1, SeqCst) + 1;
+    thread("icons", move || {
+        os::util::low_priority();
+        std::thread::sleep(Duration::from_secs(4));
+        for id in ids {
+            if TURN.load(SeqCst) != turn {
+                return;
+            }
+            if crate::icons::keep(&id) {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+        crate::icons::sweep();
     });
 }
 /// Remove an app, and tell when it is gone. An uninstaller asks questions and starts others to do the
@@ -295,19 +353,55 @@ pub fn wallpapers(link: &Link) {
 }
 
 static QUERY: AtomicU64 = AtomicU64::new(0);
-pub fn files(link: &Link, query: String) {
+/// `everything`: ask that program first, and the index of Windows only if it does not run.
+pub fn files(link: &Link, query: String, everything: bool) {
     let link = link.clone();
     let turn = QUERY.fetch_add(1, SeqCst) + 1;
     thread("files", move || {
-        const MAX: usize = 8;
+        // The list can be scrolled.
+        const MAX: usize = 100;
+        /// So many are enough not to ask the index of Windows while somebody is still typing.
+        const ENOUGH: usize = 8;
         // Something else may be typed in the meantime.
         let current = || QUERY.load(SeqCst) == turn;
-        let mut hits = os::files::search(&query, MAX).unwrap_or_default();
-        if current() {
+        if let Some(path) = os::files::typed_path(&query) {
+            let hits = os::files::at(&path, MAX);
+            if current() {
+                link.send(Msg::Files(query, hits));
+            }
+            return;
+        }
+        let (only, words) = smooth_core::search::only(&query);
+        if only == smooth_core::search::Only::Apps {
+            return;
+        }
+        let words = words.to_string();
+        if let Some(hits) = everything.then(|| os::everything::search(&only, &words, MAX)).flatten() {
+            if current() {
+                link.send(Msg::Files(query, hits));
+            }
+            return;
+        }
+        // What is in memory first, then what only the index of Windows knows.
+        let mut hits = os::files::quick(&only, &words, MAX);
+        if !hits.is_empty() && current() {
             link.send(Msg::Files(query.clone(), hits.clone()));
         }
+        if hits.len() < ENOUGH && current() {
+            for h in os::files::search(&only, &words, MAX).unwrap_or_default() {
+                if hits.len() < MAX && !hits.iter().any(|x| x.path.eq_ignore_ascii_case(&h.path)) {
+                    hits.push(h);
+                }
+            }
+            if current() {
+                link.send(Msg::Files(query.clone(), hits.clone()));
+            }
+        }
+        if (ENOUGH..MAX).contains(&hits.len()) {
+            std::thread::sleep(Duration::from_millis(250));
+        }
         if hits.len() < MAX && current() {
-            let more = os::files::elsewhere(&query, MAX - hits.len());
+            let more = os::files::elsewhere(&only, &words, MAX - hits.len());
             if !more.is_empty() && current() {
                 hits.extend(more);
                 link.send(Msg::Files(query, hits));
@@ -370,33 +464,6 @@ pub fn github(link: &Link, user: &str) {
     });
 }
 
-/// Where the status line command leaves what Claude Code told it.
-pub fn claude_file() -> PathBuf {
-    data_dir().join("claude.json")
-}
-fn age(p: &std::path::Path) -> Option<i64> {
-    Some(p.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
-}
-/// What the search for limits came upon.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Found {
-    /// A change to local sign-in state can mean a different account.
-    pub codex_since: Option<i64>,
-    /// Accounts T3 Code knows; `None` when it is not on this PC.
-    pub t3: Option<usize>,
-    /// The Claude app writes its limits down here.
-    pub claude: bool,
-    /// Accounts in each source of one's own.
-    pub own: Vec<usize>,
-}
-
-/// Where T3 Code keeps the state of its providers, one file for each.
-fn t3_files() -> Option<Vec<PathBuf>> {
-    let dir = std::fs::read_dir(os::agents::root()?.join("caches")).ok()?;
-    let mut v: Vec<_> = dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
-    v.sort();
-    Some(v)
-}
 pub fn agents(link: &Link) {
     let link = link.clone();
     thread("agents", move || {
@@ -404,114 +471,12 @@ pub fn agents(link: &Link) {
         link.send(Msg::Agents(rows.map(|r| smooth_core::agents::agents(&r))));
     });
 }
-/// Reads the limits the tools left on this computer, and whatever else the settings name.
-pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
-    let (link, cfg) = (link.clone(), cfg.clone());
-    thread("limits", move || {
-        let f = claude_file();
-        let app = claude_app_file();
-        let claude = app.is_some();
-        let mut all = vec![];
-        if cfg.claude {
-            all.extend(std::fs::read_to_string(&f).ok().and_then(|t| usage::claude(&t, age(&f)?)));
-            all.extend(app.and_then(claude_app));
-        }
-        let home = cfg.codex.then(codex_home).flatten();
-        let codex_since = home.as_ref().and_then(|p| age(&p.join("auth.json")));
-        if let Some(home) = &home {
-            all.extend(codex(home.join("sessions"), codex_since));
-        }
-        let files = t3_files();
-        let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
-        // It reads all accounts together, so one that stayed behind was removed there.
-        let newest = t3.iter().map(|p| p.seen).max().unwrap_or(0);
-        t3.retain(|p| p.seen > newest - 86400);
-        let mut found = Found { codex_since, t3: files.map(|_| t3.len()), claude, own: vec![] };
-        if cfg.t3 {
-            all.extend(t3);
-        }
-        for s in &cfg.sources {
-            let own = match s.starts_with("https://") {
-                true => usage::own(&fetched(s), s, os::util::now()),
-                false => std::fs::read_to_string(s).map(|t| usage::own(&t, s, age(s.as_ref()).unwrap_or(0))).unwrap_or_default(),
-            };
-            found.own.push(own.len());
-            all.extend(own);
-        }
-        all = usage::merge(all);
-        // Claude and Codex first, accounts of one service together.
-        let maker: Vec<String> = all.iter().map(|p| p.maker.clone()).collect();
-        all.sort_by_key(|p| match p.id.as_str() {
-            "claude" => 0,
-            "codex" => 1,
-            _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
-        });
-        // A slow custom source may have kept this worker alive across an account switch.
-        if home.as_ref().and_then(|p| age(&p.join("auth.json"))) == codex_since {
-            link.send(Msg::Limits(all, found));
-        }
-    });
-}
-/// A page, asked for at most every five minutes.
-fn fetched(url: &str) -> String {
-    static KEPT: Mutex<Vec<(String, Instant, String)>> = Mutex::new(vec![]);
-    let mut kept = KEPT.lock().unwrap();
-    if let Some(k) = kept.iter().find(|k| k.0 == url && k.1.elapsed().as_secs() < 290) {
-        return k.2.clone();
-    }
-    let text = os::web::get(url).unwrap_or_default();
-    kept.retain(|k| k.0 != url);
-    kept.push((url.into(), Instant::now(), text.clone()));
-    text
-}
-type Dated = (std::time::SystemTime, PathBuf);
-/// In the folder of the Claude app: there is one for each edition of it.
-fn claude_app_file() -> Option<Dated> {
-    const NAME: &str = "plan-usage-history.json";
-    let dir = |v: &str| std::env::var_os(v).map(PathBuf::from);
-    let editions = std::fs::read_dir(dir("LOCALAPPDATA")?.join("Claude-Data")).into_iter().flatten().flatten().map(|e| e.path());
-    let files = editions.chain(dir("APPDATA").map(|d| d.join("Claude"))).map(|d| d.join(NAME));
-    files.filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f))).max_by_key(|f| f.0)
-}
-fn claude_app(f: Dated) -> Option<Plan> {
-    // It is written a few times an hour and looked at more often.
-    static KEPT: Mutex<Option<(Dated, String)>> = Mutex::new(None);
-    let mut kept = KEPT.lock().unwrap();
-    if kept.as_ref().is_none_or(|k| k.0 != f) {
-        let text = std::fs::read_to_string(&f.1).ok()?;
-        *kept = Some((f, text));
-    }
-    usage::claude_app(&kept.as_ref()?.1, os::util::now())
-}
-fn codex_home() -> Option<PathBuf> {
-    std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".codex")))
-}
-fn codex(root: PathBuf, since: Option<i64>) -> Option<Plan> {
-    use std::io::{Read, Seek, SeekFrom};
-    // Year, month, day: the newest folders are the last ones by name.
-    let newest = |p: &PathBuf| {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        v.sort();
-        v.reverse();
-        v
-    };
-    let days = newest(&root).into_iter().take(2).flat_map(|y| newest(&y).into_iter().take(2)).flat_map(|m| newest(&m).into_iter().take(4));
-    let mut files: Vec<_> = days.take(6).flat_map(|d| newest(&d)).filter_map(|f| Some((age(&f)?, f))).collect();
-    files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.truncate(5);
-    usage::newest_codex(&files, since, |f| {
-        // The limits are repeated all the time, so the end of the file is enough.
-        let mut f = std::fs::File::open(f).ok()?;
-        let len = f.metadata().ok()?.len();
-        f.seek(SeekFrom::Start(len.saturating_sub(512 << 10))).ok()?;
-        let mut b = vec![];
-        f.read_to_end(&mut b).ok()?;
-        Some(b)
-    })
-}
 
 /// `screens`: the ones that need a blurred picture, as id, x, y, width, height.
 pub fn wallpaper(link: &Link, main: (i32, i32), screens: Vec<(isize, i32, i32, i32, i32)>) {
+    // A big picture takes longer than a small one. Only the last one asked for counts.
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    let mine = LAST.fetch_add(1, SeqCst) + 1;
     let link = link.clone();
     thread("wallpaper", move || {
         let small = os::wallpaper::pixels(&os::wallpaper::current(main.0, main.1), 320, 180);
@@ -524,7 +489,9 @@ pub fn wallpaper(link: &Link, main: (i32, i32), screens: Vec<(isize, i32, i32, i
                 (id, p)
             })
             .collect();
-        link.send(Msg::Wallpaper(small, accent, blurred));
+        if LAST.load(SeqCst) == mine {
+            link.send(Msg::Wallpaper(small, accent, blurred));
+        }
     });
 }
 
@@ -532,8 +499,16 @@ pub fn wallpaper(link: &Link, main: (i32, i32), screens: Vec<(isize, i32, i32, i
 pub fn choose_icon(link: &Link, id: String) {
     let link = link.clone();
     thread("icon", move || {
-        if let Some(p) = crate::pick::file() {
+        if let Some(p) = crate::pick::picture() {
             link.send(Msg::ChosenIcon(id, p));
+        }
+    });
+}
+pub fn choose_tasks(link: &Link) {
+    let link = link.clone();
+    thread("tasks", move || {
+        if let Some(p) = crate::pick::program() {
+            link.send(Msg::ChosenTasks(p));
         }
     });
 }

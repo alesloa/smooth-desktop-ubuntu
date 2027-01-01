@@ -79,12 +79,12 @@ fn main() {
             "stats" => {
                 let mut s = stats::Sampler::default();
                 s.sample(true, true);
-                s.top(5, false);
+                s.top(5);
                 wait(500);
                 let t = Instant::now();
                 println!("{:?} in {:?}", s.sample(true, true), t.elapsed());
                 let t = Instant::now();
-                println!("{:#?} in {:?}", s.top(4, false), t.elapsed());
+                println!("{:#?} in {:?}", s.top(4), t.elapsed());
             }
             "clip" => println!(
                 "{}",
@@ -100,16 +100,16 @@ fn main() {
                 let _tx = notify::start(std::sync::Arc::new(|e| match e {
                     notify::Event::Denied => println!("denied"),
                     notify::Event::All(v, new) => println!("{} notes from {:?}, new {new:?}", v.len(), v.iter().map(|n| &n.app).collect::<Vec<_>>()),
-                }));
+                }), std::env::temp_dir().join("smooth-probe-dismissed.txt"));
                 wait(2500);
             }
             "files" => {
                 for q in ["smooth", "zdj", "pdf"] {
                     let t = Instant::now();
-                    let r = files::search(q, 8);
+                    let r = files::search(&smooth_core::search::Only::All, q, 8);
                     println!("{q}: {:?} in {:?}", r.map(|v| v.len()), t.elapsed());
                     let t = Instant::now();
-                    println!("  elsewhere: {} in {:?}", files::elsewhere(q, 8).len(), t.elapsed());
+                    println!("  elsewhere: {} in {:?}", files::elsewhere(&smooth_core::search::Only::All, q, 8).len(), t.elapsed());
                 }
             }
             "tidy" => util::give_back(),

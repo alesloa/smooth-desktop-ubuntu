@@ -1,4 +1,5 @@
 //! Devices shared by the whole process, and surfaces to paint on.
+use crate::effect::Effect;
 use crate::painter::{Painter, Shared};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -12,6 +13,7 @@ use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_PIN};
 use windows::Win32::System::WinRT::Composition::*;
 use windows::UI::Composition::*;
 use windows_numerics::{Matrix3x2, Vector2};
@@ -25,6 +27,8 @@ pub struct Gfx {
     pub shared: Rc<Shared>,
     /// Bumped when the graphics device is replaced; every surface must be painted again.
     generation: Cell<u64>,
+    /// Effects that were made before, by kind, strength and what they are applied to.
+    effects: RefCell<Vec<((bool, u32, HSTRING), CompositionEffectFactory)>>,
 }
 
 /// Painting happens on the processor: a page is a few milliseconds of work, once, and every
@@ -40,6 +44,9 @@ fn d3d_device() -> Result<ID3D11Device> {
                 Err(e) => last = e,
             }
         }
+        // The system lets go of it with the last device, while threads of its own may still be running in it.
+        let mut kept = HMODULE::default();
+        let _ = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, w!("d3d10warp.dll"), &mut kept);
         dev.ok_or(last)
     }
 }
@@ -53,8 +60,22 @@ impl Gfx {
             let d3d = d3d_device()?;
             let device = factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
             let surfaces = compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&device)?;
-            Ok(Rc::new(Gfx { compositor, shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), surfaces, generation: Cell::new(1) }))
+            Ok(Rc::new(Gfx { compositor, shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), surfaces, generation: Cell::new(1), effects: RefCell::default() }))
         }
+    }
+    /// A brush that blurs (`blur`) or strengthens the colours of the source called `of`. Windows builds
+    /// an effect in the background and paints without it until then, so each is built only once:
+    /// glass that has just come would change its colour a few frames later.
+    pub fn effect(&self, blur: bool, amount: f32, of: &HSTRING) -> Result<CompositionEffectBrush> {
+        let key = (blur, amount.to_bits(), of.clone());
+        if let Some((_, f)) = self.effects.borrow().iter().find(|e| e.0 == key) {
+            return f.CreateBrush();
+        }
+        let src = CompositionEffectSourceParameter::Create(of)?.cast()?;
+        let f = self.compositor.CreateEffectFactory(&if blur { Effect::blur(src, amount) } else { Effect::saturation(src, amount) })?;
+        let brush = f.CreateBrush()?;
+        self.effects.borrow_mut().push((key, f));
+        Ok(brush)
     }
     /// Only what is needed to measure text.
     pub fn fonts() -> Result<Shared> {

@@ -43,6 +43,7 @@ pub fn watch(pid: u32) {
     };
     // The next copy may be there already. It looks after the taskbar itself.
     if !running() {
+        crate::parts::give_folders();
         taskbar::restore();
     }
     let second = Duration::from_secs(1);
@@ -69,6 +70,11 @@ pub fn watch(pid: u32) {
             taskbar::settle();
         }
     }
+}
+
+/// Has Windows a desktop that Explorer made?
+pub fn shell_is_there() -> bool {
+    winrust_common::settings::explorer_ready()
 }
 
 /// Each data folder has its own instance.

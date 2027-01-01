@@ -34,6 +34,8 @@ pub struct Sound {
     pub device: String,
     pub devices: Vec<Device>,
     pub sessions: Vec<Session>,
+    /// The program that `SessionStep` or `SessionToggleMute` was just for, how loud it is now, and whether it is muted.
+    pub stepped: Option<(String, f32, bool)>,
 }
 #[derive(Clone, Debug)]
 pub enum Cmd {
@@ -45,6 +47,10 @@ pub enum Cmd {
     Device(String),
     Session(String, f32),
     SessionMute(String, bool),
+    /// Change the volume of one app by hundredths.
+    SessionStep(String, i32),
+    /// Mute one app, or unmute it if it was muted.
+    SessionToggleMute(String),
     /// Keep the per-app list fresh; only while someone is looking at it.
     Watch(bool),
 }
@@ -66,7 +72,7 @@ unsafe trait IPolicyConfig: IUnknown {
 const POLICY: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 
 #[implement(IAudioEndpointVolumeCallback, IMMNotificationClient, IAudioSessionNotification, IAudioSessionEvents)]
-struct Listener(Box<dyn Fn()>);
+pub(crate) struct Listener(pub(crate) Box<dyn Fn()>);
 impl IAudioEndpointVolumeCallback_Impl for Listener_Impl {
     fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
         self.0();
@@ -122,6 +128,18 @@ impl IAudioSessionEvents_Impl for Listener_Impl {
     }
     fn OnGroupingParamChanged(&self, _: *const GUID, _: *const GUID) -> Result<()> {
         Ok(())
+    }
+}
+
+/// Make this endpoint the one everything plays through.
+pub(crate) fn set_output(id: &str) {
+    unsafe {
+        if let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&POLICY, None, CLSCTX_ALL) {
+            let id = HSTRING::from(id);
+            for role in [eConsole, eMultimedia, eCommunications] {
+                let _ = p.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role).ok();
+            }
+        }
     }
 }
 
@@ -253,6 +271,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     }
                 }
             }
+            let mut stepped = None;
             if let Some((d, v, _)) = &open {
                 match &next {
                     Cmd::Volume(x) => {
@@ -280,22 +299,31 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                             let _ = s.SetMute(*m, std::ptr::null());
                         }
                     }
+                    Cmd::SessionStep(exe, n) => {
+                        for (_, s, _) in controls(d).unwrap_or_default().iter().filter(|c| c.2 == *exe) {
+                            let x = ((s.GetMasterVolume().unwrap_or(1.0) * 100.0).round() + *n as f32) / 100.0;
+                            let x = x.clamp(0.0, 1.0);
+                            let _ = s.SetMasterVolume(x, std::ptr::null());
+                            let _ = s.SetMute(x <= 0.001, std::ptr::null());
+                            stepped = Some((exe.clone(), x, x <= 0.001));
+                        }
+                    }
+                    Cmd::SessionToggleMute(exe) => {
+                        for (_, s, _) in controls(d).unwrap_or_default().iter().filter(|c| c.2 == *exe) {
+                            let m = !s.GetMute().is_ok_and(|m| m.as_bool());
+                            let _ = s.SetMute(m, std::ptr::null());
+                            stepped = Some((exe.clone(), s.GetMasterVolume().unwrap_or(1.0), m));
+                        }
+                    }
                     _ => {}
                 }
             }
             match &next {
-                Cmd::Device(id) => {
-                    if let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&POLICY, None, CLSCTX_ALL) {
-                        let id = HSTRING::from(id);
-                        for role in [eConsole, eMultimedia, eCommunications] {
-                            let _ = p.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role).ok();
-                        }
-                    }
-                }
+                Cmd::Device(id) => set_output(id),
                 Cmd::Watch(w) => watch = *w,
                 _ => {}
             }
-            let mut now = Sound { device: id, devices: devices(&e).unwrap_or_default(), ..Default::default() };
+            let mut now = Sound { device: id, devices: devices(&e).unwrap_or_default(), stepped, ..Default::default() };
             if let Some((d, v, _)) = &open {
                 now.volume = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
                 now.muted = v.GetMute().is_ok_and(|m| m.as_bool());
@@ -322,6 +350,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     (Cmd::Refresh, _) | (Cmd::Volume(_), Cmd::Volume(_)) => next = c,
                     (Cmd::Session(a, _), Cmd::Session(b, _)) if a == b => next = c,
                     (Cmd::Step(a), Cmd::Step(b)) => next = Cmd::Step(a + b),
+                    (Cmd::SessionStep(a, m), Cmd::SessionStep(b, n)) if a == b => next = Cmd::SessionStep(b.clone(), m + n),
                     _ => {
                         kept = Some(c);
                         break;
@@ -336,10 +365,16 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
 pub const BANDS: usize = 5;
 static LISTENING: AtomicU32 = AtomicU32::new(0);
 
-/// Listen to what `app` plays and report how much each band moves, about 30 times a second. `app` is the name the
-/// player has in the media controls.
+/// How much each band moves, now and a thirtieth of a second later.
+pub type Levels = [[f32; BANDS]; 2];
+/// One of the two.
+const STEP: f32 = 1.0 / 30.0;
+
+/// Listen to what `app` plays and report how much each band moves, 30 times a second. Two of them come at once: whoever
+/// shows them hands them to the compositor of Windows, and what costs there is not the movement but every time it is told.
+/// `app` is the name the player has in the media controls.
 /// Only the levels leave this function; the sound itself is thrown away.
-pub fn listen(app: String, post: Post<[f32; BANDS]>) {
+pub fn listen(app: String, post: Post<Levels>) {
     let me = LISTENING.fetch_add(1, Relaxed) + 1;
     crate::util::thread("levels", move || {
         let mut flat = true;
@@ -350,7 +385,7 @@ pub fn listen(app: String, post: Post<[f32; BANDS]>) {
                 break;
             }
             if !flat {
-                post([0.0; BANDS]);
+                post([[0.0; BANDS]; 2]);
                 flat = true;
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -394,7 +429,7 @@ fn rank(app: &str, playing: &[Session], peak: f32, usual: bool) -> (bool, bool, 
 }
 
 const N: usize = 1024;
-fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Result<()> {
+fn capture(me: u32, app: &str, post: &Post<Levels>, flat: &mut bool) -> Result<()> {
     unsafe {
         let e = enumerator()?;
         let d = output_of(&e, app)?;
@@ -414,12 +449,19 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Re
         let mut ring = vec![0f32; N];
         let mut at = 0;
         let mut dance = Dance::default();
+        // What the bars were last told.
+        let mut told = [0f32; BANDS];
+        let mut since = 0;
+        let window: Vec<f32> = (0..N).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos()).collect();
+        let (mut re, mut im) = (vec![0f32; N], vec![0f32; N]);
         while LISTENING.load(Relaxed) == me {
-            std::thread::sleep(Duration::from_millis(33));
+            std::thread::sleep(Duration::from_secs_f32(2.0 * STEP));
             if LISTENING.load(Relaxed) != me {
                 break;
             }
-            let mut any = false;
+            // As many samples are one step. What is left over counts for the next time.
+            let step = (rate * STEP) as usize;
+            let (before, mut heard, mut steps) = (dance.quiet, false, Vec::with_capacity(4));
             while cap.GetNextPacketSize()? > 0 {
                 let (mut p, mut n, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
                 cap.GetBuffer(&mut p, &mut n, &mut flags, None, None)?;
@@ -428,23 +470,44 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Re
                     let s = if silent { 0.0 } else { (0..channels).map(|k| *(p as *const f32).add(i * channels + k)).sum::<f32>() / channels as f32 };
                     ring[at] = s;
                     at = (at + 1) % N;
+                    heard |= !silent;
+                    since += 1;
+                    if since >= step {
+                        since = 0;
+                        steps.push(dance.step(if heard { bands(&ring, at, rate, &window, &mut re, &mut im) } else { [SILENCE; BANDS] }));
+                        heard = false;
+                    }
                 }
-                any |= n > 0 && !silent;
                 cap.ReleaseBuffer(n)?;
             }
-            if let Some(levels) = dance.step(if any { bands(&ring, at, rate) } else { [SILENCE; BANDS] }) {
-                if LISTENING.load(Relaxed) == me {
-                    *flat = levels == [0.0; BANDS];
+            // Nothing comes at all while nothing plays.
+            if steps.is_empty() && !heard {
+                steps.extend([dance.step([SILENCE; BANDS]), dance.step([SILENCE; BANDS])]);
+            }
+            if let Some(levels) = pair(&steps, told) {
+                // A bar is some 20 pixels tall: less than a hundredth is not to be seen, and every word costs a frame.
+                let news = levels[1] == [0.0; BANDS] || levels.iter().flat_map(|l| l.iter().zip(told)).any(|(o, t)| (o - t).abs() > 0.01);
+                if news && LISTENING.load(Relaxed) == me {
+                    told = levels[1];
+                    *flat = told == [0.0; BANDS];
                     post(levels);
                 }
             }
             // Nothing to hear for two seconds: is it playing somewhere else by now?
-            if dance.quiet > 0 && dance.quiet % 60 == 0 && take(output_of(&e, app)?.GetId()?) != here {
+            if dance.quiet / 60 > before / 60 && take(output_of(&e, app)?.GetId()?) != here {
                 break;
             }
         }
         c.Stop()
     }
+}
+
+/// What to show of the steps since the last time, which are mostly two. `told`: where the bars are.
+fn pair(steps: &[Option<[f32; BANDS]>], told: [f32; BANDS]) -> Option<Levels> {
+    let mut last = steps.iter().rev().flatten();
+    let b = *last.next()?;
+    // With only one there is half of the way to it.
+    Some([last.next().copied().unwrap_or_else(|| std::array::from_fn(|i| (told[i] + b[i]) / 2.0)), b])
 }
 
 const SILENCE: f32 = -120.0;
@@ -492,10 +555,12 @@ impl Dance {
 }
 
 /// Loudness of five bands in dB, from the last `N` samples.
-fn bands(ring: &[f32], at: usize, rate: f32) -> [f32; BANDS] {
-    let mut re: Vec<f32> = (0..N).map(|i| ring[(at + i) % N] * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos())).collect();
-    let mut im = vec![0f32; N];
-    fft(&mut re, &mut im);
+fn bands(ring: &[f32], at: usize, rate: f32, window: &[f32], re: &mut [f32], im: &mut [f32]) -> [f32; BANDS] {
+    for (i, r) in re.iter_mut().enumerate() {
+        *r = ring[(at + i) % N] * window[i];
+    }
+    im.fill(0.0);
+    fft(re, im);
     const EDGES: [f32; BANDS + 1] = [50.0, 160.0, 400.0, 1000.0, 3000.0, 10000.0];
     std::array::from_fn(|b| {
         let i = |hz: f32| ((hz * N as f32 / rate) as usize).clamp(1, N / 2 - 1);
@@ -541,15 +606,19 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn listen(ring: &[f32]) -> [f32; BANDS] {
+        let window: Vec<f32> = (0..N).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos()).collect();
+        bands(ring, 0, 48000.0, &window, &mut vec![0.0; N], &mut vec![0.0; N])
+    }
     #[test]
     fn a_tone_lights_up_its_band() {
         for (hz, band) in [(90.0, 0), (250.0, 1), (700.0, 2), (2000.0, 3), (6000.0, 4)] {
             let ring: Vec<f32> = (0..N).map(|i| (std::f32::consts::TAU * hz * i as f32 / 48000.0).sin() * 0.5).collect();
-            let b = bands(&ring, 0, 48000.0);
+            let b = listen(&ring);
             let top = (0..BANDS).max_by(|x, y| b[*x].total_cmp(&b[*y])).unwrap();
             assert_eq!(top, band, "{hz} Hz: {b:?}");
         }
-        assert!(bands(&vec![0.0; N], 0, 48000.0).iter().all(|db| *db < SILENCE + 1.0));
+        assert!(listen(&vec![0.0; N]).iter().all(|db| *db < SILENCE + 1.0));
     }
     #[test]
     fn silence_settles_to_exact_zero_and_goes_idle() {
@@ -557,6 +626,15 @@ mod tests {
         let sent: Vec<_> = (0..40).filter_map(|_| d.step([SILENCE; BANDS])).collect();
         assert_eq!(sent.last().copied(), Some([0.0; BANDS]));
         assert_eq!(d.step([SILENCE; BANDS]), None);
+    }
+    #[test]
+    fn two_steps_go_together() {
+        let (a, b, c) = ([0.2; BANDS], [0.4; BANDS], [0.6; BANDS]);
+        assert_eq!(pair(&[Some(a), Some(b)], c), Some([a, b]));
+        assert_eq!(pair(&[Some(a), Some(b), Some(c)], a), Some([b, c]), "one more than usual");
+        assert_eq!(pair(&[Some(c)], a), Some([[0.4; BANDS], c]), "one less");
+        assert_eq!(pair(&[None, None], a), None);
+        assert_eq!(pair(&[], a), None);
     }
     #[test]
     fn the_bars_move_as_much_in_a_quiet_song_as_in_a_loud_one() {

@@ -2,7 +2,7 @@
 use crate::sqlite::Db;
 use crate::Post;
 use smooth_core::looks::Looks;
-use smooth_core::toast::{face, lines, link, Face};
+use smooth_core::toast::{click_named, face, lines, tag_words, Click, Face};
 use std::collections::HashSet;
 use std::ffi::CStr;
 use std::fs::File;
@@ -10,6 +10,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime};
 use windows::core::*;
+use windows::Win32::System::Com::{CoAllowSetForegroundWindow, CoCreateInstance, CLSCTX_LOCAL_SERVER};
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::Win32::UI::Notifications::INotificationActivationCallback;
 use windows::UI::Notifications::Management::*;
 use windows::UI::Notifications::*;
 
@@ -23,8 +26,8 @@ pub struct Note {
     /// Seconds since 1970, UTC.
     pub at: i64,
     pub face: Option<Face>,
-    /// Where a click leads, when the notification says so itself.
-    pub link: Option<String>,
+    /// What a click does, when the notification says so itself.
+    pub click: Option<Click>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -62,11 +65,11 @@ fn stamp() -> Option<(Stamp, Option<Stamp>)> {
 /// out the pictures. `None` when the list cannot be read or looks different than expected. `known` are those
 /// from the last time.
 fn read(ids: &[u32], known: &[Note]) -> Option<Vec<Note>> {
-    const ONE: &CStr = c"SELECT n.Payload, h.PrimaryId, n.ArrivalTime FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Id = ?1 ORDER BY n.ArrivalTime DESC LIMIT 1";
+    const ONE: &CStr = c"SELECT n.Payload, h.PrimaryId, n.ArrivalTime, n.Tag FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Id = ?1 ORDER BY n.ArrivalTime DESC LIMIT 1";
     let db = Db::open(&database()?)?;
     let mut out = vec![];
     for id in ids {
-        let Some([xml, sender, at]) = db.rows(ONE, *id as i64)?.pop().and_then(|r| <[String; 3]>::try_from(r).ok()) else { continue };
+        let Some([xml, sender, at, tag]) = db.rows(ONE, *id as i64)?.pop().and_then(|r| <[String; 4]>::try_from(r).ok()) else { continue };
         let mut lines = lines(&xml);
         let title = if lines.is_empty() { String::new() } else { lines.remove(0) };
         out.push(Note {
@@ -77,7 +80,7 @@ fn read(ids: &[u32], known: &[Note]) -> Option<Vec<Note>> {
             body: lines.join("\n"),
             at: at.parse::<i64>().unwrap_or(0) / 10_000_000 - 11_644_473_600,
             face: face(&xml),
-            link: link(&xml),
+            click: click_named(&xml, &tag),
         });
     }
     Some(out)
@@ -104,23 +107,67 @@ fn ask(n: &UserNotification) -> Result<Note> {
         body: lines.join("\n"),
         at: n.CreationTime()?.UniversalTime / 10_000_000 - 11_644_473_600,
         face: None,
-        link: None,
+        click: None,
     })
 }
 
-/// Removing or clearing a notification through the listener does not always take: Windows keeps handing
-/// the same ones back, so they would reappear. We remember the ids the user got rid of and leave them out
-/// until Windows drops them for good. `present` are the ids it lists now; `cleared` means the user just
-/// cleared everything.
-fn still_gone(gone: &mut HashSet<u32>, present: &[u32], cleared: bool) {
-    if cleared {
-        gone.extend(present.iter().copied());
+/// Tell a program which of its notifications was clicked, so that it can go to the right place, as the banners of Windows
+/// do. It is started if it does not run. `false` when it named nobody to tell, or would not know what is meant.
+pub fn clicked(aumid: &str, click: &Click) -> bool {
+    let Some(class) = crate::apps::listener(aumid) else { return false };
+    let words = match click {
+        Click::Tell(words) => words.clone(),
+        Click::Named(tag) if by_name(&class) => tag_words(tag).unwrap_or_default(),
+        _ => return false,
+    };
+    !words.is_empty() && tell(&class, aumid, &words).is_ok()
+}
+/// Whether this class goes by the names of notifications. Electron writes this about each that it registers.
+fn by_name(class: &GUID) -> bool {
+    crate::util::reg_text(HKEY_CURRENT_USER, &format!(r"Software\Classes\CLSID\{{{class:?}}}"), "").is_some_and(|name| name == "Electron Notification Activator")
+}
+fn tell(class: &GUID, aumid: &str, words: &str) -> Result<()> {
+    unsafe {
+        let who: INotificationActivationCallback = CoCreateInstance(class, None, CLSCTX_LOCAL_SERVER)?;
+        // It may come to the front.
+        let _ = CoAllowSetForegroundWindow(&who, None);
+        who.Activate(&HSTRING::from(aumid), &HSTRING::from(words), &[])
     }
-    // Once Windows forgets one, so do we, so a later notification may reuse its id.
-    gone.retain(|id| present.contains(id));
 }
 
-pub fn start(post: Post<Event>) -> Sender<Cmd> {
+/// Windows does not let every program take a notification off its list, so we remember what was dismissed.
+struct Dismissed {
+    file: PathBuf,
+    all: HashSet<(u32, i64)>,
+}
+impl Dismissed {
+    fn load(file: PathBuf) -> Dismissed {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let all = text.lines().filter_map(|l| l.split_once(' ')).filter_map(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).collect();
+        Dismissed { file, all }
+    }
+    fn save(&self) {
+        let text: String = self.all.iter().map(|(id, at)| format!("{id} {at}\n")).collect();
+        let _ = smooth_core::store::write_atomic(&self.file, text.as_bytes());
+    }
+    fn add(&mut self, notes: impl Iterator<Item = (u32, i64)>) {
+        self.all.extend(notes);
+        self.save();
+    }
+    /// Take out what was dismissed. Windows itself keeps none for as long as a month, but right after signing in
+    /// its list can be empty for a while, so that says nothing.
+    fn sift(&mut self, now: &mut Vec<Note>, time: i64) {
+        let n = self.all.len();
+        self.all.retain(|(_, at)| time - at < 30 * 86_400);
+        if n != self.all.len() {
+            self.save();
+        }
+        now.retain(|n| !self.all.contains(&(n.id, n.at)));
+    }
+}
+
+/// `dismissed` is the file for what the user has cleared.
+pub fn start(post: Post<Event>, dismissed: PathBuf) -> Sender<Cmd> {
     let (tx, rx) = channel();
     crate::util::thread("notifications", move || {
         let Ok(l) = UserNotificationListener::Current() else { return post(Event::Denied) };
@@ -128,14 +175,11 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
         if !allowed(l.GetAccessStatus()) && !allowed(l.RequestAccessAsync().and_then(|a| a.join())) {
             post(Event::Denied);
         }
+        let mut gone = Dismissed::load(dismissed);
         let mut last: Vec<Note> = vec![];
         // What there was at the last look, words or not.
         let (mut looked, mut late): (Vec<u32>, u32) = (vec![], 0);
         let mut seen: Option<HashSet<u32>> = None;
-        // The ones the user removed or cleared, kept out until Windows stops listing them.
-        let mut gone: HashSet<u32> = HashSet::new();
-        // Still to be done, if the look right after it fails.
-        let (mut cleared, mut forced) = (false, false);
         let mut looks = Looks::default();
         loop {
             // The change event only works for packaged apps, so look every now and then. Every notification
@@ -143,14 +187,13 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
             match rx.recv_timeout(Duration::from_millis(1500)) {
                 Ok(Cmd::Remove(id)) => {
                     let _ = l.RemoveNotification(id);
-                    gone.insert(id);
-                    forced = true;
-                    looks.again();
+                    gone.add(last.iter().filter(|n| n.id == id).map(|n| (n.id, n.at)));
+                    last.retain(|n| n.id != id);
                 }
                 Ok(Cmd::Clear) => {
                     let _ = l.ClearNotifications();
-                    (cleared, forced) = (true, true);
-                    looks.again();
+                    gone.add(last.iter().map(|n| (n.id, n.at)));
+                    last.clear();
                 }
                 Ok(Cmd::Look) => looks.again(),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -169,9 +212,7 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
                 continue;
             };
             let ids: Vec<u32> = (&list).into_iter().filter_map(|n| n.Id().ok()).collect();
-            still_gone(&mut gone, &ids, cleared);
-            cleared = false;
-            if !forced && seen.is_some() && ids.len() == looked.len() && ids.iter().all(|i| looked.contains(i)) {
+            if seen.is_some() && ids.len() == looked.len() && ids.iter().all(|i| looked.contains(i)) {
                 continue;
             }
             let mut now = match read(&ids, &last) {
@@ -185,16 +226,14 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
             };
             // One that is not written down yet is there the next time. If it never is, that is that.
             late = if now.len() < ids.len() && late < 5 { late + 1 } else { 0 };
+            gone.sift(&mut now, crate::util::now());
             looked = if late == 0 {
                 ids
             } else {
                 looks.again();
                 vec![]
             };
-            forced = false;
             now.retain(|n| !n.title.is_empty() || !n.body.is_empty());
-            // Leave out the ones the user got rid of, so a closed panel stays cleared.
-            now.retain(|n| !gone.contains(&n.id));
             now.sort_by_key(|n| std::cmp::Reverse(n.at));
             let ids: HashSet<u32> = now.iter().map(|n| n.id).collect();
             // What was there before we started is not news.
@@ -212,34 +251,19 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn cleared_notifications_stay_gone_until_windows_drops_them() {
-        let mut gone = HashSet::new();
-        // The user clears while 1, 2 and 3 are listed: all are remembered.
-        still_gone(&mut gone, &[1, 2, 3], true);
-        assert_eq!(gone, HashSet::from([1, 2, 3]));
-        // Windows keeps handing the same ones back: still left out, so the reopened panel is empty.
-        still_gone(&mut gone, &[3, 2, 1], false);
-        assert_eq!(gone, HashSet::from([1, 2, 3]));
-        // Windows finally drops 2: forgotten, the other two stay out.
-        still_gone(&mut gone, &[1, 3], false);
-        assert_eq!(gone, HashSet::from([1, 3]));
-        // A genuinely new notification is not held back.
-        still_gone(&mut gone, &[1, 3, 4], false);
-        assert!(!gone.contains(&4));
-        // Once they all leave, nothing is remembered and an id may be reused.
-        still_gone(&mut gone, &[], false);
-        assert!(gone.is_empty());
-    }
-
-    #[test]
-    fn one_removed_notification_does_not_come_back() {
-        // The user dismissed 7 while 7 and 8 were listed.
-        let mut gone = HashSet::from([7]);
-        still_gone(&mut gone, &[7, 8], false);
-        assert!(gone.contains(&7), "held back while Windows still lists it");
-        still_gone(&mut gone, &[8], false);
-        assert!(gone.is_empty(), "forgotten once Windows drops it");
+    fn dismissed_ones_stay_away() {
+        let file = std::env::temp_dir().join(format!("smooth-dismissed-{}.txt", std::process::id()));
+        let note = |id, at| Note { id, app: String::new(), aumid: String::new(), title: "a".into(), body: String::new(), at, face: None, click: None };
+        Dismissed::load(file.clone()).add([(1, 10), (2, 20)].into_iter());
+        // After a restart.
+        let mut d = Dismissed::load(file.clone());
+        let mut now = vec![note(1, 10), note(2, 99), note(3, 30)];
+        d.sift(&mut now, 100);
+        // A number that is used again belongs to another one.
+        assert_eq!(now.iter().map(|n| n.id).collect::<Vec<_>>(), [2, 3]);
+        d.sift(&mut vec![], 40 * 86_400);
+        assert!(Dismissed::load(file.clone()).all.is_empty());
+        let _ = std::fs::remove_file(file);
     }
 }

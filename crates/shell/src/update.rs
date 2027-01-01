@@ -1,10 +1,10 @@
-//! Updating. The new version is fetched, checked and tried before anything is replaced. The old file
-//! stays next to it, and that old program watches over the first seconds of the new one: if it does not
-//! start, everything goes back to how it was.
+//! Updating, without a word. A new version is fetched, checked and tried while the old one goes on. It takes its place
+//! once nobody is at the computer. The old file stays next to it, and that old program watches over the first seconds of
+//! the new one: if it does not start, everything goes back to how it was.
 use crate::jobs::{Link, Msg};
 use crate::{guard, win};
 use smooth_core::i18n::tr;
-use smooth_core::release::{self, Memory, Release, LARGEST, REPO};
+use smooth_core::release::{self, Memory, Release, Version, LARGEST, REPO};
 use smooth_core::store;
 use smooth_platform::util::{sha256, thread};
 use smooth_platform::web;
@@ -22,6 +22,39 @@ pub enum Answer {
     Silence,
 }
 
+/// How far it is, for the settings.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Stage {
+    #[default]
+    Idle,
+    Looking,
+    Newest,
+    Silence,
+    Fetching(Version),
+    /// It lies next to the program, checked and tried.
+    Ready(Version),
+    /// The files change places right now.
+    Swapping,
+    Failed(String),
+}
+impl Stage {
+    pub fn busy(&self) -> bool {
+        matches!(self, Stage::Looking | Stage::Fetching(_) | Stage::Swapping)
+    }
+    pub fn text(&self, auto: bool) -> String {
+        match self {
+            Stage::Idle | Stage::Swapping => String::new(),
+            Stage::Looking => tr("Looking for a new version").into(),
+            Stage::Newest => tr("This is the newest version").into(),
+            Stage::Silence => tr("GitHub does not answer").into(),
+            Stage::Fetching(v) => tr("Version {} is on its way").replace("{}", &v.to_string()),
+            Stage::Ready(v) if auto => tr("Version {} takes over once you are away").replace("{}", &v.to_string()),
+            Stage::Ready(v) => tr("Version {} is ready").replace("{}", &v.to_string()),
+            Stage::Failed(e) => e.clone(),
+        }
+    }
+}
+
 /// What is remembered between two runs.
 pub fn memory_file() -> PathBuf {
     crate::app::file("update.json")
@@ -36,70 +69,60 @@ fn new(exe: &Path) -> PathBuf {
 fn old(exe: &Path) -> PathBuf {
     exe.with_extension("old.exe")
 }
-/// Once nobody needs them any more.
-pub fn clean() {
-    clean_beside(&exe());
+/// Windows of the file manager may still be open from the version before the one before. Their file steps aside.
+fn aside(exe: &Path) -> impl Iterator<Item = PathBuf> + use<'_> {
+    (2..12).map(|n| exe.with_extension(format!("old{n}.exe")))
 }
-pub fn clean_beside(exe: &Path) {
-    for f in [new(exe), old(exe)] {
-        let _ = std::fs::remove_file(f);
+/// The program under its own name, whichever of the files above this is.
+pub fn plain(exe: &str) -> String {
+    let e = exe.to_lowercase();
+    match e.strip_suffix(".exe").and_then(|s| s.rsplit_once(".old")) {
+        Some((name, n)) if n.bytes().all(|b| b.is_ascii_digit()) => format!("{name}.exe"),
+        _ => e,
     }
 }
 
-/// GitHub shows a private repository only to those who have signed in, and `gh` has, if it is there.
-/// Smooth itself never sees a password or a token.
-fn gh(args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("gh").arg("api").args(args).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).output().ok()?;
-    out.status.success().then_some(out.stdout)
+/// Once nobody needs them any more. A version that waits to take over stays, unless it is the one that failed.
+pub fn clean(all: bool) {
+    let exe = exe();
+    for f in aside(&exe).chain([old(&exe)]).chain(all.then(|| new(&exe))) {
+        let _ = std::fs::remove_file(f);
+    }
 }
 
 pub fn look(link: &Link) {
     let link = link.clone();
     thread("update", move || {
-        let path = format!("repos/{REPO}/releases/latest");
-        let text = match web::get(&format!("https://api.github.com/{path}")) {
-            Err(e) if web::missing(&e) => Ok(gh(&[&path]).map(|b| String::from_utf8_lossy(&b).into_owned())),
-            r => r.map(Some),
-        };
-        link.send(Msg::Release(match text {
-            Ok(t) => t.and_then(|t| release::read(&t)).map_or(Answer::Nothing, Answer::Newest),
+        link.send(Msg::Release(match web::get(&format!("https://api.github.com/repos/{REPO}/releases/latest")) {
+            Ok(t) => release::read(&t).map_or(Answer::Nothing, Answer::Newest),
+            Err(e) if web::missing(&e) => Answer::Nothing,
             Err(_) => Answer::Silence,
         }));
     });
 }
 
-/// Fetch it and put it in place. When that has worked, this program only has to end.
-pub fn fetch(link: &Link, r: Release, trial: bool) {
+/// Fetch it, check it and try it. Nothing is replaced yet.
+pub fn fetch(link: &Link, r: Release) {
     let link = link.clone();
-    thread("update", move || {
-        let done = bytes(&link, &r).and_then(|b| replace(&exe(), &b, &r, trial));
-        link.send(Msg::Updated(done));
-    });
+    thread("update", move || link.send(Msg::Fetched(put(&exe(), &r).map(|()| r.version))));
 }
-fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
-    let mut told = 0;
-    let part = |n: usize| {
-        let p = (n as u64 * 100 / r.size.max(1)).min(100);
-        if p >= told + 2 {
-            told = p;
-            link.send(Msg::Fetched(p as f32 / 100.0));
-        }
-    };
-    let b = match web::fetch(&r.url, LARGEST as usize, part) {
-        Err(e) if web::missing(&e) => {
-            let path = r.api.strip_prefix("https://api.github.com/").unwrap_or(&r.api);
-            gh(&["-H", "Accept: application/octet-stream", path]).ok_or(e.message())?
-        }
-        b => b.map_err(|e| e.message())?,
-    };
-    if b.len() as u64 != r.size || sha256(&b) != r.sum {
+fn put(exe: &Path, r: &Release) -> Result<(), String> {
+    let new = new(exe);
+    // It may lie there since the last run.
+    if std::fs::read(&new).is_ok_and(|b| right(&b, r)) {
+        return Ok(());
+    }
+    let b = web::fetch(&r.url, LARGEST as usize, |_| {}).map_err(|e| e.message())?;
+    if !right(&b, r) {
         return Err(tr("What arrived is not what was published").into());
     }
-    Ok(b)
+    place(exe, &b, r)
 }
-
-fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), String> {
-    let (new, old) = (new(exe), old(exe));
+fn right(b: &[u8], r: &Release) -> bool {
+    b.len() as u64 == r.size && sha256(b) == r.sum
+}
+fn place(exe: &Path, bytes: &[u8], r: &Release) -> Result<(), String> {
+    let new = new(exe);
     let write = || {
         use std::io::Write;
         let mut f = std::fs::File::create(&new)?;
@@ -107,29 +130,52 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
         f.sync_all()
     };
     // A folder that belongs to administrators, for example.
-    write().map_err(|e| format!("{} {e}", tr("Smooth cannot change its own file:")))?;
+    write().map_err(|e| format!("{} {e}", tr("Smooth Desktop cannot change its own file:")))?;
     if says(&new).as_deref() != Some(&format!("{} {}", smooth_core::APP, r.version)) {
         let _ = std::fs::remove_file(&new);
         return Err(tr("The new version does not start on this computer").into());
     }
-    make_room(&old, Duration::from_secs(30));
-    // Windows lets a program that is running be renamed, but not overwritten.
-    let swapped = std::fs::rename(exe, &old).and_then(|_| std::fs::rename(&new, exe).inspect_err(|_| drop(std::fs::rename(&old, exe))));
-    swapped.map_err(|e| format!("{} {e}", tr("Smooth cannot change its own file:")))?;
-    let mut c = Command::new(&old);
-    c.args(["--handover", &std::process::id().to_string(), &r.version.to_string()]).args(trial.then_some("--try"));
-    c.creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn().map(drop).map_err(|e| {
-        let _ = std::fs::rename(exe, &new);
-        let _ = std::fs::rename(&old, exe);
-        e.to_string()
-    })
+    Ok(())
 }
-/// Right after an update the program before it still watches over this one, and Windows keeps the file of whatever is running.
-fn make_room(old: &Path, time: Duration) {
-    let since = Instant::now();
-    while std::fs::remove_file(old).is_err() && old.exists() && since.elapsed() < time {
-        std::thread::sleep(Duration::from_millis(200));
+
+/// The new version takes the place of this one. When that has worked, this program only has to end.
+pub fn swap(link: &Link, r: Release, trial: bool) {
+    let link = link.clone();
+    thread("update", move || {
+        let exe = exe();
+        let done = exchange(&exe, &r).and_then(|()| {
+            let mut c = Command::new(old(&exe));
+            c.args(["--handover", &std::process::id().to_string(), &r.version.to_string()]).args(trial.then_some("--try"));
+            c.creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn().map(drop).map_err(|e| {
+                let _ = std::fs::rename(&exe, new(&exe));
+                let _ = std::fs::rename(old(&exe), &exe);
+                e.to_string()
+            })
+        });
+        link.send(Msg::Swapped(done));
+    });
+}
+fn exchange(exe: &Path, r: &Release) -> Result<(), String> {
+    let (new, old) = (new(exe), old(exe));
+    // It may have waited for days, so it is looked at once more.
+    if !std::fs::read(&new).is_ok_and(|b| right(&b, r)) {
+        return Err(tr("What arrived is not what was published").into());
     }
+    make_room(exe);
+    // Windows lets a program that is running be renamed, but not overwritten.
+    let swapped = std::fs::rename(exe, &old).and_then(|()| std::fs::rename(&new, exe).inspect_err(|_| drop(std::fs::rename(&old, exe))));
+    swapped.map_err(|e| format!("{} {e}", tr("Smooth Desktop cannot change its own file:")))
+}
+/// The name of the one before must be free.
+fn make_room(exe: &Path) {
+    let old = old(exe);
+    if std::fs::remove_file(&old).is_err() && old.exists() {
+        let _ = aside(exe).find(|f| (!f.exists() || std::fs::remove_file(f).is_ok()) && std::fs::rename(&old, f).is_ok());
+    }
+}
+/// Does this copy of us start?
+pub fn works(exe: &Path) -> bool {
+    says(exe).is_some_and(|s| s.starts_with(smooth_core::APP))
 }
 /// What a program answers to `--version`, if it does so within a moment.
 fn says(exe: &Path) -> Option<String> {
@@ -163,7 +209,7 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
         smooth_platform::wins::end(pid);
     }
     let me = exe();
-    // smooth.old.exe → smooth.exe
+    // smooth-desktop.old.exe → smooth-desktop.exe
     let exe = me.with_extension("").with_extension("exe");
     if exe == me {
         return;
@@ -183,7 +229,7 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
     }
     // Its guard may still be busy with the taskbar, so the file can be renamed but not deleted.
     let _ = std::fs::remove_file(new(&exe));
-    if std::fs::rename(&exe, new(&exe)).and_then(|_| std::fs::rename(&me, &exe)).is_ok() {
+    if std::fs::rename(&exe, new(&exe)).and_then(|()| std::fs::rename(&me, &exe)).is_ok() {
         let mut m: Memory = store::load(&memory_file());
         m.failed = version.into();
         let _ = store::save(&memory_file(), &m);
@@ -194,40 +240,58 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("smooth-update-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn release(b: &[u8]) -> Release {
+        Release { version: Version(9, 9, 9), url: String::new(), size: b.len() as u64, sum: sha256(b) }
+    }
     #[test]
     fn names_of_the_files() {
-        let exe = Path::new(r"C:\Some.folder\smooth.exe");
-        assert_eq!(new(exe), Path::new(r"C:\Some.folder\smooth.new.exe"));
+        let exe = Path::new(r"C:\Some.folder\smooth-desktop.exe");
+        assert_eq!(new(exe), Path::new(r"C:\Some.folder\smooth-desktop.new.exe"));
         assert_eq!(old(exe).with_extension("").with_extension("exe"), exe);
+        for f in aside(exe).chain([old(exe), exe.into()]) {
+            assert_eq!(plain(&f.to_string_lossy()), r"c:\some.folder\smooth-desktop.exe");
+        }
+        // Also when somebody has given the program a name with dots.
+        let own = Path::new(r"C:\smooth-desktop-1.0.0.exe");
+        assert_eq!(old(own).with_extension("").with_extension("exe"), own);
+        assert_eq!(plain(r"C:\Old\my.older.exe"), r"c:\old\my.older.exe");
     }
-    /// Two updates in a row: the second one waits for the watch of the first to end.
+    /// The two change places, also while a window of an older version keeps its file in use.
     #[test]
-    fn waits_for_a_file_in_use() {
+    fn files_change_places() {
         use std::os::windows::fs::OpenOptionsExt;
-        let old = std::env::temp_dir().join(format!("smooth-room-{}.exe", std::process::id()));
-        std::fs::write(&old, "the one before").unwrap();
-        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&old).unwrap();
-        make_room(&old, Duration::from_millis(100));
-        assert!(old.exists());
-        let t = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            drop(held);
-        });
-        make_room(&old, Duration::from_secs(20));
-        assert!(!old.exists());
-        t.join().unwrap();
+        let d = dir("swap");
+        let exe = d.join("smooth-desktop.exe");
+        std::fs::write(&exe, "one").unwrap();
+        std::fs::write(new(&exe), "two").unwrap();
+        std::fs::write(old(&exe), "zero").unwrap();
+        // Like a program that runs: it can be renamed, but its name cannot be taken.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 4).open(old(&exe)).unwrap();
+        exchange(&exe, &release(b"two")).unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "two");
+        assert_eq!(std::fs::read_to_string(old(&exe)).unwrap(), "one");
+        assert!(!new(&exe).exists());
+        drop(held);
+        std::fs::remove_dir_all(d).unwrap();
     }
     /// Something that is not the program must leave the running one alone.
     #[test]
     fn a_wrong_file_changes_nothing() {
-        let dir = std::env::temp_dir().join(format!("smooth-update-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("smooth.exe");
+        let d = dir("wrong");
+        let exe = d.join("smooth-desktop.exe");
         std::fs::write(&exe, "the old one").unwrap();
-        let r = Release { version: release::Version(9, 9, 9), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new() };
-        assert!(replace(&exe, b"not a program", &r, false).is_err());
+        assert!(place(&exe, b"not a program", &release(b"not a program")).is_err());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        // One that changed while it waited.
+        std::fs::write(new(&exe), "changed").unwrap();
+        assert!(exchange(&exe, &release(b"as it was")).is_err());
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "the old one");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

@@ -1,5 +1,6 @@
 //! Everything the interface can show, and everything it can ask for.
 use smooth_compose::Bitmap;
+use smooth_core::start::{Folder, StartPins, Tile};
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
 use smooth_core::config::{Agents, AppsOn, Config, Island};
@@ -7,11 +8,9 @@ use smooth_core::date::{minutes, Date};
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Town, Weather};
 use smooth_core::ics::Event;
-use smooth_core::release::{Release, Version};
 use smooth_core::stash::{Sort, Stash};
 use smooth_core::store::{OwnEvent, ScreenTime, Todo};
 use smooth_core::tasks::Task;
-use smooth_core::usage::Plan;
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
 use std::cell::RefCell;
@@ -26,13 +25,16 @@ pub enum What {
     Island(Island),
     Home,
     Start,
+    /// One of its folders, open above it.
+    StartFolder(u32),
+    /// The quick search in the upper part of the screen.
+    Find,
     Code,
     /// What was copied, to choose from.
     Clips,
     /// The screenshot that was just taken.
     Shot,
     /// A new version, and what is new in it.
-    Update,
     Switcher,
     Quick(Quick),
     Widget(Island),
@@ -61,16 +63,19 @@ pub enum Quick {
 pub enum Menu {
     App(String),
     StartApp(String),
+    StartFolder(u32),
     /// Asks first: many uninstallers do not.
     Uninstall(String),
     File(String),
     Bar,
-    Power,
     /// The languages to choose from.
     Language,
+    Power,
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
+    /// A paired device, by its name.
+    Bluetooth(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,13 +87,12 @@ pub enum Page {
     Search,
     Alerts,
     Keys,
-    Ai,
     Feeds,
     Privacy,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 10] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Feeds, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -101,21 +105,22 @@ pub enum Tab {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Field {
+    FolderName,
     Search,
     Todo,
     Agenda,
-    Timer,
     WifiPassword,
     Town,
     Github,
     Calendar,
-    /// A file or address with limits.
-    Limits,
     Name,
+    ClockFormat,
     Font,
     Filter,
     /// The search in what was copied.
     Clips,
+    /// The search in the settings.
+    Find,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -125,7 +130,13 @@ pub enum Slide {
     App(String),
     Seek,
     Tint,
+    Corners,
     IconSize,
+    WorkAreaGap,
+    EdgeGap,
+    ShadowStrength,
+    ShadowSize,
+    ShadowDrop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,14 +150,6 @@ pub enum Session {
 
 /// A change to the settings.
 pub type Change = Rc<dyn Fn(&mut Config)>;
-
-/// Which programs of Claude tell its limits. Claude Code has to be connected; the app is read as well then.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Claude {
-    Off,
-    App,
-    Code,
-}
 
 /// What happens when something is clicked.
 #[derive(Clone)]
@@ -163,18 +166,42 @@ pub enum Act {
     Pin(String),
     Unpin(String),
     StartPin(String, bool),
+    StartTile(Tile),
+    EditFolder(u32),
+    Ungroup(u32),
+    /// Put an app into a folder, or into a new one together with another.
+    Group(String, Tile),
+    MoveOut(u32, String),
     Uninstall(String),
     HideApp(String),
     ChooseIcon(String),
+    /// Another task manager.
+    ChooseTasks,
     ResetIcon(String),
     CloseApp(String),
     EndTask(String),
     EndProcess(u32),
     Window(isize),
     ShowDesktop,
+    /// Type with the next keyboard layout.
+    NextLayout,
+    Folder(os::util::Folder),
     CloseWindow(isize),
+    OpenPlayer,
     Media(os::media::Cmd),
+    /// This player comes before all others, or none does.
+    FirstPlayer(String),
+    /// Wait for the new keys of a shortcut, see `State::recording`.
+    Record(usize),
     Timer(i64),
+    /// So many seconds more or less on the timer about to be started.
+    TimerPick(i64),
+    /// Show or hide the hours, minutes and seconds of that timer.
+    TimerExact,
+    /// Set how long focus lasts, or be done with it.
+    FocusLength,
+    /// A column of those, in steps of so many seconds: the wheel turns it.
+    TimerUnit(i64),
     Focus,
     TimerPause,
     TimerStop,
@@ -207,6 +234,10 @@ pub enum Act {
     Wifi(bool),
     RefreshWifi,
     Bluetooth(bool),
+    /// Connect the paired audio device of this name, or let it go.
+    Link(String, bool),
+    /// Play through this connected device.
+    Prefer(String),
     Connect(String, bool),
     Disconnect,
     Output(String),
@@ -220,16 +251,31 @@ pub enum Act {
     Wallpaper(String),
     ScreenDay(i64),
     Url(String),
+    /// A line as for the Run window, and whether as administrator.
+    Run(String, bool),
+    /// Our file manager and task manager, or those of Windows.
+    Files,
+    Tasks,
     Reveal(String),
     Copy(String),
     Town(Town),
     Set(Change),
     Autostart(bool),
-    Claude(Claude),
-    /// Ask for a new version now.
-    LookForUpdate,
-    Update,
+    /// Copy the program to the user's programs and go on from there, or remove that copy.
+    Install(bool),
+    /// All settings as they were at first.
+    Restore,
+    /// Be the shell of Windows from the next sign-in on, or not any more.
+    Permanent(bool),
+    PermanentLater,
+    Space(crate::parts::Space),
+    /// Archives open in the built-in file manager, or in the program Windows has for them.
+    OwnZip(bool),
+    /// Ends what runs in the background for nothing.
+    Clean,
     ColorPicker,
+    /// Look for a new version, or put the one that is ready in place.
+    Update,
     Quit,
     RestartExplorer,
 }
@@ -280,36 +326,6 @@ pub enum To {
     Sender,
     /// A thread of T3 Code.
     Thread(String),
-    Update,
-}
-
-/// What is known about new versions.
-#[derive(Clone, Debug, Default)]
-pub struct Update {
-    /// The newest one, which may be the one that is running.
-    pub release: Option<Release>,
-    pub stage: Stage,
-    /// When GitHub answered last, in local time.
-    pub looked: Option<i64>,
-}
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum Stage {
-    #[default]
-    Rest,
-    Looking,
-    Fetching(f32),
-    /// In place; this copy is about to end.
-    Ready,
-    Failed(String),
-}
-impl Update {
-    /// A version newer than this one.
-    pub fn newer(&self) -> Option<&Release> {
-        self.release.as_ref().filter(|r| r.version > Version::own())
-    }
-    pub fn busy(&self) -> bool {
-        matches!(self.stage, Stage::Fetching(_) | Stage::Ready)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -344,6 +360,12 @@ pub enum Pill {
     Next(i64, String),
     Idle,
 }
+impl Pill {
+    /// Whether it has sentences to tell. Everything else fits on an upright bar, one thing below the other.
+    fn has_words(&self) -> bool {
+        matches!(self, Pill::Toast)
+    }
+}
 
 pub struct State {
     pub cfg: Config,
@@ -364,24 +386,39 @@ pub struct State {
     pub attention: HashSet<isize>,
     pub tasks: Vec<Task>,
     pub order: Vec<String>,
+    /// While an icon of the tray is dragged: how they stand at the moment. See `Bar::tray_order`.
+    pub tray_drag: Option<Vec<String>>,
     pub taskbar_pins: Vec<String>,
     /// The same pins as Windows keeps them.
     pub shortcuts: Vec<smooth_core::tasks::Shortcut>,
     pub icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
     pub wanted: RefCell<HashSet<String>>,
 
+    /// The program behind a player, as long as we run: it can be started again after its window was closed.
+    pub player_files: HashMap<String, String>,
     pub track: Option<os::media::Track>,
     pub players: Vec<os::media::Player>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
     pub mixer: bool,
+    /// The app whose own volume was just changed from its button, how loud it is, and whether it is muted.
+    pub louder: Option<(String, f32, bool)>,
+    /// The player that was just paused, or told to play, in the search. Its line stays and offers the opposite.
+    pub pressed: Option<u64>,
+    /// Seconds the timer of the home panel would run.
+    pub timer_pick: i64,
+    pub timer_exact: bool,
+    /// The timer card sets the length of focus.
+    pub focus_set: bool,
     pub net: os::net::Net,
     pub battery: Option<os::power::Battery>,
     pub screens: Vec<os::power::Screen>,
     pub mode: Option<os::power::Mode>,
     pub plans: Vec<os::power::Plan>,
     pub in_use: os::privacy::InUse,
+    /// What is typed with now, if the bar shows it.
+    pub layout: Option<os::layout::Layout>,
 
     pub stats: os::stats::Stats,
     pub cpu: VecDeque<f32>,
@@ -395,6 +432,11 @@ pub struct State {
     pub agents: Option<Vec<Agent>>,
     pub code: Option<Code>,
     pub shot: Option<Shot>,
+    pub brightness_hint: Option<f32>,
+    /// How long its line is right now, on the way there.
+    pub brightness_shown: f32,
+    /// The letter that was typed last: its field, its place at the end of the text, and a number of its own.
+    pub typed: Option<(Field, usize, u32)>,
     pub volume_until: Option<Instant>,
     pub tray: Vec<os::tray::Icon>,
 
@@ -405,10 +447,7 @@ pub struct State {
     pub todos: Vec<Todo>,
     pub stash: Stash,
     pub screen: ScreenTime,
-    pub accounts: Vec<Plan>,
-    pub found: crate::jobs::Found,
     pub github: Vec<(Date, u8, u32)>,
-    pub update: Update,
     pub wallpaper: Option<Rc<Bitmap>>,
     pub wallpapers: Vec<String>,
     pub recent: Vec<(String, String)>,
@@ -418,6 +457,10 @@ pub struct State {
     pub tab: Tab,
     pub day: Date,
     pub month: bool,
+    /// The folder that is open over Start.
+    pub start_folder: Option<u32>,
+    /// A pin of Start on the pointer.
+    pub pin_drag: Option<smooth_core::start::Drag>,
     pub drafts: BTreeMap<Field, TextBox>,
     pub field: Option<Field>,
     pub results: Vec<Hit>,
@@ -432,11 +475,56 @@ pub struct State {
     pub monitor: isize,
     /// The main one of the screens with a bar.
     pub main: isize,
-    pub claude_ready: bool,
+    /// How far from the middle of its screen the pill of a locked bar stands.
+    pub held: Vec<(isize, f32)>,
+    /// The screens with a bar, and what they are known by in the settings.
+    pub places: Vec<(isize, String)>,
+    /// The next keys are the new ones for this shortcut: 0 the quick search, 1 the settings, 2 what was copied.
+    pub recording: Option<usize>,
+    /// The default settings were asked for once. The second click does it.
+    pub restoring: bool,
     pub autostart: bool,
+    /// This is the copy that `--install` made.
+    pub installed: bool,
+    pub permanent: Permanent,
+    pub own_zip: bool,
+    /// Cleaning up (`None`), or the memory that gave.
+    pub freed: Option<Option<u64>>,
+    pub update: crate::update::Stage,
+}
+
+/// Smooth Desktop instead of Explorer, for good.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Permanent {
+    /// Set up in Windows.
+    pub on: bool,
+    /// So it is in this session. That follows with the next sign-in.
+    pub active: bool,
+    /// Windows is asking for permission, or it is being done.
+    pub busy: bool,
+    /// The question to sign out has been put off.
+    pub later: bool,
+}
+impl Permanent {
+    /// What makes no sense without Explorer is not shown: to quit, to start with Windows, and to take its place in parts.
+    pub fn fixed(self) -> bool {
+        self.on || self.active
+    }
+    pub fn asks(self) -> bool {
+        self.on != self.active && !self.busy && !self.later
+    }
 }
 
 impl State {
+    /// The settings as they count: without Explorer there is nobody else for its work.
+    pub fn general(&self) -> smooth_core::config::General {
+        let g = self.cfg.general.clone();
+        if self.permanent.active { smooth_core::config::General { replace_taskbar: true, own_files: true, own_tasks: true, own_desktop: false, ..g } } else { g }
+    }
+    /// What to call the user: the name from the settings, else the one Windows knows.
+    pub fn name(&self) -> &str {
+        Some(self.cfg.general.name.trim()).filter(|n| !n.is_empty()).unwrap_or(&self.user)
+    }
     pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
         let now = os::util::local_now();
@@ -456,22 +544,30 @@ impl State {
             agents: None,
             tasks: vec![],
             order: vec![],
+            tray_drag: None,
             taskbar_pins: vec![],
             shortcuts: vec![],
             icons: Default::default(),
             wanted: Default::default(),
             track: None,
+            player_files: HashMap::new(),
             players: vec![],
             cover: None,
             levels: Default::default(),
             sound: Default::default(),
             mixer: false,
+            louder: None,
+            pressed: None,
+            timer_pick: 600,
+            timer_exact: false,
+            focus_set: false,
             net: Default::default(),
             battery: None,
             screens: vec![],
             mode: None,
             plans: vec![],
             in_use: Default::default(),
+            layout: None,
             stats: Default::default(),
             cpu: Default::default(),
             traffic: Default::default(),
@@ -481,6 +577,9 @@ impl State {
             toast: None,
             code: None,
             shot: None,
+            brightness_hint: None,
+            brightness_shown: 0.0,
+            typed: None,
             volume_until: None,
             tray: vec![],
             weather: None,
@@ -490,10 +589,7 @@ impl State {
             todos: vec![],
             stash: Default::default(),
             screen: Default::default(),
-            accounts: vec![],
-            found: Default::default(),
             github: vec![],
-            update: Update::default(),
             wallpaper: None,
             wallpapers: vec![],
             recent: vec![],
@@ -501,6 +597,8 @@ impl State {
             tab: Tab::Stash,
             day: Date::of(now),
             month: false,
+            start_folder: None,
+            pin_drag: None,
             drafts: Default::default(),
             field: None,
             results: vec![],
@@ -512,8 +610,16 @@ impl State {
             switch: vec![],
             monitor: 0,
             main: 0,
-            claude_ready: false,
+            held: vec![],
+            places: vec![],
+            recording: None,
+            restoring: false,
             autostart: false,
+            installed: false,
+            permanent: Permanent::default(),
+            own_zip: true,
+            freed: None,
+            update: Default::default(),
         }
     }
     pub fn today(&self) -> Date {
@@ -529,6 +635,9 @@ impl State {
     }
     pub fn clock(&self, minutes: i64) -> String {
         smooth_core::date::clock(minutes, self.h24())
+    }
+    pub fn bar_clock(&self, format: &str) -> String {
+        smooth_core::bar_clock::display(self.now, self.h24(), self.cfg.general.show_seconds, format)
     }
     pub fn draft(&self, f: Field) -> &str {
         self.drafts.get(&f).map_or("", |t| t.text.as_str())
@@ -563,11 +672,27 @@ impl State {
         }
         self.names.get(id).cloned().unwrap_or_else(|| os::util::file_stem(id))
     }
+    /// The app that starts this file, given only by its name.
+    pub fn program(&self, name: &str) -> Option<String> {
+        let same = |p: &str| p.contains('\\') && p.rsplit('\\').next().is_some_and(|f| f.eq_ignore_ascii_case(name));
+        self.apps.iter().find(|a| same(&a.target)).map(|a| a.id.clone())
+    }
     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.id == id)
     }
     pub fn pins(&self) -> &[String] {
         self.cfg.bar.pins.as_deref().unwrap_or(&self.taskbar_pins)
+    }
+    /// What is pinned in Start: the user's choice, or else the pins of the taskbar.
+    pub fn start_pins(&self) -> StartPins {
+        self.cfg.bar.start_pins.clone().unwrap_or_else(|| {
+            let mut pins = StartPins::from_bar(self.pins());
+            pins.adopt(&self.cfg.bar.start_folders);
+            pins
+        })
+    }
+    pub fn start_folder(&self) -> Option<Folder> {
+        self.start_pins().folder(self.start_folder?).cloned()
     }
     /// Whether the bar of a screen leaves out what is on the others.
     fn own_only(&self, monitor: isize) -> bool {
@@ -581,6 +706,53 @@ impl State {
         }
         smooth_core::tasks::only(&self.tasks, monitor == self.main, |h| self.wins.iter().any(|w| w.hwnd == h && w.monitor == monitor))
     }
+    /// Whether an island is shown on a screen, where each has its own.
+    pub fn shows_on(&self, monitor: isize, i: smooth_core::config::Island) -> bool {
+        let b = &self.cfg.bar;
+        if !b.per_screen || !b.all_screens || self.places.len() < 2 {
+            return true;
+        }
+        let on = |p: &(isize, String)| b.without.get(&p.1).is_none_or(|w| !w.contains(&i));
+        // The screen it was on may have been unplugged.
+        let nowhere = i.fixed() && !self.places.iter().any(on);
+        self.places.iter().find(|p| p.0 == monitor).is_none_or(on) || nowhere && self.places[0].0 == monitor
+    }
+    /// What an icon of the tray is called in `Bar::tray_order`. Two of the same program have the same key.
+    pub fn tray_key(&self, i: usize) -> String {
+        let key = &self.tray[i].pin_key;
+        match self.tray[..i].iter().filter(|t| t.pin_key == *key).count() {
+            0 => key.clone(),
+            n => format!("{key}#{n}"),
+        }
+    }
+    /// Put icons of the tray into the order that was chosen for them. Those that were never moved stay as they are, at the end.
+    pub fn sort_tray(&self, icons: &mut [usize]) {
+        let order = self.tray_drag.as_ref().unwrap_or(&self.cfg.bar.tray_order);
+        if !order.is_empty() {
+            icons.sort_by_cached_key(|i| { let k = self.tray_key(*i); order.iter().position(|o| *o == k).unwrap_or(usize::MAX) });
+        }
+    }
+    /// The keys of a shortcut, see `recording`.
+    pub fn chord(&self, i: usize) -> String {
+        let g = &self.cfg.general;
+        match ([g.find_chord, g.settings_chord, g.clips_chord, g.snip_chord][i], i, g.settings_key) {
+            (0, 0, _) => "Alt+Space".into(),
+            (0, 1, 0) => smooth_core::i18n::tr("Off").into(),
+            (0, 1, k) => (if k == 1 { "Win+I" } else { "Win+Shift+I" }).into(),
+            (0, 3, _) => "Win+Shift+S".into(),
+            (0, ..) => "Win+V".into(),
+            (c, ..) => os::keys::chord_name(c),
+        }
+    }
+    /// The app of a player, or what it calls itself.
+    pub fn player_name(&self, app: &str) -> String {
+        let file = |p: &str| p.rsplit('\\').next().unwrap_or(p).to_lowercase();
+        let its = |w: &&os::wins::Win| w.aumid.eq_ignore_ascii_case(app) || !w.exe.is_empty() && file(&w.exe) == file(app);
+        match self.wins.iter().find(its).and_then(|w| self.owner.get(&w.hwnd)) {
+            Some(id) => self.app_name(id),
+            None => self.program(app).map_or_else(|| self.app_name(app), |id| self.app_name(&id)),
+        }
+    }
     /// The windows an app button of that screen stands for, front to back. If they are all elsewhere, those.
     pub fn windows_on(&self, id: &str, monitor: isize) -> Vec<&os::wins::Win> {
         let all: Vec<_> = self.wins.iter().filter(|w| self.owner.get(&w.hwnd).is_some_and(|o| o == id)).collect();
@@ -591,10 +763,28 @@ impl State {
             own
         }
     }
+    /// Whether the pill of an upright bar lies down over the windows, for something that has to be read.
+    pub fn pill_lies(&self) -> bool {
+        self.cfg.bar.edge.upright() && self.pill().has_words()
+    }
+    /// Visibility follows playback, independently of what a timer or a notification puts in the pill.
+    pub fn pill_visible(&self) -> bool {
+        !self.cfg.bar.pill_only_playing || self.track.as_ref().is_some_and(|t| t.playing)
+    }
     pub fn pill(&self) -> Pill {
+        self.pill_of(true)
+    }
+    /// What goes on for longer, under whatever has just come in.
+    pub fn pill_rest(&self) -> Pill {
+        self.pill_of(false)
+    }
+    fn pill_of(&self, passing: bool) -> Pill {
         let now = Instant::now();
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
+        if !passing {
+            return self.lasting();
+        }
         if self.volume_until.is_some_and(|t| t > now) {
             Pill::Volume
         } else if shot.is_some() && shot > toast {
@@ -604,15 +794,20 @@ impl State {
             Pill::Toast
         } else if self.code.as_ref().is_some_and(|c| c.until > now) {
             Pill::Code
-        } else if self.timer.is_some() {
+        } else {
+            self.lasting()
+        }
+    }
+    fn lasting(&self) -> Pill {
+        if self.timer.is_some() {
             Pill::Timer
-        } else if self.track.as_ref().is_some_and(|t| t.playing) {
+        } else if self.cfg.home.media_pill && self.track.as_ref().is_some_and(|t| t.playing) {
             Pill::Media
         } else if let Some((start, title)) = self.next_event() {
             Pill::Next(start, title.into())
         } else if !self.busy_agents().is_empty() {
             Pill::Agents
-        } else if self.track.is_some() {
+        } else if self.cfg.home.media_pill && self.track.is_some() {
             Pill::Media
         } else {
             Pill::Idle
@@ -664,6 +859,80 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn each_screen_has_islands_of_its_own() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let (pill, cpu) = (Island::Pill, Island::Cpu);
+        let two = ["0,0".to_string(), "-1920,0".to_string()];
+        st.places = vec![(1, two[0].clone()), (2, two[1].clone())];
+        st.cfg.bar.all_screens = true;
+        st.cfg.bar.show_on(&two[1], pill, false, &two);
+        st.cfg.bar.show_on(&two[0], pill, false, &two); // it has to be somewhere
+        for s in &two {
+            st.cfg.bar.show_on(s, cpu, false, &two);
+        }
+        let seen = |st: &State| [1, 2].map(|m| (st.shows_on(m, pill), st.shows_on(m, cpu)));
+        assert_eq!(seen(&st), [(true, true); 2], "off until somebody wants it");
+        st.cfg.bar.per_screen = true;
+        assert_eq!(seen(&st), [(true, false), (false, false)]);
+        // The screen with the pill is gone, another one is there.
+        st.cfg.bar.show_on("0,1080", pill, false, &[two[0].clone(), "0,1080".into()]);
+        st.places = vec![(2, two[1].clone()), (3, "0,1080".into())];
+        assert!(st.shows_on(2, pill) && !st.shows_on(3, pill));
+        st.places.truncate(1);
+        assert!(st.shows_on(2, pill) && st.shows_on(2, cpu), "one screen shows all");
+        let file = std::env::temp_dir().join(format!("smooth-screens-{}.toml", std::process::id()));
+        st.cfg.save(&file).unwrap();
+        assert_eq!(Config::load(&file).bar.without, st.cfg.bar.without);
+        let _ = std::fs::remove_file(file);
+    }
+    #[test]
+    fn music_can_be_hidden_from_the_pill_without_hiding_the_player() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.track = Some(os::media::Track {
+            app: "player".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            cover: None,
+            playing: true,
+            position: 0.0,
+            duration: 60.0,
+            at: Instant::now(),
+            can_next: true,
+            can_prev: true,
+            can_seek: true,
+            sources: 1,
+        });
+        assert_eq!(st.pill(), Pill::Media);
+        st.cfg.home.media_pill = false;
+        assert_eq!(st.pill(), Pill::Idle);
+        assert!(st.cfg.home.media && st.track.is_some());
+        st.track.as_mut().unwrap().playing = false;
+        assert_eq!(st.pill(), Pill::Idle);
+        st.cfg.home.media_pill = true;
+        assert_eq!(st.pill(), Pill::Media);
+        st.cfg.home.media = false;
+        assert_eq!(st.pill(), Pill::Media);
+
+        st.now = Date::new(2026, 12, 24).at(14 * 60);
+        st.events = vec![Event { title: "Call".into(), place: String::new(), start: st.now + 1800, end: st.now + 3600, all_day: false }];
+        assert_eq!(st.pill(), Pill::Next(st.now + 1800, "Call".into()));
+        st.track.as_mut().unwrap().playing = true;
+        assert_eq!(st.pill(), Pill::Media);
+        st.cfg.home.media_pill = false;
+        assert_eq!(st.pill(), Pill::Next(st.now + 1800, "Call".into()));
+        st.volume_until = Some(Instant::now() + std::time::Duration::from_secs(60));
+        assert_eq!(st.pill(), Pill::Volume);
+    }
+
+    #[test]
+    fn the_chosen_name_goes_before_that_of_windows() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.user = "Ada Nowak".into();
+        assert_eq!(st.name(), "Ada Nowak");
+        st.cfg.general.name = "Ola".into();
+        assert_eq!(st.name(), "Ola");
+    }
     #[test]
     fn a_second_screen_shows_what_is_on_it() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });

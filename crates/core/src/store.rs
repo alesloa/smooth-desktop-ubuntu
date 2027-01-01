@@ -57,25 +57,6 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// A timer that outlives a restart of the program.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct KeptTimer {
-    pub total: i64,
-    /// Milliseconds that were left when it was written down.
-    pub left: i64,
-    /// That moment, in seconds since 1970.
-    pub at: i64,
-    pub paused: bool,
-    pub focus: bool,
-}
-impl KeptTimer {
-    /// Milliseconds left now, if it still runs.
-    pub fn now(&self, utc: i64) -> Option<i64> {
-        let gone = if self.paused { 0 } else { (utc - self.at).max(0) * 1000 };
-        Some(self.left - gone).filter(|l| self.total > 0 && *l > 0)
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Todo {
@@ -115,7 +96,7 @@ impl ScreenTime {
 
 /// Smooth is removed and the settings stay: what nobody would miss goes, copies of what is elsewhere and notes of the program to itself.
 pub fn forget(dir: &Path) {
-    for f in ["claude.json", "crash.txt", "update.json", "timer.json"] {
+    for f in ["crash.txt", "update.json", "timer.json"] {
         let _ = std::fs::remove_file(dir.join(f));
     }
     let _ = std::fs::remove_dir_all(dir.join("calendars"));
@@ -127,17 +108,10 @@ pub fn forget(dir: &Path) {
 mod tests {
     use super::*;
     #[test]
-    fn a_timer_goes_on() {
-        let t = KeptTimer { total: 600, left: 90_000, at: 1000, paused: false, focus: true };
-        assert_eq!((t.now(1002), t.now(990), t.now(1090)), (Some(88_000), Some(90_000), None));
-        assert_eq!(KeptTimer { paused: true, ..t }.now(5000), Some(90_000));
-        assert_eq!(KeptTimer::default().now(0), None);
-    }
-    #[test]
     fn forgets_only_what_is_not_the_users() {
         let dir = std::env::temp_dir().join(format!("smooth-forget-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("calendars")).unwrap();
-        for f in ["claude.json", "crash.txt", "update.json", "calendars/a.ics", "config.toml", "todos.json"] {
+        for f in ["crash.txt", "update.json", "calendars/a.ics", "config.toml", "todos.json"] {
             std::fs::write(dir.join(f), "x").unwrap();
         }
         forget(&dir);

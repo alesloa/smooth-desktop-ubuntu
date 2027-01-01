@@ -129,7 +129,7 @@ pub fn body(ui: &mut Ui) {
     }
     // After all rows, so that no row changes its place among the others when the pointer chooses another one.
     if let Some((i, r)) = chosen {
-        actions(ui, i, r.inset(2.0, 1.5));
+        actions(ui, i, r.inset(2.0, 2.0));
     }
 }
 
@@ -141,7 +141,7 @@ fn actions(ui: &mut Ui, i: &StashItem, q: Rect) {
     let pin = if i.pinned { (g::UNPIN, tr("Unpin")) } else { (g::PIN, tr("Keep")) };
     // From the right, in the order they have next to the big button.
     for (glyph, label, act) in [(g::DELETE, tr("Delete"), Act::StashDelete(i.id)), (pin.0, pin.1, Act::StashPin(i.id)), (g::COPY, tr("Only copy"), Act::StashCopy(i.id))] {
-        ui.icon_button(r.cut_right(32.0).center(30.0, 30.0), glyph, label, act).tip = Some(label.into());
+        ui.icon_button(r.cut_right(32.0).center(28.0, 28.0), glyph, label, act).tip = Some(label.into());
     }
 }
 
@@ -159,7 +159,7 @@ fn choice(ui: &mut Ui, i: &StashItem, q: Rect, radius: f32, n: usize) {
 }
 fn row(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     let (st, c) = (ui.st, ui.c);
-    let q = r.inset(2.0, 1.5);
+    let q = r.inset(2.0, 2.0);
     choice(ui, i, q, 14.0, n);
     if !ui.p.sees(q) {
         return;
@@ -283,7 +283,7 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     more.push(if i.pinned { (g::UNPIN, tr("Unpin"), Act::StashPin(i.id)) } else { (g::PIN, tr("Keep"), Act::StashPin(i.id)) });
     more.push((g::DELETE, tr("Delete"), Act::StashDelete(i.id)));
     for (glyph, label, act) in more.into_iter().rev() {
-        ui.icon_button(row.cut_right(36.0).center(34.0, 34.0), glyph, label, act).tip = Some(label.into());
+        ui.icon_button(row.cut_right(36.0).center(32.0, 32.0), glyph, label, act).tip = Some(label.into());
     }
     row.cut_right(6.0);
     ui.button(row, None, tr("Paste"), Kind::Primary, Act::Paste(i.id));
@@ -393,7 +393,7 @@ pub fn shot(ui: &mut Ui) {
         let r = a.center(w * k, h * k);
         ui.p.image(&b, r, if r.h > a.h - 2.0 && r.w > a.w - 2.0 { 18.0 } else { 6.0 }, 1.0);
     }
-    let s = ui.spot(a, &format!("{}: {}", tr("Screenshot"), tr("Draw on it")), 18.0, Act::Edit(p.into()));
+    let s = ui.spot(a, &format!("{}: {}", tr("Screenshot"), tr("Open")), 18.0, Act::Url(p.into()));
     s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
     s.take = Some(i.id);
     // Light over it would only dull the picture.
@@ -405,7 +405,7 @@ pub fn shot(ui: &mut Ui) {
         (g::FOLDER, tr("Show in folder"), Act::Reveal(p.into())),
         (g::EDIT, tr("Draw on it"), Act::Edit(p.into())),
     ] {
-        ui.icon_button(foot.cut_right(36.0).center(34.0, 34.0), glyph, label, act);
+        ui.icon_button(foot.cut_right(36.0).center(32.0, 32.0), glyph, label, act);
     }
     foot.cut_left(8.0);
     foot.cut_right(4.0);

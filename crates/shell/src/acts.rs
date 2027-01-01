@@ -1,17 +1,20 @@
 //! Doing what was asked for.
 use crate::app::{App, Tick};
 use crate::jobs;
-use crate::overlay::{grows_from, panel_owner, Slot};
+use crate::overlay::{apart, grows_from, panel_owner, Slot};
 use crate::state::*;
 use crate::surface::{Poke, STEP};
 use crate::views::topic;
+use smooth_core::start::{StartPins, Tile};
+use smooth_core::config::Island;
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
+use smooth_core::toast::Click;
 use smooth_core::{quickadd, Rect};
-use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
+use smooth_platform::{apps, audio, clipboard, keys, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
 
@@ -26,9 +29,39 @@ pub struct At {
 }
 
 impl App {
+    /// Windows asks for permission, and what has to be done takes a moment.
+    fn permanent(&mut self, on: bool) {
+        self.st.permanent.busy = true;
+        self.dirty |= topic::VIEW;
+        let link = self.link.clone();
+        util::thread("permanent", move || {
+            use crate::permanent::{ask, back, Outcome};
+            // The way back needs no question, as long as its task is there.
+            let result = if !on && back() { Outcome::Done } else { ask(on) };
+            if on && matches!(result, Outcome::Done) { rust_explorer::capture_windows_layout(); }
+            link.send(crate::jobs::Msg::Permanent(result));
+        });
+    }
+    pub fn permanent_done(&mut self, done: crate::permanent::Outcome) {
+        let p = &mut self.st.permanent;
+        (p.on, p.busy, p.later) = (crate::permanent::chosen(), false, false);
+        self.st.autostart = crate::install::autostart();
+        self.dirty |= topic::VIEW;
+        if done != crate::permanent::Outcome::Done {
+            self.say(tr("Permanent mode"), done.text());
+        }
+        // The question of Windows has closed the settings. What comes next stands there.
+        if !matches!(self.panel(), Some(What::Settings(_))) {
+            self.open(What::Settings(Page::General), None, None);
+        }
+        // What the bar takes only for as long as it runs may have been undone with the rest.
+        self.take_over();
+    }
     pub fn show_desktop(&mut self) {
         self.close(false);
-        if !taskbar::toggle_desktop() {
+        if self.st.permanent.active {
+            util::thread("desktop", winrust_common::desktop::toggle);
+        } else if !taskbar::toggle_desktop() {
             self.say(tr("Show desktop"), tr("That did not work"));
         }
     }
@@ -56,7 +89,7 @@ impl App {
                 if self.is_open(&w, at.monitor) && !self.soft {
                     self.close(true)
                 } else {
-                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&w).is_some() || matches!(w, What::Widget(smooth_core::config::Island::Apps))).then_some(at.from);
+                    let from = (apart(&self.st, &w) && panel_owner(&w).is_some() || matches!(w, What::Widget(smooth_core::config::Island::Apps))).then_some(at.from);
                     self.open(w, Some(at.monitor), from)
                 }
             }
@@ -70,23 +103,37 @@ impl App {
             Act::Pin(id) => {
                 let mut v = self.st.pins().to_vec();
                 if !v.contains(&id) {
-                    v.push(id);
+                    v.push(id.clone());
                 }
-                self.set(|c| c.bar.pins = Some(v));
+                self.set(|c| {
+                    c.bar.pins = Some(v);
+                    // It was hidden once, and is wanted again.
+                    c.bar.hidden_apps.retain(|h| *h != id);
+                });
             }
             Act::Unpin(id) => {
                 let mut v = self.st.pins().to_vec();
                 v.retain(|p| *p != id);
                 self.set(|c| c.bar.pins = Some(v));
             }
-            Act::StartPin(id, on) => {
-                let mut v = crate::views::start::pinned(&self.st);
-                v.retain(|p| *p != id);
-                if on {
-                    v.push(id);
-                }
-                self.set(|c| c.bar.start_pins = Some(v));
+            Act::StartPin(id, on) => self.arrange(|p| p.set_pin(&id, on)),
+            Act::StartTile(Tile::App(id)) => self.launch(id, false),
+            Act::StartTile(Tile::Folder(id)) => self.show_folder(Some(id)),
+            Act::EditFolder(id) => {
+                self.show_folder(Some(id));
+                let Some(f) = self.st.start_folder() else { return };
+                let mut name = TextBox::new(&f.name);
+                name.select_all();
+                self.st.drafts.insert(Field::FolderName, name);
+                self.set_field(Some(Field::FolderName));
             }
+            Act::Ungroup(id) => self.arrange(|p| p.ungroup(id)),
+            Act::Group(app, with) => self.arrange(|p| {
+                p.group(&Tile::App(app), &with, tr("New folder"));
+            }),
+            Act::MoveOut(id, app) => self.arrange(|p| {
+                p.move_out(id, &app);
+            }),
             Act::Uninstall(id) => {
                 self.expect();
                 self.close(false);
@@ -97,17 +144,24 @@ impl App {
                     jobs::uninstall(&self.link, a);
                 }
             }
-            Act::HideApp(id) => self.set(|c| c.bar.hidden_apps.push(id)),
+            Act::HideApp(id) => {
+                // The way back is not where one would look for it: on the bar.
+                self.say(&format!("{}: {}", self.st.app_name(&id), tr("Hidden from the bar")), &format!("{} → {}", tr("Settings"), tr("Bar")));
+                self.set(|c| {
+                    if !c.bar.hidden_apps.contains(&id) { c.bar.hidden_apps.push(id); }
+                });
+            }
             Act::ChooseIcon(id) => {
                 self.close(false);
                 jobs::choose_icon(&self.link, id);
             }
+            Act::ChooseTasks => jobs::choose_tasks(&self.link),
             Act::ResetIcon(id) => self.set(|c| {
                 c.bar.icons.remove(&id);
             }),
             Act::CloseApp(id) => {
                 for h in self.windows_of(&id, at.monitor) {
-                    wins::close(h);
+                    self.close_window(h);
                 }
             }
             Act::EndTask(id) => {
@@ -126,11 +180,12 @@ impl App {
             }
             Act::Window(h) => {
                 self.close(false);
-                wins::activate(h);
+                self.raise(h);
             }
             Act::ShowDesktop => self.show_desktop(),
+            Act::NextLayout => self.next_layout(false, false),
             Act::CloseWindow(h) => {
-                wins::close(h);
+                self.close_window(h);
                 self.st.wins.retain(|x| x.hwnd != h);
                 self.st.switch.retain(|x| *x != h);
                 self.switch_all.retain(|x| *x != h);
@@ -139,6 +194,7 @@ impl App {
                 self.after(Tick::Windows, 200);
             }
 
+            Act::OpenPlayer => self.open_player(),
             Act::Media(c) => {
                 if c == media::Cmd::Toggle {
                     // Do not wait for the player to answer.
@@ -147,9 +203,44 @@ impl App {
                         self.dirty |= topic::MEDIA;
                     }
                 }
+                if let media::Cmd::Preview(key, b @ (media::Button::Pause | media::Button::Play)) = c {
+                    if let Some(p) = self.st.players.iter_mut().find(|p| p.key == key) {
+                        p.playing = b == media::Button::Play;
+                        self.st.pressed = Some(key);
+                        self.refresh_search();
+                        self.dirty |= topic::SEARCH | topic::PLAYERS;
+                    }
+                }
                 let _ = self.to.media.send(c);
             }
+            Act::FirstPlayer(app) => {
+                self.set(|c| c.home.player = app);
+            }
+            Act::Record(i) => {
+                self.st.recording = Some(i);
+                keys::RECORD.store(true, std::sync::atomic::Ordering::Relaxed);
+                keys::start(self.link.post(jobs::Msg::Key));
+                self.after(Tick::Record, 10_000);
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
             Act::Timer(s) => self.timer(s, false),
+            Act::TimerPick(by) if self.st.focus_set => {
+                self.set(|c| c.home.focus_minutes += by.signum());
+                self.dirty |= topic::TIMER;
+            }
+            Act::FocusLength => {
+                self.st.focus_set = !self.st.focus_set;
+                self.dirty |= topic::TIMER | topic::VIEW;
+            }
+            Act::TimerPick(by) => {
+                self.st.timer_pick = (self.st.timer_pick + by).clamp(1, 24 * 3600 - 1);
+                self.dirty |= topic::TIMER;
+            }
+            Act::TimerExact => {
+                self.st.timer_exact = !self.st.timer_exact;
+                self.dirty |= topic::TIMER | topic::VIEW;
+            }
+            Act::TimerUnit(_) => {}
             Act::Focus => self.timer(self.st.cfg.home.focus_minutes * 60, true),
             Act::TimerPause => {
                 if let Some(t) = &mut self.st.timer {
@@ -215,7 +306,8 @@ impl App {
                 let note = self.st.notes.iter().find(|n| n.id == id).or(self.st.toast.as_ref().map(|t| &t.note)).cloned();
                 self.dismiss(id);
                 match note {
-                    Some(notify::Note { link: Some(l), .. }) => self.act(Act::Url(l), at),
+                    Some(notify::Note { click: Some(Click::Open(l)), .. }) => self.act(Act::Url(l), at),
+                    Some(n) if n.click.is_some() && !n.aumid.is_empty() => self.hand_over(n),
                     Some(n) if !n.aumid.is_empty() => self.show(&self.st.sender(&n)),
                     _ => {}
                 }
@@ -284,6 +376,14 @@ impl App {
                 let _ = self.to.net.send(net::Cmd::BluetoothPower(on));
                 self.dirty |= topic::NET;
             }
+            Act::Link(name, on) => {
+                self.st.net.linking = Some(name.clone());
+                let _ = self.to.net.send(net::Cmd::Link(name, on));
+                self.dirty |= topic::NET;
+            }
+            Act::Prefer(name) => {
+                let _ = self.to.net.send(net::Cmd::Prefer(name));
+            }
             Act::Connect(ssid, ask) => {
                 if ask {
                     self.st.drafts.insert(Field::WifiPassword, TextBox::default());
@@ -331,6 +431,21 @@ impl App {
                 self.dirty |= topic::POWER;
             }
 
+            // Its program can only be opened; see `stand_in`.
+            Act::Tray(i) if self.st.tray.get(i).is_some_and(|t| t.stand_in.is_some()) => {
+                if let Some(exe) = self.st.tray[i].stand_in.clone() {
+                    self.close(false);
+                    util::thread("open", move || {
+                        util::open(&exe);
+                    });
+                }
+            }
+            Act::TrayMenu(i) if self.st.tray.get(i).is_some_and(|t| t.stand_in.is_some()) => {
+                let t = &self.st.tray[i];
+                let pid = tray::owner_pid(t);
+                let menu = Menu::Tray((pid != 0).then_some(pid), t.pin_key.clone());
+                self.act(Act::Open(What::Menu(menu)), at);
+            }
             Act::Tray(i) => {
                 let again = self.tray_click.take().is_some_and(|(k, t)| k == i && t.elapsed() < tray::double_click_time());
                 if !again {
@@ -348,22 +463,45 @@ impl App {
                 self.st.screen_day = d.clamp(-59, 0);
                 self.dirty |= topic::VIEW | topic::SCREEN;
             }
+            Act::Files | Act::Tasks => {
+                self.expect();
+                self.close(false);
+                let g = &self.st.general();
+                let files = matches!(a, Act::Files);
+                let own = if files { g.own_files } else { g.own_tasks };
+                util::thread("open", move || crate::parts::open(files, own));
+            }
+            Act::Run(line, admin) => {
+                self.expect();
+                self.close(false);
+                util::thread("run", move || {
+                    crate::tools::run(&line, admin);
+                });
+            }
+            Act::Folder(util::Folder::Explorer) => self.act(Act::Files, at),
+            Act::Folder(f) => self.act(Act::Url(util::folder_target(f)), at),
             Act::Url(u) => {
                 self.expect();
                 self.close(false);
+                let own = self.st.general().own_files;
                 let shot = u.starts_with("ms-screenclip:");
+                let smooth = self.st.general().smooth_snip.unwrap_or(self.st.permanent.active);
+                if shot && smooth { self.later(Tick::Snip, 350); return; }
                 util::thread("open", move || {
                     if shot {
                         // Our own panel should not be in the picture.
                         std::thread::sleep(Duration::from_millis(350));
                     }
-                    util::open(&u);
+                    if !(own && crate::parts::folder(&u)) {
+                        util::open(&u);
+                    }
                 });
             }
             Act::Reveal(p) => {
                 self.expect();
                 self.close(false);
-                util::thread("open", move || util::reveal(&p));
+                let own = self.st.general().own_files;
+                util::thread("open", move || if own { crate::parts::reveal(&p) } else { util::reveal(&p) });
             }
             Act::Copy(t) => {
                 if self.copy(&t) {
@@ -377,39 +515,67 @@ impl App {
                 self.set(|c| c.weather.town = Some(t));
             }
             Act::Set(f) => self.set(|c| f(c)),
+            Act::Permanent(_) if self.st.permanent.busy => {}
+            Act::Permanent(on) => self.permanent(on),
+            Act::PermanentLater => {
+                self.st.permanent.later = true;
+                self.dirty |= topic::VIEW;
+            }
+            Act::Autostart(_) if self.st.permanent.fixed() => {}
             Act::Autostart(on) => {
-                if let Err(e) = crate::install::set_autostart(on) {
+                let done = crate::install::set_autostart(on);
+                if done.is_err() && !on {
+                    let link = self.link.clone();
+                    util::thread("autostart", move || {
+                        link.send(crate::jobs::Msg::Autostart(crate::install::end_autostart_as_admin()));
+                    });
+                } else if let Err(e) = done {
                     self.say(tr("That did not work"), &e.message());
                 }
                 self.st.autostart = crate::install::autostart();
                 self.dirty |= topic::VIEW;
             }
-            Act::Claude(to) => {
-                let done = if to == Claude::Code { crate::install::claude_setup() } else { crate::install::claude_undo() };
-                match &done {
-                    Ok(()) if to == Claude::Code => self.say("Claude Code", tr("Connected. The limits appear after its next answer.")),
-                    Ok(()) => {}
-                    Err(e) => self.say(tr("That did not work"), e),
+            // The shell itself runs from a place of its own.
+            Act::Install(_) if self.st.permanent.fixed() => {}
+            Act::Restore => {
+                let sure = std::mem::take(&mut self.st.restoring);
+                self.cancel(Tick::Restoring);
+                if sure {
+                    self.set(|c| c.restore());
+                } else {
+                    self.st.restoring = true;
+                    self.after(Tick::Restoring, 5000);
                 }
-                if done.is_ok() || to == Claude::Off {
-                    self.set(|c| c.ai.claude = to != Claude::Off);
-                }
-                self.after(Tick::Limits, 0);
-                self.st.claude_ready = crate::install::claude_ready();
-                self.dirty |= topic::VIEW | topic::LIMITS;
+                self.dirty |= topic::VIEW;
             }
-            Act::LookForUpdate => self.look_for_update(),
-            Act::Update => {
-                if let (Some(r), false) = (self.st.update.newer().cloned(), self.st.update.busy()) {
-                    self.st.update.stage = Stage::Fetching(0.0);
-                    self.dirty |= topic::UPDATE;
-                    crate::update::fetch(&self.link, r, self.run.trial);
+            Act::Install(on) => {
+                if let Err(e) = crate::install::begin(on) {
+                    self.say(tr("That did not work"), &e.message());
+                }
+            }
+            Act::Space(to) => {
+                crate::parts::set_space(to);
+                self.dirty |= topic::VIEW;
+            }
+            Act::OwnZip(on) => {
+                crate::parts::set_own_zip(on);
+                self.st.own_zip = crate::parts::own_zip();
+                self.dirty |= topic::VIEW;
+            }
+            Act::Clean => {
+                if self.st.freed != Some(None) {
+                    self.st.freed = Some(None);
+                    self.dirty |= topic::STATS;
+                    let link = self.link.clone();
+                    util::thread("clean", move || link.send(crate::jobs::Msg::Freed(smooth_platform::spare::clear())));
                 }
             }
             Act::ColorPicker => {
                 self.close(false);
                 crate::pick::colour(&self.link);
             }
+            Act::Update => self.update_now(),
+            Act::Quit if self.st.permanent.fixed() => {}
             Act::Quit => self.quit(),
             Act::RestartExplorer => util::thread("explorer", || {
                 let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();
@@ -426,10 +592,64 @@ impl App {
         }
     }
 
-    fn windows_of(&self, id: &str, monitor: isize) -> Vec<isize> {
+    pub(crate) fn windows_of(&self, id: &str, monitor: isize) -> Vec<isize> {
         self.st.windows_on(id, monitor).iter().map(|w| w.hwnd).collect()
     }
-    /// A click on an app: start it, bring it forward, put it away, or go to its next window.
+    /// The program an app's button stands for, by way of its first window. `None` when it has no window open.
+    pub(crate) fn app_exe(&self, id: &str, monitor: isize) -> Option<String> {
+        let h = *self.windows_of(id, monitor).first()?;
+        self.st.wins.iter().find(|w| w.hwnd == h).map(|w| w.exe.clone()).filter(|exe| !exe.is_empty())
+    }
+    /// Bring a window to the front. With the genie effect one that is minimised comes out of the bar.
+    pub(crate) fn raise(&self, h: isize) {
+        if wins::minimized(h) {
+            crate::goals::arrive(h, None);
+        }
+        wins::activate(h);
+    }
+    /// Something was started: its window comes out of its button.
+    pub(crate) fn expects(&mut self, id: &str) {
+        if self.game || !self.st.cfg.look.genie || !self.st.look.animations {
+            return;
+        }
+        let Some(s) = self.screen(self.st.monitor).or(self.screens.first()) else { return };
+        let Some(r) = s.buttons().into_iter().find(|b| b.0 == id).map(|b| b.1).or_else(|| s.island(Island::Apps)).or_else(|| s.island(Island::Pill)) else { return };
+        let at = |v: f32| (v * s.scale).round() as i32;
+        let place = RECT { left: s.m.x + at(r.x), top: s.m.y + at(r.y), right: s.m.x + at(r.right()), bottom: s.m.y + at(r.bottom()) };
+        self.opening_out = Some(crate::goals::Start { place: (place, s.show), until: Instant::now() + Duration::from_secs(12) });
+        crate::goals::expect(Duration::from_secs(12));
+        wins::STARTING.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// A window was opened meanwhile.
+    pub(crate) fn opened_out(&mut self, h: isize) {
+        let Some(s) = self.opening_out.take() else { return };
+        wins::STARTING.store(false, std::sync::atomic::Ordering::Relaxed);
+        if s.until > Instant::now() && !self.st.wins.iter().any(|w| w.hwnd == h) {
+            crate::goals::seen_enough();
+            crate::goals::arrive(h, Some(s.place));
+        }
+        crate::goals::expected();
+    }
+    /// Where every window goes when it is minimised: to its button in the bar of its screen.
+    pub(crate) fn tell_goals(&self) {
+        let places: Vec<_> = self.screens.iter().map(|s| (s, s.buttons())).collect();
+        let windows = self.st.wins.iter().filter_map(|w| {
+            let (s, buttons) = places.iter().find(|p| p.0.m.id == w.monitor).or(places.first())?;
+            let id = self.st.owner.get(&w.hwnd)?;
+            let r = buttons.iter().find(|b| b.0 == *id).map(|b| b.1).or_else(|| s.island(Island::Apps)).or_else(|| s.island(Island::Pill))?;
+            let at = |v: f32| (v * s.scale).round() as i32;
+            Some((w.hwnd, (RECT { left: s.m.x + at(r.x), top: s.m.y + at(r.y), right: s.m.x + at(r.right()), bottom: s.m.y + at(r.bottom()) }, s.show)))
+        });
+        crate::goals::set(crate::goals::Goals { windows: windows.collect(), upright: self.st.cfg.bar.edge.upright(), bars: self.screens.iter().filter(|s| s.side == crate::overlay::Side::Here).map(|s| { let (left, top, right, bottom) = s.area(&self.st); (RECT { left, top, right, bottom }, s.show) }).collect(), genie: !self.game && self.st.cfg.look.genie && self.st.look.animations, frames: Default::default() });
+    }
+    /// Close a window that is in front; with the genie effect it goes into the bar.
+    pub(crate) fn close_window(&self, h: isize) {
+        if wins::foreground() == h {
+            crate::goals::leave(h, true);
+        }
+        wins::close(h);
+    }
+
     fn app(&mut self, id: &str, monitor: isize) {
         let w = self.windows_of(id, monitor);
         let front = w.iter().position(|h| *h == self.st.active);
@@ -441,19 +661,44 @@ impl App {
             Some(i) if w.len() == 1 => {
                 self.close(false);
                 self.poke(id, Poke::Dip);
+                crate::goals::send(w[i]);
                 wins::minimize(w[i]);
             }
             Some(_) => {
                 self.close(false);
                 self.poke(id, Poke::Hop(STEP));
                 // The one at the very back comes next, so clicking again goes through all of them.
-                wins::activate(*w.last().unwrap());
+                self.raise(*w.last().unwrap());
             }
             None => {
                 self.close(false);
                 self.poke(id, Poke::Hop(STEP));
-                wins::activate(first);
+                self.raise(first);
             }
+        }
+    }
+    /// A click on a notification whose program finds the right place by itself, and comes to the front there. One that does
+    /// not listen has its window brought forward, as before.
+    fn hand_over(&mut self, n: notify::Note) {
+        let id = self.st.sender(&n);
+        self.expect();
+        self.close(false);
+        let link = self.link.clone();
+        util::thread("click", move || {
+            let heard = n.click.is_some_and(|c| notify::clicked(&n.aumid, &c));
+            if heard {
+                std::thread::sleep(Duration::from_millis(800));
+            }
+            link.send(crate::jobs::Msg::Told(id, heard));
+        });
+    }
+    /// It was told about the click, or could not be. A window that stays where it is has to be brought; a program that is
+    /// only starting would open two.
+    pub fn told(&mut self, id: &str, heard: bool) {
+        let front = wins::foreground();
+        let owns = |h: isize| self.st.owner.get(&h).is_some_and(|o| o == id);
+        if !heard || !owns(front) && self.st.wins.iter().any(|w| owns(w.hwnd)) {
+            self.show(id);
         }
     }
     /// A click on something an app said: bring it forward. Unlike a click on its icon, this never puts it away.
@@ -467,19 +712,58 @@ impl App {
         self.poke(id, Poke::Hop(STEP));
         wins::activate(w);
     }
+    /// Bring forward the window that the music or film comes from.
+    fn open_player(&mut self) {
+        let Some(t) = &self.st.track else { return };
+        let (source, title) = (t.app.clone(), t.title.clone());
+        let windows = self.st.wins.iter().filter_map(|w| Some((self.st.owner.get(&w.hwnd)?.as_str(), w.aumid.as_str(), w.exe.as_str())));
+        let owner = smooth_core::tasks::media_owner(&source, windows).map(str::to_string);
+        // A browser names the window after its page, which tells several of its windows apart.
+        let named = self.st.wins.iter().find(|w| !title.is_empty() && w.title.contains(&title) && owner.as_ref().is_none_or(|o| self.st.owner.get(&w.hwnd) == Some(o)));
+        if let Some(w) = named.map(|w| w.hwnd) {
+            self.close(false);
+            wins::activate(w);
+        } else if let Some(id) = owner.or_else(|| self.st.app(&source).map(|_| source.clone())).or_else(|| self.st.program(&source)) {
+            self.show(&id);
+        } else {
+            // Its window is closed, and it is no app of Start: started again, a program shows its window.
+            self.expect();
+            self.close(false);
+            let known = self.st.player_files.get(&source).cloned();
+            util::thread("open", move || {
+                let file = smooth_platform::stats::running(&source).or(known.filter(|f| std::path::Path::new(f).exists()));
+                match file {
+                    Some(f) => util::open(&f),
+                    None => !source.to_lowercase().ends_with(".exe") && apps::launch(&source, false).is_ok(),
+                };
+            });
+        }
+    }
     fn launch(&mut self, id: String, admin: bool) {
         self.expect();
         self.close(false);
         self.starts(&id);
+        self.expects(&id);
+        let part = crate::parts::instead_of(&id, &self.st.apps).filter(|p| if *p == 0 { self.st.general().own_files } else { self.st.general().own_tasks });
+        let link = self.link.clone();
         util::thread("launch", move || {
-            apps::launch(&id, admin);
+            if crate::parts::known(&id) {
+                crate::parts::launch(&id);
+            } else if let Some(part) = part.filter(|_| !admin) {
+                crate::parts::open(part == 0, true);
+            } else if part == Some(1) {
+                // by its file ours would open again
+                rtaskmgr_win32::real_taskmgr("", true);
+            } else if let Some(why) = apps::launch(&id, admin).err().filter(|e| e.code() != windows::Win32::Foundation::ERROR_CANCELLED.to_hresult()) {
+                link.send(crate::jobs::Msg::Refused(id, why.message()));
+            }
         });
     }
     fn timer(&mut self, secs: i64, focus: bool) {
         self.st.timer = Some(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs.max(1) as u64), paused: None, focus });
         self.cancel(Tick::Second);
         self.dirty |= topic::TIMER;
-        if self.panel() == Some(&What::Start) {
+        if matches!(self.panel(), Some(What::Start | What::Find)) {
             self.close(true);
         }
     }
@@ -524,6 +808,31 @@ impl App {
         self.dirty |= topic::AGENDA;
     }
 
+    /// Change what is pinned in Start. From the first change on it has pins of its own.
+    pub fn arrange(&mut self, f: impl FnOnce(&mut StartPins)) {
+        let mut pins = self.st.start_pins();
+        f(&mut pins);
+        self.set(|c| {
+            c.bar.start_pins = Some(pins);
+            c.bar.start_folders.clear();
+        });
+        self.dirty |= topic::SEARCH;
+        if self.st.start_folder.is_some() && self.st.start_folder().is_none() {
+            self.show_folder(None);
+        }
+    }
+    pub fn show_folder(&mut self, id: Option<u32>) {
+        if self.panel() != Some(&What::Start) {
+            return;
+        }
+        self.show_focus(None);
+        self.set_field(id.is_none().then_some(Field::Search));
+        self.st.start_folder = id;
+        self.shown.tip = None;
+        self.cancel(Tick::Tip);
+        self.dirty |= topic::VIEW;
+    }
+
     /// Enter in a field, or the button next to it.
     pub fn submit(&mut self, f: Field) {
         let text = self.st.draft(f).trim().to_string();
@@ -532,7 +841,8 @@ impl App {
             a.dirty |= topic::EDIT;
         };
         match f {
-            Field::Search | Field::Filter | Field::Clips => {}
+            Field::FolderName => self.set_field(None),
+            Field::Search | Field::Filter | Field::Clips | Field::Find => {}
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
                 // On another day's page a day has to be named only to mean a different one.
@@ -553,13 +863,6 @@ impl App {
                     }
                 }
                 clear(self);
-            }
-            Field::Timer => {
-                if let Some(s) = quickadd::duration(&text) {
-                    clear(self);
-                    self.set_field(None);
-                    self.timer(s, false);
-                }
             }
             Field::WifiPassword => {
                 if let Some(ssid) = self.st.wifi_ask.take() {
@@ -590,24 +893,7 @@ impl App {
                     });
                 }
             }
-            Field::Limits => {
-                // Explorer copies paths in quotes.
-                let from = text.trim().trim_matches('"').to_string();
-                if from.starts_with("http://") {
-                    self.say(tr("Only addresses that start with https:// work"), "");
-                } else if from.starts_with("https://") || std::path::Path::new(&from).is_file() {
-                    clear(self);
-                    self.set_field(None);
-                    self.set(|c| {
-                        if !c.ai.sources.contains(&from) {
-                            c.ai.sources.push(from)
-                        }
-                    });
-                } else if !from.is_empty() {
-                    self.say(tr("There is no such file"), &from);
-                }
-            }
-            Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::Name | Field::ClockFormat | Field::Font | Field::Github => self.set_field(None),
         }
     }
     /// Fields that hold a setting take effect when they are left.
@@ -615,7 +901,19 @@ impl App {
         let Some(f) = self.st.field else { return };
         let t = self.st.draft(f).trim().to_string();
         match f {
+            Field::FolderName => {
+                // Without a name it keeps the one it had.
+                let t: String = t.chars().take(40).collect();
+                if let Some(id) = self.st.start_folder.filter(|_| !t.is_empty()) {
+                    self.arrange(|p| p.rename(id, &t));
+                }
+            }
             Field::Name => self.set(|c| c.general.name = t),
+            Field::ClockFormat => {
+                let format = smooth_core::bar_clock::pattern(&t);
+                self.st.drafts.insert(f, TextBox::new(format));
+                self.set(|c| c.general.clock_format = format.into());
+            }
             Field::Font => self.set(|c| c.look.font = t),
             Field::Github => {
                 // A pasted address of the profile is fine too.

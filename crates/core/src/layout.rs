@@ -1,6 +1,72 @@
-//! Where the islands go: side by side, the whole row in the middle of the screen.
+//! Where the islands go: side by side, the whole row in the middle of the screen. On an upright bar a row is a column,
+//! and what is a width here is a height there.
 
+use crate::config::{Edge, Stand};
 use crate::{rect, Rect};
+
+/// A place as the bar sees it: where along the bar it begins and how long it is, how far from the edge of the screen it
+/// begins and how deep it reaches into it. For a bar that lies those are a width and a height, for an upright one the
+/// other way round.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Seat {
+    pub at: f32,
+    pub len: f32,
+    pub off: f32,
+    pub deep: f32,
+}
+impl Seat {
+    pub fn end(self) -> f32 {
+        self.at + self.len
+    }
+    pub fn middle(self) -> f32 {
+        self.at + self.len / 2.0
+    }
+    /// How far from the edge it ends.
+    pub fn far(self) -> f32 {
+        self.off + self.deep
+    }
+}
+
+/// Everything about the bar is said along it and across it, and only here it is known which way that is.
+impl Edge {
+    pub fn upright(self) -> bool {
+        matches!(self, Edge::Left | Edge::Right)
+    }
+    /// Is the edge at the end of the way across, where the numbers are large?
+    fn last(self) -> bool {
+        matches!(self, Edge::Bottom | Edge::Right)
+    }
+    /// A point or a size as `(along, across)`, and such a pair as a point or a size again.
+    pub fn turn(self, (x, y): (f32, f32)) -> (f32, f32) {
+        if self.upright() {
+            (y, x)
+        } else {
+            (x, y)
+        }
+    }
+    /// So far away from the edge, into the screen.
+    pub fn inward(self, by: f32) -> (f32, f32) {
+        self.turn((0.0, if self.last() { -by } else { by }))
+    }
+    /// The same place, but it begins there along the bar.
+    pub fn slide(self, r: Rect, at: f32) -> Rect {
+        let (x, y) = self.turn((at, self.turn((r.x, r.y)).1));
+        rect(x, y, r.w, r.h)
+    }
+    /// The middle of the side towards the edge, as a part of a width and a height.
+    pub fn anchor(self) -> (f32, f32) {
+        self.turn((0.5, if self.last() { 1.0 } else { 0.0 }))
+    }
+    pub fn seat(self, screen: (f32, f32), r: Rect) -> Seat {
+        let ((at, y), (len, deep)) = (self.turn((r.x, r.y)), self.turn((r.w, r.h)));
+        Seat { at, len, off: if self.last() { self.turn(screen).1 - y - deep } else { y }, deep }
+    }
+    pub fn place(self, screen: (f32, f32), s: Seat) -> Rect {
+        let y = if self.last() { self.turn(screen).1 - s.off - s.deep } else { s.off };
+        let ((x, y), (w, h)) = (self.turn((s.at, y)), self.turn((s.len, s.deep)));
+        rect(x, y, w, h)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Item<K> {
@@ -23,6 +89,28 @@ pub fn row<K: Copy>(items: &[Item<K>], width: f32, gap: f32) -> Vec<Placed<K>> {
     for i in items {
         out.push(Placed { kind: i.kind, x, w: i.w });
         x += i.w + gap;
+    }
+    out
+}
+
+/// A row in which the island `mid` keeps its place, `off` from the middle of the screen, in a slot of at least `rest`.
+/// Those beside it follow outwards, so whatever changes its width moves only those further out. If one side
+/// has no room, the whole row gives way by as much as is missing.
+pub fn row_around<K: Copy>(items: &[Item<K>], mid: usize, off: f32, rest: f32, width: f32, gap: f32, margin: f32) -> Vec<Placed<K>> {
+    let Some(m) = items.get(mid) else { return row(items, width, gap) };
+    let slot = m.w.max(rest);
+    let side = |i: &[Item<K>]| i.iter().map(|i| i.w + gap).sum::<f32>();
+    let (before, after) = (side(&items[..mid]), side(&items[mid + 1..]));
+    if before + slot + after > width - margin * 2.0 {
+        return row(items, width, gap);
+    }
+    let left = ((width - slot) / 2.0 + off).round().clamp(margin + before, width - margin - after - slot);
+    let mut x = left - before;
+    let mut out = Vec::with_capacity(items.len());
+    for (n, i) in items.iter().enumerate() {
+        let w = if n == mid { slot } else { i.w };
+        out.push(Placed { kind: i.kind, x: x + ((w - i.w) / 2.0).round(), w: i.w });
+        x += w + gap;
     }
     out
 }
@@ -112,9 +200,78 @@ pub fn input_bounds(boxes: &[(i32, i32, i32, i32, i32)], w: i32, h: i32) -> (i32
     }
 }
 
+/// Where an island goes that is held with its middle at `x`: which one comes after it, and the part of the bar it stands in.
+/// `line`: what is there, in order, itself included; `free`: from where to where the bar may go.
+/// It changes places as soon as its front has passed the middle of the next one, so a long one need not go all the way.
+pub fn held<K: Copy + PartialEq>(line: &[(K, Seat, Stand)], own: K, x: f32, free: (f32, f32), gap: f32) -> (Option<K>, Stand) {
+    let Some(at) = line.iter().position(|l| l.0 == own) else { return (None, Stand::Row) };
+    let half = line[at].1.len / 2.0;
+    let (front, back) = (x - half, x + half);
+    let mut to = at;
+    while to > 0 && line[to - 1].1.middle() > front {
+        to -= 1;
+    }
+    if to == at {
+        while to + 1 < line.len() && line[to + 1].1.middle() < back {
+            to += 1;
+        }
+    }
+    let next = if to < at { Some(line[to].0) } else { line.get(to + 1).map(|l| l.0) };
+    let others = |s: Stand| line.iter().filter(move |l| l.0 != own && l.2 == s).map(|l| l.1);
+    let first = others(Stand::Start).map(Seat::end).fold(free.0, f32::max);
+    let last = others(Stand::End).map(|s| s.at).fold(free.1, f32::min);
+    // The ends are places of their own only where the row leaves them room. On a full bar it is first or last in the row there.
+    let row = (others(Stand::Row).map(|s| s.at).fold(f32::MAX, f32::min), others(Stand::Row).map(Seat::end).fold(f32::MIN, f32::max));
+    let room = half * 2.0 + gap * 3.0;
+    let stand = if front <= first && row.0 - first >= room {
+        Stand::Start
+    } else if back >= last && last - row.1 >= room {
+        Stand::End
+    } else {
+        Stand::Row
+    };
+    (next, stand)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_held_island_changes_places_soon_and_stays_in_the_row_of_a_full_bar() {
+        // 100 long each, with 10 between, from 200 on
+        let line = |n: usize, from: f32| (0..n).map(|i| (i, Seat { at: from + 110.0 * i as f32, len: 100.0, off: 0.0, deep: 40.0 }, Stand::Row)).collect::<Vec<_>>();
+        let l = line(4, 200.0);
+        let at = |k: usize, x: f32| held(&l, k, x, (12.0, 1000.0), 10.0);
+        assert_eq!(at(1, 360.0), (Some(2), Stand::Row), "not moved");
+        assert_eq!(at(1, 295.0), (Some(0), Stand::Row));
+        assert_eq!(at(1, 425.0), (Some(3), Stand::Row));
+        assert_eq!(at(0, 900.0), (None, Stand::Row));
+        assert_eq!(at(0, 951.0), (None, Stand::End));
+        assert_eq!(at(3, 50.0), (Some(0), Stand::Start));
+        // the same on a bar without room at its ends
+        let l = line(8, 60.0);
+        assert_eq!(held(&l, 7, 50.0, (12.0, 1000.0), 10.0), (Some(0), Stand::Row));
+        assert_eq!(held(&l, 0, 990.0, (12.0, 1000.0), 10.0), (None, Stand::Row));
+    }
     use super::*;
+    #[test]
+    fn a_locked_row_moves_only_what_is_further_out() {
+        let at = |pill: f32, near: f32| {
+            let items = [("a", 60.0), ("b", near), ("pill", pill), ("c", near), ("d", 80.0)].map(|(kind, w)| Item { kind, w });
+            row_around(&items, 2, 0.0, 200.0, 1920.0, 8.0, 8.0).iter().map(|p| (p.x, p.x + p.w)).collect::<Vec<_>>()
+        };
+        let calm = at(200.0, 100.0);
+        assert_eq!(calm[2], (860.0, 1060.0));
+        // A pill that takes less than its place, or a wider neighbour, leaves the others alone.
+        let small = at(120.0, 100.0);
+        assert_eq!((small[2], small[1], small[3]), ((900.0, 1020.0), calm[1], calm[3]));
+        let wide = at(200.0, 130.0);
+        assert_eq!((wide[2], wide[1].1, wide[3].0), (calm[2], calm[1].1, calm[3].0));
+        assert_eq!(wide[0].0, calm[0].0 - 30.0);
+        // No room on one side: all of it gives way, and stays on the screen.
+        let items = [("pill", 200.0), ("apps", 900.0)].map(|(kind, w)| Item { kind, w });
+        let r = row_around(&items, 0, 0.0, 200.0, 1280.0, 8.0, 8.0);
+        assert_eq!((r[1].x + r[1].w, r[0].x + 200.0 + 8.0), (1272.0, r[1].x));
+    }
     #[test]
     fn a_dropped_window_stays_on_its_screen() {
         let work = rect(-1920.0, 360.0, 1920.0, 1040.0);
@@ -122,6 +279,21 @@ mod tests {
         assert_eq!(land((800.0, 600.0), (-1919.0, 361.0), work), rect(-1920.0, 360.0, 800.0, 600.0));
         assert_eq!(land((800.0, 600.0), (-1.0, 1399.0), work), rect(-800.0, 800.0, 800.0, 600.0));
         assert_eq!(land((2560.0, 1400.0), (-5.0, 900.0), work), work);
+    }
+    #[test]
+    fn a_place_is_the_same_seen_from_every_edge() {
+        let screen = (1920.0, 1080.0);
+        for (edge, r, anchor, inward) in [
+            (Edge::Bottom, rect(100.0, 1026.0, 42.0, 46.0), (0.5, 1.0), (0.0, -3.0)),
+            (Edge::Top, rect(100.0, 8.0, 42.0, 46.0), (0.5, 0.0), (0.0, 3.0)),
+            (Edge::Left, rect(8.0, 100.0, 46.0, 42.0), (0.0, 0.5), (3.0, 0.0)),
+            (Edge::Right, rect(1866.0, 100.0, 46.0, 42.0), (1.0, 0.5), (-3.0, 0.0)),
+        ] {
+            let s = Seat { at: 100.0, len: 42.0, off: 8.0, deep: 46.0 };
+            assert_eq!((edge.seat(screen, r), edge.place(screen, s)), (s, r), "{edge:?}");
+            assert_eq!((edge.anchor(), edge.inward(3.0), s.far()), (anchor, inward, 54.0));
+            assert_eq!(edge.seat(screen, edge.slide(r, 300.0)).at, 300.0);
+        }
     }
     fn it(k: char, w: f32) -> Item<char> {
         Item { kind: k, w }

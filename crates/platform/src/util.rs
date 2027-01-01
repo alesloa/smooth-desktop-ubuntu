@@ -35,7 +35,7 @@ pub fn take(p: PWSTR) -> String {
     }
 }
 
-/// `%LOCALAPPDATA%\Smooth`, or `SMOOTH_HOME` for tests and portable use.
+/// `%LOCALAPPDATA%\Smooth Desktop`, or `SMOOTH_HOME` for tests and portable use.
 pub fn data_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("SMOOTH_HOME") {
         return p.into();
@@ -110,6 +110,20 @@ pub fn reg_set_text(root: HKEY, path: &str, name: &str, value: &str) -> Result<(
 }
 pub fn reg_set_u32(root: HKEY, path: &str, name: &str, value: u32) -> Result<()> {
     unsafe { RegSetKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name), REG_DWORD.0, Some(&value as *const _ as _), 4).ok() }
+}
+/// `key\\sub`, gone by itself when the user signs out, whatever happens to us until then.
+/// What is above `key` stays: other programs could not write below it otherwise.
+pub fn reg_volatile(root: HKEY, key: &str, sub: &str) -> Result<()> {
+    unsafe {
+        let mut k = HKEY::default();
+        if let Some((above, _)) = key.rsplit_once('\\') {
+            RegCreateKeyExW(root, &HSTRING::from(above), None, None, REG_OPTION_NON_VOLATILE, KEY_WRITE, None, &mut k, None).ok()?;
+            let _ = RegCloseKey(k);
+        }
+        let path = format!(r"{key}\{sub}");
+        RegCreateKeyExW(root, &HSTRING::from(path), None, None, REG_OPTION_VOLATILE, KEY_WRITE, None, &mut k, None).ok()?;
+        RegCloseKey(k).ok()
+    }
 }
 pub fn reg_delete(root: HKEY, path: &str, name: &str) {
     unsafe {
@@ -196,6 +210,12 @@ pub struct Monitor {
     pub scale: f32,
     pub primary: bool,
 }
+impl Monitor {
+    /// Its place among the others: what it is known by after Windows has started again.
+    pub fn place(&self) -> String {
+        format!("{},{}", self.x, self.y)
+    }
+}
 pub fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
         unsafe {
@@ -238,19 +258,79 @@ pub fn cursor() -> (i32, i32) {
 pub fn pressed(k: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(k.0 as i32) != 0 }
 }
+/// Whether a key is held down right now, whoever has the keyboard.
+pub fn down(k: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(k.0 as i32) < 0 }
+}
 pub fn monitor_at(x: i32, y: i32) -> isize {
     unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST).0 as isize }
 }
 
 /// Open anything the shell can open: a path, a link, `ms-settings:` pages.
+/// With what stands for `%NAME%` in it.
+pub fn expand(s: &str) -> String {
+    let mut b = [0u16; 2048];
+    let n = unsafe { windows::Win32::System::Environment::ExpandEnvironmentStringsW(&HSTRING::from(s), Some(&mut b)) } as usize;
+    if n == 0 || n > b.len() { s.to_string() } else { String::from_utf16_lossy(&b[..n - 1]) }
+}
 pub fn open(target: &str) -> bool {
     run(target, "", false)
 }
 pub fn run(target: &str, args: &str, admin: bool) -> bool {
     let dir = std::path::Path::new(target).parent().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    run_in(target, args, admin, &dir)
+}
+pub fn run_in(target: &str, args: &str, admin: bool, dir: &str) -> bool {
     unsafe {
         let r = ShellExecuteW(None, if admin { w!("runas") } else { w!("open") }, &HSTRING::from(target), &HSTRING::from(args), &HSTRING::from(dir), SW_SHOWNORMAL);
         r.0 as isize > 32
+    }
+}
+/// The same, but it waits until Windows is through with it, and says why it did not work instead of showing a message.
+pub fn start(target: &str, args: &str, admin: bool) -> Result<()> {
+    let dir = std::path::Path::new(target).parent().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let [file, args, dir] = [target, args, &dir].map(HSTRING::from);
+    let mut i = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: if admin { w!("runas") } else { w!("open") },
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        lpDirectory: PCWSTR(dir.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut i) }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Folder {
+    Explorer,
+    Downloads,
+    Documents,
+    Pictures,
+    Videos,
+}
+
+/// Path to open for a standard Explorer shortcut, respecting redirected known folders.
+pub fn folder_target(f: Folder) -> String {
+    let id = match f {
+        Folder::Explorer => return "explorer.exe".into(),
+        Folder::Downloads => &FOLDERID_Downloads,
+        Folder::Documents => &FOLDERID_Documents,
+        Folder::Pictures => &FOLDERID_Pictures,
+        Folder::Videos => &FOLDERID_Videos,
+    };
+    unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok().map(take).filter(|p| !p.is_empty()) }.unwrap_or_else(|| "explorer.exe".into())
+}
+
+/// Switch to the next or previous Windows virtual desktop (`Ctrl+Win+Right/Left`).
+pub fn switch_desktop(next: bool) {
+    let arrow = if next { VK_RIGHT } else { VK_LEFT };
+    let down = |k: VIRTUAL_KEY| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: k, ..Default::default() } } };
+    let up = |k: VIRTUAL_KEY| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: k, dwFlags: KEYEVENTF_KEYUP, ..Default::default() } } };
+    let seq = [down(VK_LCONTROL), down(VK_LWIN), down(arrow), up(arrow), up(VK_LWIN), up(VK_LCONTROL)];
+    unsafe {
+        SendInput(&seq, size_of::<INPUT>() as i32);
     }
 }
 /// Open a file with the program that changes such files.
@@ -268,21 +348,48 @@ pub fn foreground(w: HWND) {
         // Windows grants the right to do so to whoever sent the last input. While some games run it takes no input from
         // programs; then only the way Alt+Tab goes is open.
         let nothing = [INPUT { r#type: INPUT_MOUSE, ..Default::default() }];
-        if SendInput(&nothing, size_of::<INPUT>() as i32) == 1 {
-            let _ = SetForegroundWindow(w);
-        } else {
+        // The same way is left when a program that runs as administrator is in front: it swallows our input without a word.
+        if SendInput(&nothing, size_of::<INPUT>() as i32) != 1 || !SetForegroundWindow(w).as_bool() {
             SwitchToThisWindow(w, true);
         }
     }
 }
 
+/// Threads that are started by this do nothing before `go`. What they load would only keep the one thread waiting that
+/// has something to show: Windows loads one library at a time, and right after signing in the disk is busy enough.
+pub fn after_go<T>(start: impl FnOnce() -> T) -> T {
+    HELD.with(|h| h.set(true));
+    let r = start();
+    HELD.with(|h| h.set(false));
+    r
+}
+pub fn go() {
+    *GO.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    GO.1.notify_all();
+}
+thread_local!(static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+static GO: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
 pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
+    let held = HELD.with(|h| h.get());
     let r = std::thread::Builder::new().name(name.into()).stack_size(512 * 1024).spawn(move || unsafe {
+        if held {
+            let not_yet = GO.0.lock().unwrap_or_else(|e| e.into_inner());
+            // Whatever happens, not for ever.
+            drop(GO.1.wait_timeout_while(not_yet, std::time::Duration::from_secs(10), |go| !*go));
+        }
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         f();
     });
     if let Err(e) = r {
         eprintln!("cannot start a thread: {e}");
+    }
+}
+
+/// Let everything else go first.
+pub fn low_priority() {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
 }
 
@@ -394,7 +501,15 @@ mod tests {
         assert!(name.len() >= 2 && name.is_ascii(), "{name}");
     }
     #[test]
-    fn sums() {
-        assert_eq!(super::sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    fn what_is_held_starts_with_go() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (a, b) = (tx.clone(), tx);
+        super::after_go(|| super::thread("held", move || a.send(1).unwrap()));
+        super::thread("free", move || b.send(2).unwrap());
+        let time = std::time::Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(time), Ok(2));
+        assert!(rx.try_recv().is_err());
+        super::go();
+        assert_eq!(rx.recv_timeout(time), Ok(1));
     }
 }

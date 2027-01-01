@@ -1,6 +1,8 @@
 //! Where pictures come from. A key is an app id, a path, or one of these prefixes.
 use smooth_platform::image::Pixels;
+use smooth_platform::util::data_dir;
 use smooth_platform::{apps, image, wins};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 
 /// Pixels of an app icon; depends on how fine the screens are.
@@ -11,6 +13,13 @@ pub const FACE: &str = "face:";
 
 /// Pictures to look at closely: only a few of them are kept.
 pub const BIG: &str = "big:";
+
+/// The picture of the user's account in Windows, if they have chosen one.
+pub const ME: &str = "me:";
+fn me() -> Option<PathBuf> {
+    let key = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\AccountPicture\Users\{}", crate::permanent::user()?);
+    ["Image192", "Image208", "Image240", "Image96", "Image448"].iter().filter_map(|n| smooth_platform::util::reg_text(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE, &key, n)).map(PathBuf::from).find(|p| p.is_file())
+}
 
 /// Slow; runs on a worker thread. `window` is one of the app's, if it has any.
 pub fn load(key: &str, window: Option<isize>) -> Option<Pixels> {
@@ -26,6 +35,9 @@ pub fn load(key: &str, window: Option<isize>) -> Option<Pixels> {
     if let Some(p) = key.strip_prefix(FACE) {
         return image::load(p, 128).ok();
     }
+    if key == ME {
+        return image::load(&me()?.to_string_lossy(), 128).ok();
+    }
     if key.starts_with("tray:") || key.is_empty() {
         return None;
     }
@@ -36,5 +48,94 @@ pub fn load(key: &str, window: Option<isize>) -> Option<Pixels> {
     }
     // Without an icon in the program Windows would only give a blank one.
     let own = window.filter(|_| ext == "exe" && !apps::has_icon(key)).and_then(wins::icon);
-    own.or_else(|| apps::icon(key, SIZE.load(Relaxed))).or_else(|| apps::sender_icon(key))
+    own.or_else(|| app(key))
+}
+fn app(key: &str) -> Option<Pixels> {
+    let size = SIZE.load(Relaxed);
+    if crate::parts::known(key) {
+        return crate::parts::icon(key, size);
+    }
+    let file = kept(key, size);
+    if fresh(&file) {
+        if let Some(p) = std::fs::read(&file).ok().and_then(unpack) {
+            return Some(p);
+        }
+    }
+    let p = apps::icon(key, size).or_else(|| apps::sender_icon(key))?;
+    // Not for everything ever shown: apps, and programs by their path.
+    let _ = std::fs::create_dir_all(folder()).and_then(|_| std::fs::write(&file, pack(&p)));
+    Some(p)
+}
+
+/// Icons that were loaded before. A program that was replaced by another version is asked again at once; of apps
+/// without a file of their own nobody can tell, hence only for some days.
+const DAYS: u64 = 7;
+fn folder() -> PathBuf {
+    data_dir().join("icons")
+}
+fn kept(key: &str, size: i32) -> PathBuf {
+    let mix = |h: u64, b: u8| (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+    let mut sum = key.to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325u64, mix);
+    if let Some(m) = Path::new(key).is_absolute().then(|| std::fs::metadata(key).ok()).flatten().filter(|m| m.is_file()) {
+        let at = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
+        sum = at.to_le_bytes().into_iter().chain(m.len().to_le_bytes()).fold(sum, mix);
+    }
+    folder().join(format!("{sum:016x}-{size}"))
+}
+fn age(file: &Path) -> Option<u64> {
+    Some(file.metadata().ok()?.modified().ok()?.elapsed().ok()?.as_secs() / 86_400)
+}
+fn fresh(file: &Path) -> bool {
+    age(file).is_some_and(|d| d < DAYS)
+}
+fn pack(p: &Pixels) -> Vec<u8> {
+    [&p.w.to_le_bytes()[..], &p.h.to_le_bytes(), &p.bgra].concat()
+}
+/// `None` for a file that was not written to its end.
+fn unpack(mut b: Vec<u8>) -> Option<Pixels> {
+    let n = |at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?));
+    let (w, h) = (n(0)?, n(4)?);
+    if w == 0 || h == 0 || b.len() as u64 != 8 + w as u64 * h as u64 * 4 {
+        return None;
+    }
+    b.drain(..8);
+    Some(Pixels { w, h, bgra: b })
+}
+/// Have it on the disk. Returns whether that was any work.
+pub fn keep(key: &str) -> bool {
+    !fresh(&kept(key, SIZE.load(Relaxed))) && load(key, None).is_some()
+}
+/// Forget those that nobody has asked for in a long time.
+pub fn sweep() {
+    for f in std::fs::read_dir(folder()).into_iter().flatten().flatten() {
+        if age(&f.path()).is_some_and(|d| d > DAYS * 4) {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_program_that_was_replaced_gets_its_new_icon() {
+        let f = std::env::temp_dir().join(format!("smooth-icon-{}.exe", std::process::id()));
+        let key = f.to_string_lossy().into_owned();
+        std::fs::write(&f, b"one").unwrap();
+        let old = kept(&key, 64);
+        assert!(old == kept(&key.to_uppercase(), 64));
+        std::fs::write(&f, b"another").unwrap();
+        assert!(old != kept(&key, 64));
+        std::fs::remove_file(&f).unwrap();
+        assert!(kept("Some.App_id!App", 64) == kept("some.app_id!app", 64));
+    }
+    #[test]
+    fn a_kept_icon_is_the_same() {
+        let p = Pixels { w: 2, h: 1, bgra: vec![1, 2, 3, 4, 5, 6, 7, 8] };
+        let b = pack(&p);
+        let q = unpack(b.clone()).unwrap();
+        assert!(q.w == 2 && q.h == 1 && q.bgra == p.bgra);
+        assert!(unpack(b[..b.len() - 1].to_vec()).is_none());
+        assert!(unpack(vec![]).is_none());
+    }
 }
