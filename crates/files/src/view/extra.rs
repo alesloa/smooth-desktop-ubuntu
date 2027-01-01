@@ -194,7 +194,8 @@ impl Inner {
             return;
         }
         let shown = self.shown.borrow();
-        let most = self.widest(shown.items.iter().map(|i| self.name_of(i)), 0.0);
+        // The first ones say enough, and a folder with very many files opens as fast as before.
+        let most = self.widest(shown.items.iter().take(2000).map(|i| self.name_of(i)), 0.0);
         self.name_w.set(((most + self.icon_x(0.0) + 26.0 + 10.0).ceil().clamp(NAME.0, NAME.1), false));
     }
     /// The divider right of `k` was dragged: only this column gets another width.
@@ -216,49 +217,6 @@ impl Inner {
         let end: f64 = widths.iter().sum();
         let last = widths.iter().rposition(|w| *w > 0.0).filter(|_| self.fitted() && (x - end).abs() <= columns::GRIP);
         last.map(columns::Spot::Divider).or_else(|| columns::spot(x, &widths))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use smooth_kit::theme;
-
-    #[test]
-    fn every_other_row_is_a_little_different() {
-        let p = theme::pal();
-        assert_eq!(stripe(&p, 0), None);
-        let odd = stripe(&p, 1).unwrap();
-        assert!(odd != p.list && stripe(&p, 2).is_none() && stripe(&p, 3) == Some(odd));
-    }
-    #[test]
-    fn a_badge_goes_by_the_ending() {
-        let of = |name: &str| badge(&Entry { name: name.into(), ..Entry::default() });
-        assert_eq!(of("a.PNG"), Some(Badge::Image));
-        assert_eq!(of("film.tar.gz"), Some(Badge::Archive));
-        assert_eq!((of("song.opus"), of("clip.mkv"), of("bill.pdf")), (Some(Badge::Audio), Some(Badge::Video), Some(Badge::Document)));
-        assert_eq!((of("main.rs"), of("zip"), of(".zip")), (None, None, None));
-        assert_eq!(badge(&Entry { name: "photos.zip".into(), folder: true, ..Entry::default() }), None);
-        assert_eq!(badge(&Entry { name: "a.png".into(), link: Some("b.png".into()), ..Entry::default() }), None);
-    }
-    #[test]
-    fn a_badge_stays_in_its_quarter() {
-        for px in [48.0, 64.0, 96.0, 256.0] {
-            let b = badge_at(&Rect::new(10.0, 20.0, px, px));
-            assert!(b.x >= 10.0 + px / 2.0 && b.y >= 20.0 + px / 2.0 && b.right() <= 10.0 + px && b.bottom() <= 20.0 + px, "{px}: {b:?}");
-            assert!((14.0..=22.0).contains(&b.w), "{px}: {b:?}");
-        }
-    }
-    #[test]
-    fn a_name_that_fits_leaves_the_rest_empty() {
-        let mut w = [470.0, 150.0, 140.0, 90.0];
-        snug(&mut w, Some(0), 330.0);
-        assert_eq!(w, [330.0, 150.0, 140.0, 90.0]);
-        snug(&mut w, Some(0), 600.0);
-        assert_eq!(w[0], 330.0, "never wider than there is room for");
-        snug(&mut w, None, 10.0);
-        snug(&mut w, Some(0), 0.0);
-        assert_eq!(w, [330.0, 150.0, 140.0, 90.0]);
     }
 }
 
@@ -372,4 +330,47 @@ pub fn check(host: &Rc<dyn crate::Host>, dir: &std::path::Path) {
     assert_eq!(me.glides(), anim::enabled(), "on from the start, if Ubuntu moves at all");
     extras::change(|e| e.smooth = false);
     assert!(!me.glides());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smooth_kit::theme;
+
+    #[test]
+    fn every_other_row_is_a_little_different() {
+        let p = theme::pal();
+        assert_eq!(stripe(&p, 0), None);
+        let odd = stripe(&p, 1).unwrap();
+        assert!(odd != p.list && stripe(&p, 2).is_none() && stripe(&p, 3) == Some(odd));
+    }
+    #[test]
+    fn a_badge_goes_by_the_ending() {
+        let of = |name: &str| badge(&Entry { name: name.into(), ..Entry::default() });
+        assert_eq!(of("a.PNG"), Some(Badge::Image));
+        assert_eq!(of("film.tar.gz"), Some(Badge::Archive));
+        assert_eq!((of("song.opus"), of("clip.mkv"), of("bill.pdf")), (Some(Badge::Audio), Some(Badge::Video), Some(Badge::Document)));
+        assert_eq!((of("main.rs"), of("zip"), of(".zip")), (None, None, None));
+        assert_eq!(badge(&Entry { name: "photos.zip".into(), folder: true, ..Entry::default() }), None);
+        assert_eq!(badge(&Entry { name: "a.png".into(), link: Some("b.png".into()), ..Entry::default() }), None);
+    }
+    #[test]
+    fn a_badge_stays_in_its_quarter() {
+        for px in [48.0, 64.0, 96.0, 256.0] {
+            let b = badge_at(&Rect::new(10.0, 20.0, px, px));
+            assert!(b.x >= 10.0 + px / 2.0 && b.y >= 20.0 + px / 2.0 && b.right() <= 10.0 + px && b.bottom() <= 20.0 + px, "{px}: {b:?}");
+            assert!((14.0..=22.0).contains(&b.w), "{px}: {b:?}");
+        }
+    }
+    #[test]
+    fn a_name_that_fits_leaves_the_rest_empty() {
+        let mut w = [470.0, 150.0, 140.0, 90.0];
+        snug(&mut w, Some(0), 330.0);
+        assert_eq!(w, [330.0, 150.0, 140.0, 90.0]);
+        snug(&mut w, Some(0), 600.0);
+        assert_eq!(w[0], 330.0, "never wider than there is room for");
+        snug(&mut w, None, 10.0);
+        snug(&mut w, Some(0), 0.0);
+        assert_eq!(w, [330.0, 150.0, 140.0, 90.0]);
+    }
 }

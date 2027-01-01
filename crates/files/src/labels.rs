@@ -249,7 +249,7 @@ mod tests {
             set(Path::new("/srv/Work"), None).unwrap();
             NOW.set(None);
             assert_eq!(names(&all()), "0Films");
-            let ticked = |p: &str| rows(Path::new(p), |c| c).iter().filter_map(|r| if let Row::Item(i) = r { Some((i.cmd.clone()?, i.checked)) } else { None }).collect::<Vec<_>>();
+            let ticked = |p: &str| rows(Path::new(p), |c| c).iter().filter_map(|r| if let Row::Item(i) = r { Some((i.cmd?, i.checked)) } else { None }).collect::<Vec<_>>();
             let films = ticked("/srv/Films");
             assert_eq!((films[0], films[1], films[7]), ((Some(0), Some(true)), (Some(1), Some(false)), (None, None)));
             assert_eq!(ticked("/srv/Work").len(), 7, "nothing to take off");

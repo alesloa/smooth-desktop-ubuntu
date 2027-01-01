@@ -193,20 +193,6 @@ fn moves(host: &Rc<dyn Host>, i: usize) -> gtk::DropTarget {
     });
     drop
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn each_place_has_a_picture_but_what_is_no_place() {
-        let name = |at: &Location, d: Option<&Drive>| picture(at, d).and_then(|i| IconExt::to_string(&i)).map(|s| s.to_string()).unwrap_or_default();
-        assert!(name(&Location::Trash, None).contains("user-trash") && name(&Location::Home, None).contains("user-home"));
-        assert!(name(&Location::Folder("/media/stick".into()), Some(&Drive { sign: "usb_stick", ..Drive::default() })).contains("removable"));
-        assert!(name(&Location::Folder("/srv/work".into()), None).contains("folder"));
-        assert_eq!(name(&Location::Recent, None), "", "it keeps its sign");
-    }
-}
-
 /// What labels do to a side pane. It needs GTK, which only one test can have: see `window::strip`.
 #[cfg(test)]
 pub fn check(host: &Rc<dyn Host>, a: &Path, b: &Path) {
@@ -250,4 +236,18 @@ pub fn check(host: &Rc<dyn Host>, a: &Path, b: &Path) {
     assert!(images() >= 3, "home, the trash and this computer at least");
     extras::change(|e| e.coloured = false);
     assert_eq!(images(), 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_place_has_a_picture_but_what_is_no_place() {
+        let name = |at: &Location, d: Option<&Drive>| picture(at, d).and_then(|i| IconExt::to_string(&i)).map(|s| s.to_string()).unwrap_or_default();
+        assert!(name(&Location::Trash, None).contains("user-trash") && name(&Location::Home, None).contains("user-home"));
+        assert!(name(&Location::Folder("/media/stick".into()), Some(&Drive { sign: "usb_stick", ..Drive::default() })).contains("removable"));
+        assert!(name(&Location::Folder("/srv/work".into()), None).contains("folder"));
+        assert_eq!(name(&Location::Recent, None), "", "it keeps its sign");
+    }
 }
