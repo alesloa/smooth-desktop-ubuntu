@@ -366,6 +366,10 @@ struct On {
     h: Rc<Half>,
     t: Rc<Tab>,
 }
+/// Its files lie anywhere, so it is not told what happens to them: after a job it is read again.
+fn hears_nothing(at: &Location) -> bool {
+    matches!(at, Location::Search(_) | Location::Recent)
+}
 impl On {
     fn spawn<F: std::future::Future<Output = ()> + 'static>(&self, f: impl FnOnce(On) -> F) {
         task::spawn(f(self.clone()));
@@ -386,6 +390,9 @@ impl On {
         let new: Vec<_> = done.made.into_iter().filter(|p| here.folder().is_some_and(|d| p.parent() == Some(d))).collect();
         if let Some(v) = self.t.files().filter(|_| !new.is_empty()) {
             v.select(new);
+        }
+        if let Some(v) = self.t.files().filter(|_| hears_nothing(&here)) {
+            v.reload();
         }
     }
     fn tell(&self, done: &Outcome) {
@@ -524,6 +531,12 @@ mod tests {
         assert_eq!(stem(Path::new("/a/Photos 1.2.zip"), false), "Photos 1.2");
         assert_eq!(stem(Path::new("/a/.hidden"), false), ".hidden");
         assert_eq!(stem(Path::new("/a/My.folder"), true), "My.folder");
+    }
+    #[test]
+    fn what_was_found_is_read_again_after_a_job() {
+        let found = Location::Search(Box::new(smooth_fs::search::Query::new("a", None)));
+        assert!(hears_nothing(&found) && hears_nothing(&Location::Recent));
+        assert!(!hears_nothing(&Location::Folder("/home/user".into())) && !hears_nothing(&Location::Trash), "these are watched");
     }
     #[test]
     fn archives_open_like_folders() {
