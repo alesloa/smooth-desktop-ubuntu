@@ -121,6 +121,8 @@ sudo apt install libgtk-4-media-gstreamer gstreamer1.0-plugins-good ffmpegthumbn
 They are for films and music in the quick look, thumbnails of films and PDF files, more kinds of archives, and photos from iPhones.
 For most RAR files you also need `7zip-rar`.
 
+Programs that make thumbnails and open archives see only the file they work on, and no network. `bubblewrap` does that, which Ubuntu has already.
+
 ## Quit, and it is gone
 
 - The dock and the top bar are only moved out of sight. They come back when Smooth quits, crashes or is killed, and the keys go back to GNOME.

@@ -124,9 +124,9 @@ pub fn can(mime: &str) -> bool {
         || RAW.contains(&mime)
         || outside::can(mime)
         || mime.starts_with("audio/")
-        || (mime.starts_with("video/") && outside::there("ffmpegthumbnailer"))
-        || (mime == "application/pdf" && outside::there("pdftoppm"))
-        || (mime == "font/woff2" && outside::there("gnome-thumbnail-font"))
+        || (mime.starts_with("video/") && outside::able("ffmpegthumbnailer"))
+        || (mime == "application/pdf" && outside::able("pdftoppm"))
+        || (mime == "font/woff2" && outside::able("gnome-thumbnail-font"))
         || is_document(mime)
         || is_comic(mime)
 }
@@ -149,7 +149,7 @@ pub fn make(path: &Path, mime: &str, px: u32, stop: &Cancel) -> Option<Pic> {
     // A decoder that gives up on a broken file must not take its thread along.
     let own = std::panic::catch_unwind(std::panic::AssertUnwindSafe(own)).ok().flatten();
     // Others know no more about a broken one of these, and take seconds to see it.
-    let enough = || mime.starts_with("audio/") || (mime.starts_with("image/") && (ours(path) || vast(path, mime))) || (mime.starts_with("video/") && outside::there("ffmpegthumbnailer"));
+    let enough = || mime.starts_with("audio/") || (mime.starts_with("image/") && (ours(path) || vast(path, mime))) || (mime.starts_with("video/") && outside::able("ffmpegthumbnailer"));
     own.or_else(|| if stop.is() || enough() { None } else { outside::make(path, mime, px, stop) })
 }
 /// Too big for us, and the tools of the system end with a crash on it. A drawing is as small as it is asked for.
@@ -165,14 +165,14 @@ fn ours(path: &Path) -> bool {
 /// Without the strips of film that the file in `/usr/share/thumbnailers` asks for.
 fn video(path: &Path, px: u32, stop: &Cancel) -> Option<Pic> {
     let px_ = px.to_string();
-    outside::picture("ffmpegthumbnailer", |out| ["-i".into(), path.into(), "-o".into(), out.into(), "-s".into(), OsString::from(&px_), "-c".into(), "png".into()].into(), px, stop)
+    outside::picture(path, "ffmpegthumbnailer", |out| ["-i".into(), path.into(), "-o".into(), out.into(), "-s".into(), OsString::from(&px_), "-c".into(), "png".into()].into(), px, stop)
 }
 /// One page of a PDF, the first is 1.
 pub fn page(path: &Path, page: usize, px: u32, stop: &Cancel) -> Option<Pic> {
     let (n, px_) = (page.to_string(), px.to_string());
     let args = ["-f", &n, "-l", &n, "-singlefile", "-scale-to", &px_, "-jpeg", "-jpegopt", "quality=92"].map(OsStr::new);
     let args: Vec<&OsStr> = args.into_iter().chain([path.as_os_str()]).collect();
-    pic::from_bytes(&outside::output("pdftoppm", &args, 64 << 20, stop)?, px).map(|p| p.0)
+    pic::from_bytes(&outside::about(path, "pdftoppm", &args, 64 << 20, stop)?, px).map(|p| p.0)
 }
 /// Gives up after a while. A file that was not loaded to its end is full of zeros, and looking for music in them takes minutes.
 pub struct Patient {
