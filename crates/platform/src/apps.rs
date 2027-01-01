@@ -763,7 +763,10 @@ mod tests {
         assert_eq!(words(&line.to_string_lossy()), ["/bin/sh"]);
         let game = write_shortcut("steam://rungameid/70", "Game").unwrap();
         assert!(!Path::new(&made).exists(), "only the last one stays");
-        assert_eq!(to_pin(&game), Some(Shortcut { id: "steam://rungameid/70".into(), ..Default::default() }));
+        // An entry whose program is missing counts as none, and a system without a desktop has no `xdg-open`.
+        if glib::find_program_in_path("xdg-open").is_some() {
+            assert_eq!(to_pin(&game), Some(Shortcut { id: "steam://rungameid/70".into(), ..Default::default() }));
+        }
         assert_eq!(write_shortcut("window:12", "x"), None);
         std::fs::remove_dir_all(Path::new(&game).parent().unwrap()).unwrap();
     }

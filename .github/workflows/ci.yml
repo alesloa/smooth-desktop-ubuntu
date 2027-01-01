@@ -30,6 +30,8 @@ jobs:
           key: check-${{ hashFiles('Cargo.lock') }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked --keep-going
+      # Some tests skip themselves without these.
+      - run: sudo apt-get install --yes 7zip fonts-noto-cjk fonts-noto-color-emoji fonts-noto-core xdg-utils zstd
       - run: cargo test --workspace --locked
 
   release:

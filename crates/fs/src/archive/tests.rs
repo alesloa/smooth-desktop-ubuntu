@@ -154,6 +154,13 @@ fn every_kind_there_and_back() {
     File::open(s.join("one.txt")).unwrap().set_modified(then).unwrap();
     File::open(s.join("ünï")).unwrap().set_modified(then).unwrap();
     let want = all(&s);
+    // `tar` needs another program for these, and a small system has not got every one.
+    let gnu = |end: &str| match end {
+        "tar.bz2" => glib::find_program_in_path("bzip2").is_some(),
+        "tar.xz" => glib::find_program_in_path("xz").is_some(),
+        "tar.zst" => glib::find_program_in_path("zstd").is_some(),
+        _ => end.starts_with("tar"),
+    };
     std::thread::scope(|t| {
         for end in ["zip", "7z", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst"] {
             let (d, s, want) = (&d, &s, &want);
@@ -200,12 +207,12 @@ fn every_kind_there_and_back() {
                     let r = c.output().unwrap();
                     assert!(r.status.success(), "{end}: {}", String::from_utf8_lossy(&r.stderr));
                 };
-                if end.starts_with("tar") {
+                if gnu(end) {
                     fs::create_dir(d.join(format!("gnu-{end}"))).unwrap();
                     ok(Command::new("tar").arg("-C").arg(d.join(format!("gnu-{end}"))).arg("-xf").arg(&a));
                     ok(Command::new("diff").args(["-r", "--no-dereference"]).arg(s).arg(d.join(format!("gnu-{end}/src"))));
-                } else if seven::program().is_some() {
-                    ok(Command::new("7z").arg("t").arg(&a));
+                } else if let Some(seven) = seven::program().filter(|_| !end.starts_with("tar")) {
+                    ok(Command::new(seven).arg("t").arg(&a));
                 }
             });
         }
@@ -213,7 +220,7 @@ fn every_kind_there_and_back() {
     let left: Vec<String> = all(&d).into_iter().filter(|n| n.contains(".part")).collect();
     assert!(left.is_empty(), "{left:?}");
     // What `tar` makes.
-    for end in ["tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst"] {
+    for end in ["tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst"].into_iter().filter(|e| gnu(e)) {
         let a = d.join(format!("gnu.{end}"));
         assert!(Command::new("tar").arg("-C").arg(&*d).arg("-caf").arg(&a).arg("src").status().unwrap().success());
         out(&a, &d.join(format!("back-{end}"))).unwrap();
