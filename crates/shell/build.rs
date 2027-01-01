@@ -8,8 +8,9 @@ const SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
 fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let from = std::fs::canonicalize("../../extension").expect("the folder `extension`");
-    println!("cargo:rerun-if-changed={}", from.display());
-    println!("cargo:rerun-if-changed=res/smooth.ico");
+    // Seen from here, so that two checkouts with one folder for what they build do not take each other's.
+    println!("cargo:rerun-if-changed=../../extension");
+    println!("cargo:rerun-if-changed=res/smooth-desktop.ico");
 
     let mut code = String::from("pub const EXTENSION: &[(&str, &[u8])] = &[\n");
     let mut all = vec![];
@@ -19,10 +20,10 @@ fn main() {
         writeln!(code, "    ({:?}, include_bytes!({f:?})),", f.strip_prefix(&from).unwrap()).unwrap();
     }
     code += "];\npub const ICONS: &[(u32, &[u8])] = &[\n";
-    let ico = std::fs::read("res/smooth.ico").expect("the icon");
+    let ico = std::fs::read("res/smooth-desktop.ico").expect("the icon");
     for size in SIZES {
         let to = out.join(format!("{size}.png"));
-        std::fs::write(&to, picture(&ico, size).unwrap_or_else(|| panic!("smooth.ico has no PNG of {size}×{size}"))).unwrap();
+        std::fs::write(&to, picture(&ico, size).unwrap_or_else(|| panic!("smooth-desktop.ico has no PNG of {size}×{size}"))).unwrap();
         writeln!(code, "    ({size}, include_bytes!({to:?})),").unwrap();
     }
     code += "];\n";
