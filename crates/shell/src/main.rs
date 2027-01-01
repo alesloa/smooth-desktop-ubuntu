@@ -69,11 +69,11 @@ fn main() {
             let gone = win::call(win::Call::Quit).is_none_or(|pid| guard::dismiss(pid, Duration::from_secs(5)));
             instead::give_back();
             if !gone {
-                end(install::stop());
+                end(install::stop().map(drop));
             }
         }
         // Comes back only when it is gone, so that whatever follows can start a new one.
-        "--quit" => end(install::stop()),
+        "--quit" => end(install::stop().map(drop)),
         "--install" => end(install::install()),
         "--uninstall" => end(install::uninstall()),
         "--claude-statusline" => install::claude_line(),

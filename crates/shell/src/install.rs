@@ -257,11 +257,11 @@ fn loaded() -> bool {
     false
 }
 
-/// Ask the running copy to leave, and wait until it has.
-pub fn stop() -> Done {
+/// Ask the running copy to leave, and wait until it has. Says whether there was one.
+pub fn stop() -> Result<bool, Error> {
     match call(Call::Quit) {
         Some(pid) if !guard::ended(pid, Duration::from_secs(10)) => Err(wrong(tr("Smooth is still running"))),
-        _ => Ok(()),
+        pid => Ok(pid.is_some()),
     }
 }
 
@@ -300,20 +300,21 @@ pub fn install() -> Done {
     let (from, to) = (exe(), program());
     let first = !menu().exists();
     let other = !is_program(&from);
+    let mut ran = false;
     if other {
         for f in update::all(&from) {
             if !f.is_file() {
                 return Err(wrong(tr("This file belongs to Smooth and is missing: {}").replace("{}", &f.to_string_lossy())));
             }
         }
-        stop()?;
-        std::fs::create_dir_all(home()).map_err(wrong)?;
-        let copied = update::copy(&from, &to).map_err(|e| wrong(format!("{}: {e}", home().display())));
-        update::clean_beside(&to);
-        copied?;
+        ran = stop()?;
     }
-    write_beside()?;
-    enable(true)?;
+    let done = put(&from, &to, other);
+    if done.is_err() && ran {
+        // The disk is full, for example. Whoever had a bar still has one: the programs there are all new or all old.
+        let _ = guard::apart(&to).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    }
+    done?;
     let there = loaded();
     // From now on the desktop starts the installed copy, not the downloaded one.
     if first || !there || autostart() {
@@ -329,6 +330,18 @@ pub fn install() -> Done {
         println!("{}", tr(FINISH));
     }
     Ok(())
+}
+
+/// Everything that an install writes before the bar can start.
+fn put(from: &Path, to: &Path, other: bool) -> Done {
+    if other {
+        std::fs::create_dir_all(home()).map_err(wrong)?;
+        let copied = update::copy(from, to).map_err(|e| wrong(format!("{}: {e}", home().display())));
+        update::clean_beside(to);
+        copied?;
+    }
+    write_beside()?;
+    enable(true)
 }
 
 /// After an update: what lies outside the data folder should be of the version that is there now.
