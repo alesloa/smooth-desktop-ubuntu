@@ -183,7 +183,10 @@ fn refresh() {
 fn sheet() {
     let p = pal();
     if let Some(s) = gtk::Settings::default() {
-        s.set_gtk_application_prefer_dark_theme(p.dark);
+        // Setting it reads the whole theme again, even if it is the same.
+        if s.is_gtk_application_prefer_dark_theme() != p.dark {
+            s.set_gtk_application_prefer_dark_theme(p.dark);
+        }
     }
     let more: String = MORE.with_borrow(|m| m.iter().map(|f| f(&p)).collect());
     SHEET.with_borrow(|s| {
