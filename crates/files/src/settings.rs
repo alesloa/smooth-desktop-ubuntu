@@ -1,4 +1,120 @@
 //! The settings of the file manager.
-use smooth_kit::gtk;
+use crate::window::{names, Start, START};
+use smooth_fs::prefs::{self, Settings};
+use smooth_kit::gtk::{self, gio, prelude::*};
+use smooth_kit::{dialog, store, t};
 
-pub fn open(_parent: &gtk::Window) {}
+type Get = fn(&Settings) -> bool;
+type Set = fn(&mut Settings, bool);
+
+fn switches() -> Vec<(&'static str, Vec<(&'static str, Get, Set)>)> {
+    vec![
+        (
+            t!("Что показывать", "What is shown", de: "Was angezeigt wird", es: "Qué se muestra", fr: "Ce qui est affiché", pl: "Co jest widoczne"),
+            vec![
+                (t!("Скрытые файлы", "Hidden files", de: "Versteckte Dateien", es: "Archivos ocultos", fr: "Fichiers cachés", pl: "Ukryte pliki"), |s| s.hidden, |s, on| s.hidden = on),
+                (
+                    t!("Окончания имён", "Name endings", de: "Dateiendungen", es: "Extensiones de los nombres", fr: "Extensions des noms", pl: "Rozszerzenia nazw"),
+                    |s| s.endings,
+                    |s, on| s.endings = on,
+                ),
+                (
+                    t!("Маленькие картинки файлов", "Small pictures of files", de: "Vorschaubilder", es: "Miniaturas de archivos", fr: "Miniatures des fichiers", pl: "Miniatury plików"),
+                    |s| s.thumbnails,
+                    |s, on| s.thumbnails = on,
+                ),
+                (
+                    t!("Картинка крупнее рядом с указателем", "A bigger picture beside the pointer", de: "Größeres Bild neben dem Mauszeiger", es: "Una imagen más grande junto al puntero", fr: "Une image plus grande près du pointeur", pl: "Większy obraz obok wskaźnika"),
+                    |s| s.hover,
+                    |s, on| s.hover = on,
+                ),
+                (
+                    t!("Размеры папок", "Sizes of folders", de: "Größe von Ordnern", es: "Tamaño de las carpetas", fr: "Taille des dossiers", pl: "Rozmiary folderów"),
+                    |s| s.folder_sizes,
+                    |s, on| s.folder_sizes = on,
+                ),
+                (
+                    t!("Строки ближе друг к другу", "Rows closer together", de: "Engere Zeilen", es: "Filas más juntas", fr: "Lignes plus serrées", pl: "Wiersze bliżej siebie"),
+                    |s| s.compact,
+                    |s, on| s.compact = on,
+                ),
+                (t!("Боковая панель", "Side pane", de: "Seitenleiste", es: "Panel lateral", fr: "Volet latéral", pl: "Panel boczny"), |s| s.side_pane, |s, on| s.side_pane = on),
+                (names::details(), |s| s.details_pane, |s, on| s.details_pane = on),
+            ],
+        ),
+        (
+            t!("Как работает", "How it works", de: "Wie es funktioniert", es: "Cómo funciona", fr: "Comment ça marche", pl: "Jak to działa"),
+            vec![
+                (
+                    t!("Открывать одним щелчком", "Open with one click", de: "Mit einem Klick öffnen", es: "Abrir con un clic", fr: "Ouvrir d’un seul clic", pl: "Otwieraj jednym kliknięciem"),
+                    |s| s.single_click,
+                    |s, on| s.single_click = on,
+                ),
+                (
+                    t!("Буквы оставляют только подходящие имена", "Typing leaves only names that fit", de: "Tippen zeigt nur passende Namen", es: "Al escribir quedan solo los nombres que coinciden", fr: "Taper ne laisse que les noms correspondants", pl: "Pisanie zostawia tylko pasujące nazwy"),
+                    |s| s.typing_filters,
+                    |s, on| s.typing_filters = on,
+                ),
+                (
+                    t!("Спрашивать перед удалением в корзину", "Ask before moving to the trash", de: "Vor dem Verschieben in den Papierkorb fragen", es: "Preguntar antes de mover a la papelera", fr: "Demander avant de mettre à la corbeille", pl: "Pytaj przed przeniesieniem do kosza"),
+                    |s| s.ask_before_trash,
+                    |s, on| s.ask_before_trash = on,
+                ),
+                (
+                    t!("Открывать вкладки прошлого раза", "Open the tabs of the last time", de: "Tabs vom letzten Mal öffnen", es: "Abrir las pestañas de la última vez", fr: "Rouvrir les onglets de la dernière fois", pl: "Otwieraj karty z ostatniego razu"),
+                    |s| s.restore_tabs,
+                    |s, on| s.restore_tabs = on,
+                ),
+            ],
+        ),
+    ]
+}
+
+pub fn open(parent: &gtk::Window) {
+    let (win, body) = dialog::window(parent, names::settings(), 460);
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).max_content_height(560).child(&list).build();
+    body.append(&scroll);
+    let now = prefs::settings();
+    for (title, all) in switches() {
+        list.append(&head(title));
+        for (name, get, set) in all {
+            let s = gtk::Switch::builder().active(get(&now)).valign(gtk::Align::Center).build();
+            s.connect_active_notify(move |s| {
+                let on = s.is_active();
+                if get(&prefs::settings()) != on {
+                    prefs::change(|p| set(p, on));
+                }
+            });
+            list.append(&row(name, &s));
+        }
+    }
+    list.append(&head(t!("С чего начинать", "Where to begin", de: "Womit es beginnt", es: "Dónde empezar", fr: "Par où commencer", pl: "Od czego zacząć")));
+    let start: Start = store::load(START);
+    let entry = gtk::Entry::builder().text(&start.folder).placeholder_text("~").width_chars(22).valign(gtk::Align::Center).build();
+    entry.connect_changed(|e| store::save(START, &Start { folder: e.text().trim().into() }));
+    list.append(&row(
+        t!("Папка нового окна", "Folder of a new window", de: "Ordner eines neuen Fensters", es: "Carpeta de una ventana nueva", fr: "Dossier d’une nouvelle fenêtre", pl: "Folder nowego okna"),
+        &entry,
+    ));
+    // Only when it is installed, not in a build that somebody tries out.
+    let id = "io.github.alesloa.Smooth.Files.desktop";
+    if let Some(app) = gio::AppInfo::all().into_iter().find(|a| a.id().is_some_and(|i| i == id)) {
+        let usual = || gio::AppInfo::default_for_type("inode/directory", false).and_then(|a| a.id()).is_some_and(|i| i == id);
+        let b = gtk::Button::builder().label(t!("Сделать", "Use it", de: "Verwenden", es: "Usar", fr: "Utiliser", pl: "Użyj")).sensitive(!usual()).valign(gtk::Align::Center).build();
+        b.connect_clicked(move |b| b.set_sensitive(app.set_as_default_for_type("inode/directory").is_err()));
+        list.append(&row(t!("Открывать папки этой программой", "Open folders with this app", de: "Ordner mit dieser App öffnen", es: "Abrir carpetas con esta aplicación", fr: "Ouvrir les dossiers avec cette application", pl: "Otwieraj foldery tą aplikacją"), &b));
+    }
+    win.present();
+}
+fn head(text: &str) -> gtk::Label {
+    let l = gtk::Label::builder().label(text).xalign(0.0).margin_top(10).margin_bottom(2).build();
+    l.add_css_class("dim");
+    l
+}
+fn row(name: &str, with: &impl IsA<gtk::Widget>) -> gtk::Box {
+    let b = gtk::Box::builder().spacing(16).height_request(34).build();
+    b.append(&gtk::Label::builder().label(name).xalign(0.0).hexpand(true).wrap(true).build());
+    b.append(with);
+    b
+}

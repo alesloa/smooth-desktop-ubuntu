@@ -1,6 +1,6 @@
 //! What the parts of the window know of it.
 use smooth_fs::listing::{GroupBy, SortBy};
-use smooth_fs::prefs::View;
+use smooth_fs::prefs::{Look, View};
 use smooth_fs::{Entry, Location};
 use smooth_kit::gtk;
 use std::path::PathBuf;
@@ -10,7 +10,9 @@ pub enum How {
     #[default]
     Here,
     /// A tab beside this one, behind it or in front.
-    Tab { front: bool },
+    Tab {
+        front: bool,
+    },
     Window,
     /// On the other side, which is opened for it.
     Side,
@@ -31,8 +33,23 @@ pub enum Cmd {
     Paste,
     PasteInto(PathBuf),
     /// From a drag or a paste. `cut` moves.
-    Put { from: Vec<PathBuf>, to: PathBuf, cut: bool },
-    LinkTo { from: Vec<PathBuf>, to: PathBuf },
+    Put {
+        from: Vec<PathBuf>,
+        to: PathBuf,
+        cut: bool,
+    },
+    LinkTo {
+        from: Vec<PathBuf>,
+        to: PathBuf,
+    },
+    /// From a drag out of an archive; `inside` are the paths there.
+    TakeOut {
+        file: PathBuf,
+        inside: Vec<String>,
+        to: PathBuf,
+    },
+    /// Links to what is on the clipboard.
+    PasteLinks,
     Trash,
     DeleteForever,
     Restore,
@@ -45,8 +62,13 @@ pub enum Cmd {
     NewFolder,
     NewFile(Option<PathBuf>),
     FolderWithSelection,
-    Extract { here: bool },
-    Pack { ending: String, password: bool },
+    Extract {
+        here: bool,
+    },
+    Pack {
+        ending: String,
+        password: bool,
+    },
     Undo,
     Redo,
     SelectAll,
@@ -63,7 +85,11 @@ pub enum Cmd {
     Mount(String),
     Eject(String),
     View(View),
-    /// Bigger or smaller by steps.
+    /// All of it at once, as a menu has it: this view with that size, folders first or not.
+    Look(Look),
+    /// Between details and icons.
+    ToggleView,
+    /// Bigger or smaller by steps, 0 is the usual size.
     Zoom(i32),
     Sort(SortBy, bool),
     Group(GroupBy),
@@ -78,6 +104,9 @@ pub enum Cmd {
     Reload,
     /// The address as text.
     Address,
+    /// The same, begun with a letter.
+    AddressWith(char),
+    HomeFolder,
     Search,
     Filter,
     NewTab,
@@ -86,6 +115,9 @@ pub enum Cmd {
     ReopenTab,
     NextTab(i32),
     TabAt(usize),
+    Fullscreen,
+    /// What a right click opens, with the keyboard.
+    Menu,
     Settings,
     Close,
 }

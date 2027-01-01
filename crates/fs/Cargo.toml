@@ -9,5 +9,32 @@ license.workspace = true
 
 [dependencies]
 smooth-kit.workspace = true
+smooth-core.workspace = true
+gio-unix.workspace = true
 serde.workspace = true
 libc.workspace = true
+# Archives, and documents that are archives inside.
+zip = { version = "9.10", default-features = false, features = ["aes-crypto", "bzip2", "deflate64", "deflate-flate2-zlib-rs", "lzma", "ppmd", "xz", "zstd"] }
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
+bzip2 = "0.6"
+lzma-rust2 = "0.27"
+zstd = { version = "0.14", features = ["zstdmt"] }
+# Pictures, without a program of its own for each, and safe with broken files.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff", "tga", "ico", "qoi", "pnm", "dds", "exr", "hdr"] }
+# The shared thumbnails carry the time of the file as text in the PNG.
+png = "0.18"
+# What music says about itself, and its covers.
+lofty = "0.26"
+# Finding: patterns, and texts in the encodings of old files.
+regex = "1"
+encoding_rs = "0.8"
+chardetng = "1"
+# Sums to compare files by.
+md-5 = "0.11"
+sha1 = "0.11"
+sha2 = "0.11"
+# What the camera wrote into a photo, and the finished picture inside a raw one.
+kamadak-exif = "0.6"
+memchr = "2"
+serde_json.workspace = true
