@@ -83,7 +83,7 @@ The command names the texts that were cut.
 2. Set the same version in `Cargo.toml`, and run `cargo check` so that `Cargo.lock` follows.
 3. Commit, then `git tag vx.y.z` and `git push origin main vx.y.z`.
 
-[The workflow](.github/workflows/release.yml) builds it, runs the tests and publishes it.
+[The workflow](.github/workflows/release.yml) builds it, runs the tests and publishes it, with the licences of all libraries beside it (`dev/licences.py`).
 Smooth looks for the files `smooth-x86_64-linux`, `smooth-files-x86_64-linux` and `smooth-tasks-x86_64-linux` in the repository named in `core/release.rs`. Every copy offers the new version within six hours,
 so try the build before the tag. To take a release back, delete it on GitHub and publish a higher number: nobody goes back to a lower one.
 
