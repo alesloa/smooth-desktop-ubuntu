@@ -430,6 +430,13 @@ fn in_the_trash() {
     put(&d.join("shut/f"), "");
     fs::set_permissions(d.join("shut"), fs::Permissions::from_mode(0o500)).unwrap();
     fine(Work::Trash(vec![d.join("shut")]));
+    // One that is deleted for good from there takes the note on it along.
+    let notes = all(&t.join("info")).len();
+    let shut = t.join("files/shut");
+    assert!(shut.exists() && t.join("info/shut.trashinfo").exists());
+    fine(Work::Delete(vec![shut.clone()]));
+    assert!(!shut.exists());
+    assert_eq!((all(&t.join("info")).len(), t.join("info/shut.trashinfo").exists()), (notes - 1, false));
     put(&t.join("info/old.trashinfo"), "");
     assert!(files().len() > 2);
     fine(Work::EmptyTrash);

@@ -221,10 +221,11 @@ pub(crate) fn delete(run: &mut Run, all: &[PathBuf]) -> Result<(), Stopped> {
     }
     run.ctl.counting(false);
     run.barrier = true;
+    let trashes: Vec<PathBuf> = trashes().iter().map(|t| t.join("files")).collect();
     for p in all {
         let free = run.attempt(p, None, |_| no_drive_in(p))?;
-        if free == End::Done(()) {
-            wipe(run, p, p)?;
+        if free == End::Done(()) && wipe(run, p, p)? && trashes.iter().any(|t| p.parent() == Some(t)) {
+            forget(p);
         }
     }
     Ok(())
