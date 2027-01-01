@@ -495,6 +495,28 @@ fn a_drive_that_goes_away() {
     assert_eq!(run.out.failed[1], ("/b".into(), "The drive is gone or does not answer".into()));
 }
 
+/// A drive that somebody has prepared: what looks like a trash leads to other files.
+#[test]
+fn a_trash_that_leads_elsewhere_keeps_them() {
+    let d = Dir::new("led-away");
+    let (can, own) = (d.join(format!(".Trash-{}", unsafe { libc::getuid() })), d.join("own"));
+    put(&own.join("letter"), "mine");
+    put(&own.join("note.trashinfo"), "mine");
+    fs::create_dir_all(&can).unwrap();
+    for n in ["files", "info", "expunged"] {
+        symlink(&own, can.join(n)).unwrap();
+    }
+    let (tx, _rx) = async_channel::unbounded();
+    let ctl = Ctl::new(1 << 51, tx, String::new());
+    remove::empty(&mut Run::new(&ctl), &crate::trash::of_drive(&d)).unwrap();
+    assert_eq!(all(&own), ["letter", "note.trashinfo"]);
+    // A real one is emptied, and a link in it is only a link.
+    ["files", "info", "expunged"].iter().for_each(|n| fs::remove_file(can.join(n)).unwrap());
+    fs::create_dir(can.join("files")).unwrap();
+    symlink(&own, can.join("files/link")).unwrap();
+    remove::empty(&mut Run::new(&ctl), &crate::trash::of_drive(&d)).unwrap();
+    assert_eq!((all(&can), all(&own).len()), (vec!["files".to_string()], 2));
+}
 /// By hand: `SMOOTH_TEST_DRIVE` is a folder on a small drive that may get full.
 #[test]
 #[ignore]
