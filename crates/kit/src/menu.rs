@@ -1,0 +1,155 @@
+//! Menus. A menu is a list of rows, and a row that is chosen gives back the command it was made with.
+use crate::icon;
+use gtk::prelude::*;
+use gtk::{gdk, glib};
+use std::rc::Rc;
+
+pub enum Row<C> {
+    Item(Item<C>),
+    Line,
+    /// A word above a group.
+    Head(String),
+    /// Signs side by side, such as cut, copy and delete at the top.
+    Bar(Vec<Item<C>>),
+}
+pub struct Item<C> {
+    pub text: String,
+    /// An icon of `icons.txt`.
+    pub sign: Option<&'static str>,
+    /// In place of it: the icon of an app, or a picture.
+    pub picture: Option<gdk::Paintable>,
+    /// The keys that do the same, as they are written there: `Ctrl+C`.
+    pub keys: String,
+    pub enabled: bool,
+    pub checked: Option<bool>,
+    pub danger: bool,
+    pub sub: Vec<Row<C>>,
+    pub cmd: Option<C>,
+}
+impl<C> Item<C> {
+    pub fn new(text: impl Into<String>, cmd: C) -> Item<C> {
+        Item { text: text.into(), sign: None, picture: None, keys: String::new(), enabled: true, checked: None, danger: false, sub: vec![], cmd: Some(cmd) }
+    }
+    /// A row that opens more rows beside it.
+    pub fn more(text: impl Into<String>, sub: Vec<Row<C>>) -> Item<C> {
+        Item { text: text.into(), sign: None, picture: None, keys: String::new(), enabled: !sub.is_empty(), checked: None, danger: false, sub, cmd: None }
+    }
+    pub fn sign(mut self, name: &'static str) -> Self {
+        self.sign = Some(name);
+        self
+    }
+    pub fn picture(mut self, p: Option<gdk::Paintable>) -> Self {
+        self.picture = p;
+        self
+    }
+    pub fn keys(mut self, k: impl Into<String>) -> Self {
+        self.keys = k.into();
+        self
+    }
+    pub fn enabled(mut self, on: bool) -> Self {
+        self.enabled = on;
+        self
+    }
+    pub fn checked(mut self, on: bool) -> Self {
+        self.checked = Some(on);
+        self
+    }
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+}
+impl<C> From<Item<C>> for Row<C> {
+    fn from(i: Item<C>) -> Row<C> {
+        Row::Item(i)
+    }
+}
+
+/// Opens the menu with its corner at a point of `on`. It goes away by itself when a row is chosen, on Escape and on a click elsewhere.
+pub fn show<C: Clone + 'static>(on: &impl IsA<gtk::Widget>, x: f64, y: f64, rows: Vec<Row<C>>, pick: impl Fn(C) + 'static) -> gtk::Popover {
+    let pop = gtk::Popover::builder().has_arrow(false).halign(gtk::Align::Start).position(gtk::PositionType::Bottom).build();
+    pop.add_css_class("smooth");
+    pop.set_parent(on);
+    pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    let all = pop.downgrade();
+    let pick: Rc<dyn Fn(C)> = Rc::new(move |c| {
+        if let Some(p) = all.upgrade() {
+            p.popdown();
+        }
+        pick(c)
+    });
+    pop.set_child(Some(&fill(rows, &pick)));
+    // Not in the signal itself: the row that was chosen is still at work.
+    pop.connect_closed(|p| {
+        let p = p.clone();
+        glib::idle_add_local_once(move || p.unparent());
+    });
+    pop.popup();
+    pop
+}
+
+fn fill<C: Clone + 'static>(rows: Vec<Row<C>>, pick: &Rc<dyn Fn(C)>) -> gtk::Box {
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    for r in rows {
+        match r {
+            Row::Line => {
+                let l = gtk::Box::builder().margin_top(4).margin_bottom(4).margin_start(8).margin_end(8).build();
+                l.add_css_class("line");
+                list.append(&l);
+            }
+            Row::Head(t) => {
+                let l = gtk::Label::builder().label(&t).xalign(0.0).margin_start(10).margin_top(6).margin_bottom(2).build();
+                l.add_css_class("dim");
+                list.append(&l);
+            }
+            Row::Bar(items) => {
+                let b = gtk::Box::builder().homogeneous(true).build();
+                for i in items {
+                    let one = icon::button(i.sign.unwrap_or("circle"), &i.text);
+                    one.set_sensitive(i.enabled);
+                    let pick = pick.clone();
+                    one.connect_clicked(move |_| i.cmd.clone().into_iter().for_each(|c| pick(c)));
+                    b.append(&one);
+                }
+                list.append(&b);
+            }
+            Row::Item(i) => list.append(&row(i, pick)),
+        }
+    }
+    list
+}
+fn row<C: Clone + 'static>(i: Item<C>, pick: &Rc<dyn Fn(C)>) -> gtk::Button {
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let first: gtk::Widget = match (&i.picture, i.sign, i.checked) {
+        (Some(p), ..) => gtk::Image::builder().paintable(p).pixel_size(16).build().upcast(),
+        (_, _, Some(true)) => icon::label("checkmark", 16).upcast(),
+        (_, Some(s), _) => icon::label(s, 16).upcast(),
+        _ => gtk::Box::new(gtk::Orientation::Horizontal, 0).upcast(),
+    };
+    first.set_size_request(16, -1);
+    line.append(&first);
+    line.append(&gtk::Label::builder().label(&i.text).xalign(0.0).hexpand(true).build());
+    if !i.keys.is_empty() {
+        let k = gtk::Label::builder().label(&i.keys).margin_start(24).build();
+        k.add_css_class("dim");
+        line.append(&k);
+    }
+    let b = gtk::Button::builder().child(&line).sensitive(i.enabled).build();
+    b.add_css_class("row");
+    if i.danger {
+        b.add_css_class("danger");
+    }
+    if i.sub.is_empty() {
+        let pick = pick.clone();
+        b.connect_clicked(move |_| i.cmd.clone().into_iter().for_each(|c| pick(c)));
+    } else {
+        line.append(&icon::label("chevron_right", 12));
+        let side = gtk::Popover::builder().has_arrow(false).position(gtk::PositionType::Right).autohide(false).child(&fill(i.sub, pick)).build();
+        side.add_css_class("smooth");
+        side.set_parent(&b);
+        let open = side.clone();
+        b.connect_clicked(move |_| open.popup());
+        b.connect_destroy(move |_| side.unparent());
+    }
+    b
+}

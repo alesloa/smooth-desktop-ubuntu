@@ -70,7 +70,8 @@ pub fn load() {
     });
 }
 
-fn add(font: &[u8]) -> std::io::Result<()> {
+/// One more typeface that only this process can see.
+pub fn add(font: &[u8]) -> std::io::Result<()> {
     let mut file = unsafe {
         let fd = libc::memfd_create(c"smooth-font".as_ptr(), libc::MFD_CLOEXEC);
         if fd < 0 {

@@ -1,0 +1,13 @@
+[package]
+name = "smooth-fs"
+description = "What a file manager does, without its window: folders, drives, copying, undo, archives, search, thumbnails"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+smooth-kit.workspace = true
+serde.workspace = true
+libc.workspace = true

@@ -2,7 +2,7 @@
 //! them on its own; what is inside them is painted with cairo and pango only when it changes.
 pub mod comp;
 pub mod effect;
-mod fonts;
+pub mod fonts;
 pub mod gfx;
 pub mod glass;
 pub mod glyphs;

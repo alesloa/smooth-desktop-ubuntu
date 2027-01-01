@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.6.0"
 edition = "2021"
-rust-version = "1.90"
+rust-version = "1.92"
 license = "GPL-3.0-only"
 authors = ["Smooth contributors"]
 
@@ -16,6 +16,8 @@ smooth-motion = { path = "crates/motion" }
 smooth-bridge = { path = "crates/bridge" }
 smooth-compose = { path = "crates/compose" }
 smooth-platform = { path = "crates/platform" }
+smooth-kit = { path = "crates/kit" }
+smooth-fs = { path = "crates/fs" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 toml = "0.9"
@@ -29,6 +31,9 @@ cairo-rs = { version = "0.22", features = ["png"] }
 pango = { version = "0.22", features = ["v1_50"] }
 pangocairo = "0.22"
 libpulse-binding = "2.30"
+# The windows of the apps.
+gtk = { package = "gtk4", version = "0.11", features = ["v4_18"] }
+async-channel = "2"
 # Dragging into and out of other programs needs a Wayland window of our own.
 wayland-client = "0.31"
 smithay-client-toolkit = { version = "0.21", default-features = false }

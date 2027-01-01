@@ -1,0 +1,20 @@
+[package]
+name = "smooth-tasks"
+description = "The task manager of Smooth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+name = "tasks"
+
+[[bin]]
+name = "smooth-tasks"
+path = "src/main.rs"
+
+[dependencies]
+smooth-kit.workspace = true
+serde.workspace = true
+libc.workspace = true

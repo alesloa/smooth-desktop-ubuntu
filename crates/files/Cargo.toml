@@ -1,0 +1,20 @@
+[package]
+name = "smooth-files"
+description = "The file manager of Smooth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+name = "files"
+
+[[bin]]
+name = "smooth-files"
+path = "src/main.rs"
+
+[dependencies]
+smooth-kit.workspace = true
+smooth-fs.workspace = true
+serde.workspace = true

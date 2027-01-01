@@ -1,0 +1,242 @@
+# The signs of the apps: name in Fluent UI System Icons, then the numbers Segoe Fluent Icons has for the same thing.
+# `dev/icons.py` makes fonts/app-icons.ttf and src/icons.rs from this list.
+add E710
+alert EA8F
+apps E71D
+archive
+arrow_clockwise E72C
+arrow_counterclockwise E777
+arrow_down E74B
+arrow_download E896
+arrow_exit
+arrow_export
+arrow_import E8B5
+arrow_left E72B
+arrow_maximize E740
+arrow_minimize E73F
+arrow_move
+arrow_redo E7A6
+arrow_reset
+arrow_right E72A
+arrow_sort E8CB
+arrow_sort_down
+arrow_sort_up
+arrow_swap E8AB
+arrow_sync E895
+arrow_undo E7A7
+arrow_up E74A
+arrow_upload E898
+battery_10 E83F
+bluetooth E702
+board
+book
+bookmark
+box
+braces E943
+brain_circuit
+branch
+brightness_high E706
+calculator E8EF
+calendar_ltr E787
+camera E722
+chart_multiple E9D2
+checkbox_checked E73A
+checkbox_unchecked E739
+checkmark E73E
+checkmark_circle E930
+chevron_double_right
+chevron_down E70D
+chevron_left E76B
+chevron_right E76C
+chevron_up E70E
+circle EA3A
+clipboard F0E3
+clipboard_paste E77F
+clock E823
+cloud E753
+code
+color E790
+column_triple
+copy E8C8
+cube
+cursor_hover
+cut E8C6
+data_area E9D9
+data_histogram
+database
+delete E74D
+delete_dismiss
+desktop E7F4
+desktop_pulse
+desktop_tower E977
+developer_board E950
+dismiss E711 E8BB
+dismiss_circle
+document E8A5 E7C3
+document_add E8F4
+document_copy
+document_data
+document_image
+document_multiple
+document_pdf EA90
+document_search
+document_text
+drive_train
+edit E70F
+error_circle E783
+eye E890 E7B3
+eye_off ED1A
+eyedropper EF3C
+fast_forward
+filter E71C
+flash E945
+flash_off
+folder E8B7
+folder_add E8F4
+folder_arrow_up
+folder_open E838
+folder_open_vertical
+folder_zip F012
+font_increase
+full_screen_maximize
+games
+gauge
+globe E774
+globe_search
+grid E80A
+grid_dots
+group_list
+hard_drive EDA2
+headphones E7F6
+heart
+heart_pulse
+history E81C
+history_dismiss
+home E80F
+image E91B
+image_multiple E8B9
+info E946
+key E8D7
+keyboard E765
+laptop E7F8
+layer
+layout_column_two
+leaf_one
+leaf_two EC0A
+library E8F1
+link E71B
+list
+lock_closed E72E
+lock_open
+mail E715
+maximize E922
+mic E720
+more_horizontal E712
+more_vertical
+movies_and_tv
+multiselect_ltr E762
+music_note_2 E8D6
+navigation E700
+network_check
+next E893
+number_symbol
+open E8A7
+open_folder
+options E9E9
+panel_left
+panel_right
+pause E769
+pause_circle
+people E716
+people_team
+person E77B
+phone E8EA
+picture_in_picture
+pin E718
+pin_off E77A
+play E768
+play_circle
+plug_connected
+plug_disconnected
+power E7E8
+previous E892
+print E749
+prohibited
+pulse_square
+question_circle E897
+radio_button
+ram EEA0
+rectangle_landscape
+rename E8AC
+reorder
+rocket
+rotate_left
+rotate_right E7AD
+ruler
+save E74E
+scales
+screenshot
+search E721
+select_all_on E8B3
+send E724
+server E968
+server_multiple
+settings E713
+settings_cog_multiple E912
+share E72D
+shield EA18
+shield_checkmark
+shield_error
+shield_person E7EF
+shopping_bag E719
+sign_out F3B1
+sleep
+slide_size
+speaker_0 E992
+speaker_1 E993
+speaker_2 E995 E767
+speaker_mute E74F
+speaker_off
+split_horizontal
+split_vertical
+square_multiple E923
+star E734
+star_off
+stop E71A
+storage
+subtract E921 E738
+tab_add
+tab_desktop
+table
+tag E8EC
+target_arrow F272
+task_list_ltr E9D5
+temperature
+text_bullet_list E8FD
+text_font E8D2
+text_grammar_settings
+text_sort_ascending
+text_sort_descending
+timer E916
+toolbox E90F
+top_speed EC4A
+triangle_down
+triangle_right
+tv
+usb_stick E88E
+video E714
+video_clip E8B2
+virtual_network
+wallpaper
+warning E7BA
+weather_moon E708
+wifi_1 E701
+window E737
+window_apps
+window_console E756
+window_multiple
+window_new E78B
+wrench
+wrench_screwdriver
+zoom_in E8A3
+zoom_out E71F
