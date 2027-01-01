@@ -478,6 +478,24 @@ fn bombs() {
     assert!(why.contains("TB") || why.contains("PB") || why.contains("EB"), "{why}");
 }
 
+/// With the right to be run, a double click would start whatever it says.
+#[test]
+fn a_shortcut_comes_out_as_a_text() {
+    let d = Dir::new("shortcut");
+    for n in ["s/photo.desktop", "s/Photo.DESKTOP", "s/tool.sh"] {
+        fs::set_permissions(put(&d.join(n), "[Desktop Entry]\nType=Application\nName=Photo\nExec=true\n"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for (i, end) in ["tar", "zip", "7z"].into_iter().enumerate() {
+        let a = d.join(format!("a.{end}"));
+        if into(&[&d.join("s")], &a, None).is_err() {
+            continue;
+        }
+        let to = d.join(format!("out{i}"));
+        out(&a, &to).unwrap();
+        let may = |n: &str| to.join(n).metadata().unwrap().permissions().mode() & 0o111 != 0;
+        assert_eq!([may("s/photo.desktop"), may("s/Photo.DESKTOP"), may("s/tool.sh")], [false, false, true], "{end}");
+    }
+}
 /// As jobs: questions, folders that are there already, and back again.
 #[test]
 fn as_jobs() {
