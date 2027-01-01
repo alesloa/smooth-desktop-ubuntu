@@ -258,9 +258,9 @@ fn loaded() -> bool {
 }
 
 /// Ask the running copy to leave, and wait until it has.
-fn stop() -> Done {
+pub fn stop() -> Done {
     match call(Call::Quit) {
-        Some(pid) if !guard::ended(pid, Duration::from_secs(6)) => Err(wrong(tr("Smooth is still running"))),
+        Some(pid) if !guard::ended(pid, Duration::from_secs(10)) => Err(wrong(tr("Smooth is still running"))),
         _ => Ok(()),
     }
 }

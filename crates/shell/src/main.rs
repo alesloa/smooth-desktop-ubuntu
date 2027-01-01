@@ -32,7 +32,7 @@ const HELP: &str = "smooth [option]
   (nothing)     start, or open the settings of the running copy
   --try         start beside Ubuntu's own bar and dock: nothing is hidden, no keys are taken
   --quit        end the running copy
-  --restore     bring Ubuntu's own bar and dock back, and the app that opened folders
+  --restore     end it even if it hangs, and bring Ubuntu's own bar and dock back, and the app that opened folders
   --install     copy Smooth, its file manager and its task manager to your programs, with menu entries and the GNOME extension
   --uninstall   remove all of that
   --version";
@@ -65,15 +65,15 @@ fn main() {
         "--watch" => guard::watch(arg(1).parse().unwrap_or(0)),
         "--handover" => update::hand_over(arg(1).parse().unwrap_or(0), arg(2), &args[3.min(args.len())..]),
         "--restore" => {
+            // GNOME's own bars come back when the copy that has hidden them is gone, and not before.
+            let gone = win::call(win::Call::Quit).is_none_or(|pid| guard::dismiss(pid, Duration::from_secs(5)));
             instead::give_back();
-            taskbar::restore();
-        }
-        "--quit" => {
-            // Come back only when it is gone, so that whatever follows can start a new one.
-            if let Some(pid) = win::call(win::Call::Quit) {
-                guard::ended(pid, Duration::from_secs(10));
+            if !gone {
+                end(install::stop());
             }
         }
+        // Comes back only when it is gone, so that whatever follows can start a new one.
+        "--quit" => end(install::stop()),
         "--install" => end(install::install()),
         "--uninstall" => end(install::uninstall()),
         "--claude-statusline" => install::claude_line(),

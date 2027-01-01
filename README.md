@@ -103,7 +103,7 @@ Then **log out and in once**. GNOME looks for new extensions only when you log i
 smooth                  start it, or open its settings if it is running
 smooth --try            beside the dock and the top bar, no keys taken
 smooth --quit           end it
-smooth --restore        bring the dock, the top bar and your file manager back, whatever happened
+smooth --restore        end it even if it hangs, and bring the dock, the top bar and your file manager back
 smooth --uninstall      remove it, with everything it added elsewhere
 smooth-files [FOLDER]   the explorer alone; --select FILE shows that file, --new-window takes no open one
 smooth-tasks            the task manager alone
