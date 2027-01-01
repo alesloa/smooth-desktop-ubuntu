@@ -39,6 +39,8 @@ pub struct Undo {
     /// Services of the user, and those of the system.
     pub user: Vec<Item>,
     pub system: Vec<Item>,
+    /// Programs that were still open when nobody waited any longer. They were asked, and may have closed since.
+    pub late: Vec<Item>,
 }
 impl Undo {
     pub fn id(&self) -> Option<Id> {
@@ -54,13 +56,17 @@ impl Undo {
 pub struct Book(pub &'static str);
 pub const BOOK: Book = Book("tasks-profile.toml");
 impl Book {
+    /// Whether there is one, readable or not.
+    pub fn there(self) -> bool {
+        store::dir().join(self.0).exists()
+    }
     /// `None`: no profile is on.
     pub fn read(self) -> Option<Undo> {
         Some(store::load::<Undo>(self.0)).filter(|u| u.id().is_some())
     }
     /// A profile with nothing to bring back is off.
     fn write(self, u: &Undo) -> Result<()> {
-        if u.all().next().is_some() {
+        if u.all().chain(&u.late).next().is_some() {
             return Ok(store::try_save(self.0, u)?);
         }
         match std::fs::remove_file(store::dir().join(self.0)) {
@@ -98,10 +104,11 @@ pub fn on(book: Book, id: Id, apps: &[App], stop: &[(Item, Service)], patience: 
         ));
     }
     let of = |user: bool| stop.iter().filter(|s| s.1.user == user).map(|s| s.0.clone()).collect();
-    let mut undo = Undo { profile: id.key().into(), apps: apps.iter().map(|a| a.item.clone()).collect(), user: of(true), system: of(false) };
+    let mut undo = Undo { profile: id.key().into(), apps: apps.iter().map(|a| a.item.clone()).collect(), user: of(true), system: of(false), late: vec![] };
     // First the way back. If it cannot be written, or we end in the middle, nothing has gone without a trace.
     book.write(&undo)?;
     let mut stayed = close(apps, patience);
+    undo.late.clone_from(&stayed);
     let (mut services, mut refused) = (0, false);
     for (item, s) in stop {
         // Whoever gave no password once is not asked again for the next one.
@@ -187,6 +194,7 @@ pub fn off(book: Book, mut app: impl FnMut(&str) -> Came, mut service: impl FnMu
     // Those of the system last: they can wait for a password.
     again(&mut undo.user, &mut services, &mut |id| service(id, true));
     again(&mut undo.apps, &mut apps, &mut app);
+    again(&mut undo.late, &mut apps, &mut app);
     again(&mut undo.system, &mut services, &mut |id| service(id, false));
     (back.apps, back.services) = (apps, services);
     book.write(&undo)?;
@@ -286,15 +294,19 @@ mod tests {
         Book("profile-boxed.toml").write(&Undo::default()).unwrap();
     }
     #[test]
-    fn a_program_that_will_not_close_stays_open_and_is_not_started_again() {
+    fn a_program_that_will_not_close_stays_open_and_comes_back_if_it_closes_later() {
         crate::store::own_home();
         let book = Book("profile-stays.toml");
         let a = program("sdu-stubborn", "trap '' TERM; while :; do sleep 0.1; done");
         let done = on(book, Id::Work, std::slice::from_ref(&a), &[], SHORT).unwrap();
         assert_eq!(done, Done { stayed: vec!["SDU-STUBBORN".into()], ..Default::default() });
         assert!(process::parent(a.procs[0].0, a.procs[0].1).is_some(), "it was not ended by force");
-        assert_eq!(book.read(), None, "nothing has closed: the profile is off");
+        let u = book.read().expect("it was asked, and can close at any time");
+        assert_eq!((u.all().count(), u.late.as_slice()), (0, &[item("sdu-stubborn")][..]));
         process::signal(a.procs[0].0, a.procs[0].1, Signal::Kill, false).unwrap();
+        // Whoever brings things back sees whether it runs, so nothing is started twice.
+        let back = off(book, |id| if id == "sdu-stubborn" { Came::Started } else { Came::Gone }, |_, _| Came::Gone).unwrap();
+        assert_eq!((back.apps, back.gone.len(), book.read()), (1, 0, None));
     }
     #[test]
     fn nothing_closes_when_the_way_back_cannot_be_written() {
@@ -310,7 +322,7 @@ mod tests {
     fn what_did_not_come_back_is_kept_for_the_next_try() {
         crate::store::own_home();
         let book = Book("profile-back.toml");
-        let undo = Undo { profile: "game".into(), apps: ["a", "b", "c", "d"].map(item).into(), user: vec![item("u")], system: vec![item("s")] };
+        let undo = Undo { profile: "game".into(), apps: ["a", "b", "c", "d"].map(item).into(), user: vec![item("u")], system: vec![item("s")], late: vec![] };
         // As after a crash: the file is all there is.
         book.write(&undo).unwrap();
         let mut asked = vec![];

@@ -218,7 +218,8 @@ impl Profiles {
             let on = now.as_ref().filter(|u| u.id() == Some(r.id));
             r.switch.set_active(on.is_some());
             r.switch.set_sensitive(true);
-            r.words.say(title(r.id), &on.map_or_else(|| about(r.id).into(), took));
+            // Nothing has closed yet if all of them take their time.
+            r.words.say(title(r.id), &on.filter(|u| u.all().next().is_some()).map_or_else(|| about(r.id).into(), took));
         }
         self.quiet.set(false);
     }
