@@ -18,11 +18,11 @@ jobs:
   check:
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get update && xargs -a dev/packages sudo apt-get install --yes
       # One version by its number: every new one has new complaints, and here each of them is an error.
       - run: rustup toolchain install 1.95.0 --no-self-update --profile minimal --component rustfmt,clippy && rustup default 1.95.0
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -38,13 +38,13 @@ jobs:
   release:
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get update && xargs -a dev/packages sudo apt-get install --yes
       - run: rustup toolchain install 1.95.0 --no-self-update --profile minimal && rustup default 1.95.0
       - run: cargo build --release --locked -p smooth-shell -p smooth-files -p smooth-tasks
       - run: target/release/smooth --version
       - run: mkdir out && for p in smooth smooth-files smooth-tasks; do mv target/release/$p out/$p-x86_64-linux; done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: smooth-x86_64-linux
           path: out

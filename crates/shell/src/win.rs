@@ -46,6 +46,8 @@ pub enum Ev {
     Key(u16),
     Char(char),
     Ime(Ime),
+    /// The text for a field, from a program that took its time to hand it over.
+    Pasted(crate::state::Field, String),
     Active(isize, bool),
     Clipboard,
     /// `true` when it is the wallpaper.

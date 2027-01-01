@@ -129,13 +129,16 @@ sudo apt install gstreamer1.0-plugins-good ffmpegthumbnailer poppler-utils 7zip 
 They are for films and music in the quick look, thumbnails of films and PDF files, more kinds of archives, and photos from iPhones.
 For most RAR files you also need `7zip-rar`.
 
+Programs that make thumbnails and open archives see only the file they work on, and no network. `bubblewrap` does that, which Ubuntu has already.
+
 ## Quit, and it is gone
 
 - The dock and the top bar are only moved out of sight. They come back when Smooth quits, crashes or is killed, and the keys go back to GNOME.
 - What opened folders before is written down **before** Smooth takes over, and gets its place back afterwards. If you have chosen another app
   meanwhile, your choice stays.
 - A second, tiny process waits for the first, and tidies up if that one is killed.
-- No system file is touched. Smooth asks for your password only for things that need an administrator, such as a file that belongs to the system.
+- No system file is touched. Smooth asks for your password only for things that need an administrator, such as a file that belongs to the system. What runs then
+  is the program in your home folder, so only give the password when you have just asked for such a thing.
 
 If all else fails: `gnome-extensions disable smooth@alesloa.github.io`.
 

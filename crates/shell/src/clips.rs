@@ -60,6 +60,14 @@ const SNIPPING: &str = "org.gnome.Shell.Screenshot";
 /// How many large pictures stay in memory while the list is open.
 const LARGE: usize = 12;
 
+/// Those that are still there. The folder of a network that is gone never answers, and the bar cannot wait for it: then all of them count.
+fn still(all: &[String], there: fn(&str) -> bool) -> Vec<String> {
+    let (tell, told) = std::sync::mpsc::channel();
+    let ask = all.to_vec();
+    std::thread::spawn(move || tell.send(ask.into_iter().filter(|f| there(f)).collect()));
+    told.recv_timeout(Duration::from_millis(250)).unwrap_or_else(|_| all.to_vec())
+}
+
 impl App {
     /// Something was copied somewhere.
     pub fn copied(&mut self, c: Copied) {
@@ -233,7 +241,7 @@ impl App {
         }
         let clip = match k {
             StashKind::Text(t) | StashKind::Code { code: t, .. } => Some(clipboard::Clip::Text(t.clone())),
-            StashKind::Files(f) => Some(f.iter().filter(|f| std::path::Path::new(f).exists()).cloned().collect::<Vec<_>>()).filter(|f| !f.is_empty()).map(clipboard::Clip::Files),
+            StashKind::Files(f) => Some(still(f, |f| std::path::Path::new(f).exists())).filter(|f| !f.is_empty()).map(clipboard::Clip::Files),
             StashKind::Image(p) => std::fs::read(p).ok().map(clipboard::Clip::Png),
         };
         match clip {
@@ -511,5 +519,23 @@ impl App {
             }
         }
         self.aside();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_that_are_gone_are_left_out_and_a_silent_folder_holds_nobody() {
+        let all = ["/a".to_string(), "/b".to_string()];
+        assert_eq!(still(&all, |f| f == "/b"), ["/b"]);
+        let t = Instant::now();
+        let silent = |_: &str| {
+            std::thread::sleep(Duration::from_secs(20));
+            false
+        };
+        assert_eq!(still(&all, silent), all);
+        assert!(t.elapsed() < Duration::from_secs(5));
     }
 }

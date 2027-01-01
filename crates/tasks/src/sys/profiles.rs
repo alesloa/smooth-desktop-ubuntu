@@ -273,7 +273,8 @@ mod tests {
     }
     #[test]
     fn nothing_closes_when_the_way_back_cannot_be_written() {
-        let dir = crate::store::own_home().join("apps/profile-blocked.toml/in-the-way");
+        // In the way of the file that is written first. One in the way of the book itself would be put aside.
+        let dir = crate::store::own_home().join("apps/profile-blocked.tmp");
         std::fs::create_dir_all(&dir).unwrap();
         let a = program("sdu-safe", "exec sleep 300");
         assert!(on(Book("profile-blocked.toml"), Id::Game, std::slice::from_ref(&a), &[], SHORT).is_err());

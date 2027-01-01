@@ -126,7 +126,7 @@ pub fn from_bytes(bytes: &[u8], max: u32) -> Option<(Pic, u32, u32)> {
 /// Most decoders take the whole file into memory, and no picture is as big as this.
 const MOST_BYTES: u64 = 1 << 30;
 pub fn file(path: &Path) -> Option<BufReader<File>> {
-    let f = File::open(path).ok()?;
+    let f = crate::ops::sys::open_file(path).ok()?;
     (f.metadata().ok()?.len() <= MOST_BYTES).then(|| BufReader::new(f))
 }
 /// What is in it counts, not its ending. Only TGA has nothing to know it by.

@@ -322,7 +322,7 @@ pub(crate) fn new_file(to: &Path, template: Option<&Path>) -> Result<(), Fail> {
         std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
         return Ok(());
     };
-    let from = std::fs::File::open(from)?;
+    let from = sys::open_file(from)?;
     let temp = sys::Temp(sys::temp(to.parent().unwrap_or(to)));
     let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp.0)?;
     sys::copy(&from, &f, &from.metadata()?, false, &mut |_| Ok(()))?;

@@ -164,9 +164,9 @@ fn music(path: &Path, l: &mut List) {
 }
 
 fn video(path: &Path, l: &mut List, stop: &Cancel) {
-    let v = if outside::there("ffprobe") {
+    let v = if outside::able("ffprobe") {
         ffprobe(path, stop)
-    } else if outside::there("gst-discoverer-1.0") {
+    } else if outside::able("gst-discoverer-1.0") {
         discoverer(path, stop)
     } else {
         None
@@ -196,7 +196,7 @@ fn ffprobe(path: &Path, stop: &Cancel) -> Option<Video> {
     let fields = "format=duration,bit_rate:stream=codec_type,codec_name,width,height,avg_frame_rate:stream_side_data=rotation:stream_disposition=attached_pic";
     let args = ["-v", "error", "-of", "flat", "-show_entries", fields].map(OsStr::new);
     let args: Vec<&OsStr> = args.into_iter().chain([OsStr::new("-i"), path.as_os_str()]).collect();
-    Some(flat(&String::from_utf8_lossy(&outside::output("ffprobe", &args, 1 << 20, stop)?)))
+    Some(flat(&String::from_utf8_lossy(&outside::about(path, "ffprobe", &args, 1 << 20, stop)?)))
 }
 /// Lines such as `streams.stream.0.codec_name="h264"`.
 fn flat(text: &str) -> Video {
@@ -245,7 +245,7 @@ fn codec(name: &str) -> String {
 }
 fn discoverer(path: &Path, stop: &Cancel) -> Option<Video> {
     // Its words are not translated, but their order is the same in all languages.
-    let out = outside::output("gst-discoverer-1.0", &[path.as_os_str()], 1 << 20, stop)?;
+    let out = outside::about(path, "gst-discoverer-1.0", &[path.as_os_str()], 1 << 20, stop)?;
     Some(discovered(&String::from_utf8_lossy(&out)))
 }
 fn discovered(text: &str) -> Video {
@@ -266,7 +266,7 @@ fn discovered(text: &str) -> Video {
 }
 
 fn pdf(path: &Path, l: &mut List, stop: &Cancel) {
-    let Some(out) = outside::output("pdfinfo", &[path.as_os_str()], 1 << 20, stop) else { return };
+    let Some(out) = outside::about(path, "pdfinfo", &[path.as_os_str()], 1 << 20, stop) else { return };
     let out = String::from_utf8_lossy(&out);
     let get = |k: &str| out.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(':')).unwrap_or_default().trim().to_string();
     l.title(get("Title"));
@@ -282,7 +282,7 @@ fn pdf(path: &Path, l: &mut List, stop: &Cancel) {
     }
 }
 fn font(path: &Path, l: &mut List, stop: &Cancel) {
-    let Some(out) = outside::output("fc-query", &["-f", "%{family[0]}\t%{style[0]}\n"].map(OsStr::new).into_iter().chain([path.as_os_str()]).collect::<Vec<_>>(), 1 << 20, stop) else { return };
+    let Some(out) = outside::about(path, "fc-query", &["-f", "%{family[0]}\t%{style[0]}\n"].map(OsStr::new).into_iter().chain([path.as_os_str()]).collect::<Vec<_>>(), 1 << 20, stop) else { return };
     let out = String::from_utf8_lossy(&out).into_owned();
     let all: Vec<(&str, &str)> = out.lines().filter_map(|l| l.split_once('\t')).collect();
     let Some(first) = all.first() else { return };

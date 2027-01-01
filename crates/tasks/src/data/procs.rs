@@ -412,7 +412,21 @@ fn pids() -> Vec<u32> {
 /// When the computer started, in seconds since 1970. The clock can be set while it runs, so it is asked for once.
 fn boot() -> i64 {
     static AT: OnceLock<i64> = OnceLock::new();
-    *AT.get_or_init(|| super::file::text("/proc/stat").and_then(|t| t.lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok())).unwrap_or(0))
+    *AT.get_or_init(btime)
+}
+fn btime() -> i64 {
+    let at = super::file::text("/proc/stat").and_then(|t| t.lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse::<i64>().ok())).unwrap_or(0);
+    #[cfg(test)]
+    let at = at + SET.load(std::sync::atomic::Ordering::Relaxed);
+    at
+}
+/// For tests: the clock of the computer is set by so many seconds.
+#[cfg(test)]
+static SET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+#[cfg(test)]
+pub(crate) fn set_clock(secs: i64) {
+    boot();
+    SET.store(secs, std::sync::atomic::Ordering::Relaxed);
 }
 /// `started` of the process that has this number now: what has to be the same before a process is ended.
 pub fn started(pid: u32) -> Option<i64> {

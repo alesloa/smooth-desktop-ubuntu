@@ -86,7 +86,11 @@ impl Pop {
         let glide = self.glide.borrow().clone();
         match glide {
             Some(g) if self.pop.is_mapped() && g.value() > 0.0 => g.to(0.0, 105),
-            _ => self.gone(),
+            _ => {
+                // GTK may be at work on it: when the system closes it, this is called from there.
+                let me = self.clone();
+                glib::idle_add_local_once(move || me.gone());
+            }
         }
     }
     /// Puts its middle there, in the coordinates of the window, and pushes it back where the screen ends. GTK would rather make

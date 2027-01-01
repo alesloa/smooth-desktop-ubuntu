@@ -35,11 +35,37 @@ pub fn run(id: &str, open: impl Fn(&gtk::Application, Vec<String>, std::path::Pa
     let app = gtk::Application::builder().application_id(id).flags(flags).build();
     app.connect_startup(|_| start());
     app.connect_command_line(move |app, line| {
-        let args = line.arguments().into_iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-        open(app, args, line.cwd().unwrap_or_default());
+        let cwd = line.cwd().unwrap_or_default();
+        let args = line.arguments().into_iter().skip(1).map(|a| word(a, &cwd)).collect();
+        open(app, args, cwd);
         glib::ExitCode::SUCCESS
     });
     app.run()
+}
+
+/// An argument as text. The name of a file can be one that is no text, and then it comes as an address.
+fn word(a: std::ffi::OsString, cwd: &std::path::Path) -> String {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let a = match a.into_string() {
+        Ok(s) => return s,
+        Err(a) => a.into_vec(),
+    };
+    // `--select=FILE`
+    let from = a.iter().position(|b| *b == b'=').filter(|_| a.starts_with(b"--")).map_or(0, |n| n + 1);
+    let (option, file) = a.split_at(from);
+    let file = std::ffi::OsStr::from_bytes(file);
+    let address = glib::filename_to_uri(cwd.join(file), None).map_or_else(|_| file.to_string_lossy().into_owned(), Into::into);
+    String::from_utf8_lossy(option).into_owned() + &address
+}
+#[cfg(test)]
+#[test]
+fn names_that_are_no_text_are_not_lost() {
+    use std::os::unix::ffi::OsStringExt;
+    let word = |a: &[u8]| word(std::ffi::OsString::from_vec(a.into()), std::path::Path::new("/home/user"));
+    assert_eq!(word("--select=/a/я".as_bytes()), "--select=/a/я");
+    assert_eq!(word(b"a b\xff.txt"), "file:///home/user/a%20b%FF.txt");
+    assert_eq!(word(b"/x=\xff"), "file:///x=%FF");
+    assert_eq!(word(b"--select=/x\xff"), "--select=file:///x%FF");
 }
 
 /// The typefaces and the looks. `run` does it; examples and tests that open a window without `run` call it after `gtk::init`.

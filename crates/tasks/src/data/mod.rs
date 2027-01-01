@@ -13,6 +13,8 @@ mod procs;
 mod sockets;
 mod titles;
 
+#[cfg(test)]
+pub(crate) use procs::set_clock;
 pub use procs::started;
 
 use smooth_kit::async_channel::{Receiver, Sender};
@@ -315,6 +317,7 @@ struct Sources {
     last: Instant,
     /// When the slow things were asked last.
     slow: Option<Instant>,
+    counted: Option<Instant>,
     buf: Vec<u8>,
     procs: procs::Reader,
     cpu: cpu::Reader,
@@ -333,6 +336,7 @@ impl Sources {
             number: 0,
             last: Instant::now(),
             slow: None,
+            counted: None,
             buf: vec![],
             procs: procs::Reader::new(cpu.threads()),
             cpu,
@@ -364,11 +368,16 @@ impl Sources {
         s.mem = self.mem.read(&mut self.buf, first);
         s.disks = self.disks.read(&mut self.buf, secs, resting);
         s.nics = self.nets.read(&mut self.buf, secs, resting);
+        // The kernel goes through a big table for this, however few connections there are. Also while nobody looks: the
+        // history adds up who has moved what.
+        let count = self.counted.is_none_or(|t| now - t >= Duration::from_secs(3));
+        if count {
+            self.counted = Some(now);
+        }
+        let traffic = if count { self.sockets.read(&mut self.buf) } else { None };
+        self.opens.look(&s.procs, traffic.as_ref());
+        self.opens.share(&mut s.procs, traffic.as_ref());
         if !resting {
-            // The kernel goes through a big table for this, however few connections there are.
-            let traffic = if slow { self.sockets.read(&mut self.buf) } else { None };
-            self.opens.look(&s.procs, traffic.as_ref());
-            self.opens.share(&mut s.procs, traffic.as_ref());
             let mut work = self.opens.cards(&mut self.buf, secs);
             s.gpus = self.gpus.read(&mut work, secs, slow, s.mem.total);
             for p in &mut s.procs {
@@ -413,5 +422,16 @@ mod tests {
         while m.snapshots.try_recv().is_ok() {}
         std::thread::sleep(Duration::from_millis(300));
         assert!(m.snapshots.is_empty(), "nobody looks");
+    }
+    #[test]
+    fn the_network_is_counted_while_nobody_looks() {
+        let m = Meter::start(0);
+        (0..2).for_each(|_| _ = next(&m));
+        m.set_resting(true);
+        let own = (0..5).any(|_| {
+            m.now();
+            next(&m).procs.iter().any(|p| p.pid == std::process::id() && p.net.is_some())
+        });
+        assert!(own, "the history has nothing to add up");
     }
 }

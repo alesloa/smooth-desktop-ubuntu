@@ -185,8 +185,10 @@ pub fn new(host: Rc<dyn Host>) -> Rc<dyn Body> {
                 }
                 let host = host.clone();
                 task::spawn(async move {
-                    if let Ok(Err(e)) = task::background(move || startup::set_own(on)).await {
-                        host.toast(&e.text);
+                    match task::background(move || startup::set_own(on)).await {
+                        Ok(Err(e)) => host.toast(&e.text),
+                        Ok(Ok(())) => store::change(|s| starts_with_session(s, on)),
+                        Err(_) => {}
                     }
                 });
             },
@@ -301,9 +303,23 @@ impl Page {
     }
 }
 
+/// It goes straight to the tray then. Without the icon it would end as soon as it has started.
+fn starts_with_session(s: &mut Settings, on: bool) {
+    s.tray |= on;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_starts_with_the_session_has_its_icon() {
+        for (was, on, tray) in [(false, true, true), (true, true, true), (true, false, true), (false, false, false)] {
+            let mut s = Settings { tray: was, ..Default::default() };
+            starts_with_session(&mut s, on);
+            assert_eq!(s.tray, tray, "{was} {on}");
+        }
+    }
 
     #[test]
     fn each_switch_turns_its_own_setting() {

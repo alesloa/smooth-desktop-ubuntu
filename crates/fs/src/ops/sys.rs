@@ -91,6 +91,14 @@ fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
 pub(crate) fn open(path: &Path) -> io::Result<File> {
     std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(path)
 }
+/// To read what has to be a file. Whoever opens a pipe the usual way waits until somebody writes into it.
+pub(crate) fn open_file(path: &Path) -> io::Result<File> {
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    match f.metadata()? {
+        m if m.is_file() => Ok(f),
+        m => Err(Error::from_raw_os_error(if m.is_dir() { libc::EISDIR } else { libc::EINVAL })),
+    }
+}
 /// A new file that nobody else can read until it has its rights.
 pub(crate) fn create(path: &Path) -> io::Result<File> {
     std::fs::OpenOptions::new().write(true).read(true).create_new(true).mode(0o600).open(path)

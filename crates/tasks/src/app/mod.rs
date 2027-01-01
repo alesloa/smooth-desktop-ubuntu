@@ -276,10 +276,11 @@ impl App {
             self.table.grab_focus();
         }
     }
-    /// Without the icon there is nothing to start for: it ends at once. With it, the bar has a while to show it.
+    /// Somebody who wants no icon gets the window, or it would be there and nobody could tell. With the icon, the bar has a
+    /// while to show it.
     fn start_hidden(&self) {
         if self.tray.borrow().is_none() {
-            return self.leave();
+            return self.show();
         }
         self.measure();
         self.rest();

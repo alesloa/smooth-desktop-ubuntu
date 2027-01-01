@@ -177,7 +177,7 @@ fn may_write(p: &Path) -> bool {
 /// A program or a script, not a picture from a drive where every file may be run.
 fn runs(p: &Path) -> bool {
     let mut head = [0; 4];
-    std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok() && (head == *b"\x7fELF" || head.starts_with(b"#!"))
+    p.is_file() && std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok() && (head == *b"\x7fELF" || head.starts_with(b"#!"))
 }
 fn named(p: &Path) -> String {
     p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
