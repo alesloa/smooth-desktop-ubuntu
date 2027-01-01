@@ -76,6 +76,8 @@ pub struct Proc {
     pub app_name: Option<String>,
     /// Menus show that app: a program with windows, no helper.
     pub shown: bool,
+    /// Another app has opened it: it runs in the unit of that one.
+    pub guest: bool,
     /// An icon name of the theme, or a path.
     pub icon: Option<String>,
     /// A title of one of its windows, if it has any.
