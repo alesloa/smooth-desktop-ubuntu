@@ -14,12 +14,13 @@ pub fn load<T: DeserializeOwned + Default>(name: &str) -> T {
     std::fs::read_to_string(dir().join(name)).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
 }
 pub fn save<T: Serialize>(name: &str, value: &T) {
-    let text = match toml::to_string_pretty(value) {
-        Ok(t) => t,
-        Err(e) => return eprintln!("cannot keep {name}: {e}"),
-    };
-    let _ = std::fs::create_dir_all(dir());
-    if let Err(e) = smooth_core::store::write_atomic(&dir().join(name), text.as_bytes()) {
+    if let Err(e) = try_save(name, value) {
         eprintln!("cannot keep {name}: {e}");
     }
+}
+/// For what must not go on when it cannot be kept.
+pub fn try_save<T: Serialize>(name: &str, value: &T) -> std::io::Result<()> {
+    let text = toml::to_string_pretty(value).map_err(std::io::Error::other)?;
+    let _ = std::fs::create_dir_all(dir());
+    smooth_core::store::write_atomic(&dir().join(name), text.as_bytes())
 }

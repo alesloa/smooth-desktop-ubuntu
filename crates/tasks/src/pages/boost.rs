@@ -1,8 +1,9 @@
-//! The page Boost: power profiles, what slows the computer down, programs that can be closed, files kept in memory, and how
-//! long the last start took. All of it can be taken back.
+//! The page Boost: power profiles, the profiles Game and Work, what slows the computer down, programs that can be closed,
+//! files kept in memory, and how long the last start took. All of it can be taken back.
 use super::cards::{self, Group, Words};
 use super::hints::{self, Closable, Grade, Hint};
 use super::paint::{fill, rect, Paint};
+use super::profiles::{Lists, Profiles};
 use super::Body;
 use crate::app::Host;
 use crate::data::Snapshot;
@@ -83,11 +84,16 @@ fn steps(closed: &mut Vec<Closed>, runs: Vec<Closable>, number: u64) -> (Vec<(Cl
     let all = runs.into_iter().map(|r| (closed.iter().any(|c| c.app.app == r.app), r)).map(|(c, r)| (r, if c { Step::Closing } else { Step::Runs }));
     (all.chain(gone).collect(), stayed)
 }
+fn desktop_file(app: &str) -> Option<std::path::PathBuf> {
+    glib::KeyFile::new().load_from_data_dirs(Path::new("applications").join(format!("{app}.desktop")), glib::KeyFileFlags::NONE).ok()
+}
+/// Whether `open` has something to open.
+pub(super) fn installed(app: &str) -> bool {
+    desktop_file(app).is_some() || glib::find_program_in_path(app).is_some()
+}
 /// Opens an app by the name of its desktop file.
-fn open(app: &str) -> sys::Result<()> {
-    let file = Path::new("applications").join(format!("{app}.desktop"));
-    let k = glib::KeyFile::new();
-    let Ok(path) = k.load_from_data_dirs(file, glib::KeyFileFlags::NONE) else {
+pub(super) fn open(app: &str) -> sys::Result<()> {
+    let Some(path) = desktop_file(app) else {
         return process::run(&glib::shell_quote(app).to_string_lossy(), false);
     };
     process::run(&format!("gio launch {}", glib::shell_quote(path).to_string_lossy()), false)
@@ -112,6 +118,7 @@ struct Page {
     power_words: Words,
     segments: gtk::Box,
     profiles: RefCell<Power>,
+    modes: Rc<Profiles>,
     slow: Group,
     shown: RefCell<Vec<(Hint, u64)>>,
     hints: RefCell<Vec<HintRow>>,
@@ -140,6 +147,10 @@ fn secs(s: f32) -> String {
 }
 
 pub fn new(host: Rc<dyn Host>) -> Rc<dyn Body> {
+    with(host, Lists::usual())
+}
+/// `lists`: what the profiles Game and Work close.
+pub fn with(host: Rc<dyn Host>, lists: Lists) -> Rc<dyn Body> {
     cards::add_css();
     let page = Rc::new_cyclic(|me: &Weak<Page>| {
         let segments = gtk::Box::builder().accessible_role(gtk::AccessibleRole::RadioGroup).build();
@@ -173,7 +184,8 @@ pub fn new(host: Rc<dyn Host>) -> Rc<dyn Body> {
         let start = Group::new(
             t!("Последний запуск", "The last start", de: "Der letzte Start", es: "El último arranque", fr: "Le dernier démarrage", pl: "Ostatnie uruchomienie", ja: "前回の起動", zh: "上次启动"),
         );
-        let root = cards::page(&[&power, &slow, &apps, &files, &start]);
+        let modes = Profiles::new(host.clone(), lists);
+        let root = cards::page(&[&power, &modes.group, &slow, &apps, &files, &start]);
         Page {
             me: me.clone(),
             host,
@@ -182,6 +194,7 @@ pub fn new(host: Rc<dyn Host>) -> Rc<dyn Body> {
             power_words,
             segments,
             profiles: RefCell::default(),
+            modes,
             slow,
             shown: RefCell::default(),
             hints: RefCell::default(),
@@ -198,6 +211,7 @@ pub fn new(host: Rc<dyn Host>) -> Rc<dyn Body> {
     let me = Rc::downgrade(&page);
     page.root.connect_map(move |_| {
         if let Some(p) = me.upgrade() {
+            p.modes.look();
             p.look_at_power();
             p.look_at_start();
         }
@@ -309,7 +323,7 @@ impl Page {
     fn show_apps(&self, s: &Snapshot) {
         // Of this user: nobody else's programs are ours to close.
         let me = unsafe { libc::getuid() };
-        let (now, stayed) = steps(&mut self.closed.borrow_mut(), hints::closable(s, me), s.number);
+        let (now, stayed) = steps(&mut self.closed.borrow_mut(), hints::closable(s, me, &hints::IDLE), s.number);
         for name in stayed {
             self.host.toast(&tf!("«{}» не закрылся", "{} did not close", de: "{} hat sich nicht geschlossen", es: "{} no se ha cerrado", fr: "{} ne s’est pas fermé", pl: "{} się nie zamknął", ja: "{} は閉じませんでした", zh: "{} 没有关闭", name));
         }

@@ -243,7 +243,7 @@ pub fn hints(s: &Snapshot, saver: bool) -> Vec<Hint> {
 
 /// Programs that do a good part of their work while nobody looks, and that lose nothing when they are closed: they keep
 /// what they have on a server, or ask before they go.
-const IDLE: [(&str, What); 28] = [
+pub const IDLE: [(&str, What); 28] = [
     ("dropbox", What::Sync),
     ("nextcloud", What::Sync),
     ("owncloud", What::Sync),
@@ -304,10 +304,10 @@ impl What {
 }
 /// What an app is, by its name or that of its program: `com.slack.Slack`, `slack_slack`, `Telegram`. Whole words only, so
 /// that `steam` is not found in `Steamed Rice`.
-fn idle(name: &str) -> Option<What> {
+fn what(name: &str, list: &[(&str, What)]) -> Option<What> {
     let name = name.to_lowercase();
     let words: Vec<&str> = name.split(['.', '_', ' ', '/']).collect();
-    IDLE.iter().find(|(n, _)| words.iter().any(|w| w == n || w.strip_suffix("desktop") == Some(n) || w.strip_suffix("-desktop") == Some(n))).map(|i| i.1)
+    list.iter().find(|(n, _)| words.iter().any(|w| w == n || w.strip_suffix("desktop") == Some(n) || w.strip_suffix("-desktop") == Some(n))).map(|i| i.1)
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Closable {
@@ -322,12 +322,12 @@ pub struct Closable {
 }
 /// Apps of this user that can be closed and opened again, the largest first. Only those with an id: without it nobody
 /// could open them again.
-pub fn closable(s: &Snapshot, uid: u32) -> Vec<Closable> {
+pub fn closable(s: &Snapshot, uid: u32, list: &[(&str, What)]) -> Vec<Closable> {
     let mut out: Vec<Closable> = groups(s)
         .into_iter()
         .filter(|g| g.all.iter().all(|p| p.uid == uid && !p.vital && p.app.is_some()))
         .filter_map(|g| {
-            let what = idle(g.key)?;
+            let what = what(g.key, list)?;
             let inside = |pid: u32| g.all.iter().any(|p| p.pid == pid);
             let pids = g.all.iter().filter(|p| !inside(p.ppid)).map(|p| (p.pid, p.started)).collect();
             Some(Closable { app: g.key.into(), name: g.name().into(), icon: g.all.iter().find_map(|p| p.icon.clone()), what, cpu: g.cpu(), mem: g.mem(), pids })
@@ -455,7 +455,7 @@ mod tests {
             ("org.gnome.TextEditor", None),
             ("firefox", None),
         ] {
-            assert_eq!(idle(name), what, "{name}");
+            assert_eq!(super::what(name, &IDLE), what, "{name}");
         }
         let mut s = calm();
         s.procs = vec![
@@ -465,7 +465,7 @@ mod tests {
             proc(40, "steam", None),
             Proc { vital: true, ..proc(50, "spotify", Some("spotify")) },
         ];
-        let c = closable(&s, 1000);
+        let c = closable(&s, 1000, &IDLE);
         assert_eq!(c.len(), 1);
         assert_eq!((c[0].app.as_str(), c[0].mem, c[0].pids.as_slice()), ("com.slack.Slack", G, &[(20, 120)][..]), "the first of the tree is asked");
     }

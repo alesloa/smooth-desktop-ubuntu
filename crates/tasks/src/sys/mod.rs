@@ -4,6 +4,7 @@ mod bus;
 pub(crate) mod packages;
 pub mod power;
 pub mod process;
+pub mod profiles;
 pub mod services;
 pub mod startup;
 pub mod users;

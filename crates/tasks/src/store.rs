@@ -6,6 +6,7 @@ pub use history::{forget, history, remember, Past};
 pub use rules::{enforce, rules, set_rules, Rule};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -33,6 +34,8 @@ pub struct Settings {
     /// The processor as one graph, or one for each thread.
     pub each_core: bool,
     pub kernel_times: bool,
+    /// What somebody chose in the question of the profiles Game and Work: whether this program or service is to close.
+    pub closes: BTreeMap<String, bool>,
 }
 impl Default for Settings {
     fn default() -> Settings {
@@ -50,6 +53,7 @@ impl Default for Settings {
             net_bytes: false,
             each_core: false,
             kernel_times: false,
+            closes: BTreeMap::new(),
         }
     }
 }
