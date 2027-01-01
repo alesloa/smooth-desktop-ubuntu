@@ -172,7 +172,7 @@ impl Nav {
         self.imp().turned.borrow().iter().for_each(|f| f(wide));
     }
     pub fn set_page(&self, p: Page) {
-        let i = PAGES.iter().position(|x| x.0 == p).unwrap_or(0);
+        let i = PAGES.iter().position(|x| x.0 == p.listed()).unwrap_or(0);
         let (down, m) = (i > self.imp().page.replace(i), self.moves());
         let (top, bottom) = (pill(i), pill(i) + f64::from(STEP - 3.0));
         m.top.to(top, if down { 260 } else { 170 });

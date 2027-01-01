@@ -34,8 +34,8 @@ file: pictures, Photoshop files, PDF, text, music and videos that play. Copies c
 Archives open like folders, and files can be dragged out of them. Dragged files move on the same disk and are copied to another one; what comes from
 another program is copied. <kbd>Ctrl</kbd> copies, <kbd>Shift</kbd> moves, and the right button asks.
 
-**The task manager** opens with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd>: processes by app, performance with graphs, app history, startup, users,
-services of systemd, and rules that a program keeps after a restart. Its page Boost says what is slow, and has a profile for games and one for work: each
+**The task manager** opens with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd>: processes by app, performance with graphs, a history by app and by minute, startup,
+users, services of systemd, and rules that a program keeps after a restart. Its page Boost says what is slow, and has a profile for games and one for work: each
 closes the programs that are in the way, and opens them again when you switch it off.
 
 **What you copied** opens with <kbd>Super</kbd>+<kbd>V</kbd>. **A screenshot** flies into the pill and waits there for a few seconds.

@@ -296,7 +296,7 @@ impl App {
         self.w.win.destroy();
     }
     fn quit(&self) {
-        store::change(|s| s.last_page = self.page.get().id().into());
+        store::change(|s| s.last_page = self.page.get().listed().id().into());
         self.meter.take();
         self.tray.take();
     }
@@ -395,7 +395,7 @@ impl App {
         self.page.set(page);
         self.head.search.set_text("");
         self.enter(page);
-        store::change(|s| s.last_page = page.id().into());
+        store::change(|s| s.last_page = page.listed().id().into());
     }
 
     fn kept(&self, page: Page) -> Kept {
@@ -432,6 +432,7 @@ impl App {
                 Page::Services => d.services.is_some(),
                 Page::Startup => d.startup.is_some(),
                 Page::History => d.history.is_some(),
+                Page::Minutes => d.minutes.is_some(),
                 Page::Rules => true,
                 _ => d.snap.number > 0,
             };

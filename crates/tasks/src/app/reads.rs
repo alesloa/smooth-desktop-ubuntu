@@ -79,7 +79,7 @@ impl App {
             self.read_lists(false);
         }
         // These do not come from the meter.
-        if !matches!(page, Page::Services | Page::Startup | Page::History) {
+        if !matches!(page, Page::Services | Page::Startup | Page::History | Page::Minutes) {
             self.rebuild();
         }
     }
@@ -95,6 +95,7 @@ impl App {
                 let days = self.days.get();
                 self.read("history", move || store::history(days), |d, v| d.history = Some(v))
             }
+            Page::Minutes => self.read("minutes", || store::minutes().into_iter().map(|m| (smooth_kit::fmt::friendly(m.at), m)).collect(), |d, v| d.minutes = Some(v)),
             Page::Users => self.read("sessions", sys::users::all, |d, v| d.sessions = v),
             Page::Rules => {
                 self.data.borrow_mut().rules = store::rules();

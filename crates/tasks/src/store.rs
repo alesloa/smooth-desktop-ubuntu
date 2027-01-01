@@ -1,8 +1,10 @@
 //! Settings, rules and the history, kept with `kit::store`.
 mod history;
+mod minutes;
 mod rules;
 
 pub use history::{forget, history, remember, Past};
+pub use minutes::{minutes, Minute};
 pub use rules::{enforce, rules, set_rules, Rule};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -107,6 +109,7 @@ pub fn on_change(f: impl Fn(&Settings) + 'static) {
 pub fn flush() {
     rules::flush();
     history::flush();
+    minutes::flush();
 }
 fn flush_at_end() {
     extern "C" fn end() {
