@@ -218,7 +218,7 @@ impl Form {
     fn of(file: &Path) -> Result<Form, Fail> {
         use tar::Packed::*;
         let mut b = [0u8; 512];
-        let (mut f, mut n) = (File::open(file)?, 0);
+        let (mut f, mut n) = (sys::open_file(file)?, 0);
         while n < b.len() {
             match f.read(&mut b[n..])? {
                 0 => break,

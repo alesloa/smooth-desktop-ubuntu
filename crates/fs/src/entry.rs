@@ -1,4 +1,5 @@
 //! One thing in a folder, with what the list shows of it.
+use crate::ops::sys;
 use smooth_kit::gio::{self, prelude::*};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -158,7 +159,7 @@ pub fn mime(name: &str, folder: bool) -> Arc<str> {
 
 /// The names that the file `.hidden` of a folder hides, as GNOME has it.
 pub(crate) fn hidden_in(dir: &Path) -> HashSet<OsString> {
-    let Ok(f) = std::fs::File::open(dir.join(".hidden")) else { return HashSet::new() };
+    let Ok(f) = sys::open_file(&dir.join(".hidden")) else { return HashSet::new() };
     let mut text = vec![];
     let _ = f.take(1 << 20).read_to_end(&mut text);
     text.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| OsString::from_vec(l.to_vec())).collect()
@@ -171,6 +172,20 @@ pub(crate) fn scratch(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+/// Does it on a thread, and is not patient.
+#[cfg(test)]
+pub(crate) fn soon<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(f()));
+    rx.recv_timeout(std::time::Duration::from_secs(5)).expect("it waits for ever")
+}
+#[cfg(test)]
+pub(crate) fn pipe(at: PathBuf) -> PathBuf {
+    let p = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(at.as_os_str())).unwrap();
+    // SAFETY: a path that ends with a zero.
+    assert_eq!(unsafe { libc::mkfifo(p.as_ptr(), 0o600) }, 0);
+    at
 }
 /// For tests of what belongs to the main thread: they run one after the other, and `wait` runs the main loop until
 /// something is so, or for three seconds.
@@ -195,6 +210,19 @@ mod tests {
     use super::*;
     use crate::Location;
 
+    #[test]
+    fn a_pipe_holds_nobody_up() {
+        let d = scratch("pipes");
+        pipe(d.join(".hidden"));
+        std::fs::write(d.join("a.txt"), "a").unwrap();
+        let p = d.join("a.txt");
+        assert!(!soon(move || Entry::read(&p)).unwrap().hidden);
+        let p = pipe(d.join("a.zip"));
+        assert!(soon(move || crate::archive::list(&p, "", None, &crate::Cancel::default())).is_err());
+        let p = pipe(d.join("a.iso"));
+        assert!(soon(move || crate::checksum::sum(&p, crate::checksum::Kind::Md5, &crate::Cancel::default(), &mut |_| {})).is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
     #[test]
     fn types_come_from_names_and_from_content_where_the_name_says_nothing() {
         let d = crate::entry::scratch("entry");

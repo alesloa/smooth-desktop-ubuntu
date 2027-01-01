@@ -110,7 +110,7 @@ fn name(uri: &str) -> String {
 }
 /// Only if it was made from the file as it is now. An empty `uri` is not compared.
 fn read(at: &Path, uri: &str, file: &File) -> Option<Pic> {
-    let mut png = png::Decoder::new(BufReader::new(fs::File::open(at).ok()?));
+    let mut png = png::Decoder::new(BufReader::new(crate::ops::sys::open_file(at).ok()?));
     png.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
     let mut png = png.read_info().ok()?;
     {
