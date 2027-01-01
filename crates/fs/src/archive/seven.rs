@@ -88,6 +88,8 @@ impl Drop for Running {
 fn why(said: &str, password: Option<&str>) -> Fail {
     let has = |w: &[&str]| w.iter().any(|w| said.contains(w));
     match () {
+        // It has not even looked at the archive.
+        _ if said.starts_with("bwrap:") => Fail::Say(said.trim().into()),
         _ if has(&["Wrong password", "encrypted archive", "Enter password", "Break signaled"]) => Fail::Password { wrong: password.is_some() },
         _ if has(&["Unsupported Method", "Unsupported method"]) => needs("7zip-rar"),
         _ if has(&["No space left", "errno=28"]) => io::Error::from_raw_os_error(libc::ENOSPC).into(),
@@ -249,4 +251,16 @@ pub(super) fn pack(from: &[PathBuf], to: &Path, password: Option<&str>, step: St
         Some(n) => Fail::Say(format!("{}: {}", line.rsplit(" : ").next().unwrap_or_default().trim(), Fail::from(io::Error::from_raw_os_error(n)).why())),
         None => Fail::Say(format!("7z: {}", line.trim())),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_archive_is_not_damaged_when_the_box_is_missing() {
+        let Fail::Say(s) = why("bwrap: No permissions to create a new namespace\n", None) else { panic!() };
+        assert_eq!(s, "bwrap: No permissions to create a new namespace");
+        assert!(matches!(why("ERROR: Data Error", None), Fail::Part(_)));
+    }
 }
