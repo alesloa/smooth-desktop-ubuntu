@@ -523,6 +523,10 @@ impl Win {
             self.step(h, tab, -1);
             return glib::Propagation::Stop;
         }
+        // As in the original, but only when Escape has nothing else to do here.
+        if crate::jobs::stop_shown(self.kit.win.upcast_ref()) {
+            return glib::Propagation::Stop;
+        }
         glib::Propagation::Proceed
     }
 

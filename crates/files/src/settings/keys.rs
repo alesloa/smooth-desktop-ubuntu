@@ -79,7 +79,7 @@ impl Sheet {
 
 pub fn open(parent: &gtk::Window) {
     let (win, body) = dialog::window(parent, title(), 460);
-    let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let list = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).margin_end(14).build();
     body.append(&gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).max_content_height(520).child(&list).build());
     let rows = keymap::actions().into_iter().map(|a| {
         let keys = gtk::Button::builder().width_request(170).valign(gtk::Align::Center).build();

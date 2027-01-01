@@ -85,7 +85,8 @@ fn switches() -> Vec<(&'static str, Vec<(&'static str, Get, Set)>)> {
 pub fn open(parent: &gtk::Window) {
     crate::jobs::parts::sheet();
     let (win, body) = dialog::window(parent, names::settings(), 460);
-    let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    // The bar to scroll lies on the right edge.
+    let list = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).margin_end(14).build();
     let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).max_content_height(560).child(&list).build();
     body.append(&scroll);
     let now = prefs::settings();
