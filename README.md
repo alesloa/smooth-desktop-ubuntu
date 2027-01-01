@@ -87,15 +87,18 @@ Each of these can be handed back to GNOME in the settings.
 
 ## Getting it
 
-You need **Ubuntu 26.04 with GNOME 50** on x64, and [Rust](https://rustup.rs) 1.92 or newer. Build it with this:
+You need **Ubuntu 26.04 with GNOME 50** on x64. Build it with this:
 
 ```sh
+sudo apt install git cargo
 git clone https://github.com/alesloa/smooth-desktop-ubuntu
 cd smooth-desktop-ubuntu
 xargs -a dev/packages sudo apt install
 cargo build --release
 target/release/smooth --install
 ```
+
+Rust from [rustup](https://rustup.rs) does as well, from version 1.92 on. Put `build-essential` in the place of `cargo` then.
 
 Then **log out and in once**. GNOME looks for new extensions only when you log in. After that, Smooth starts by itself.
 
@@ -115,7 +118,7 @@ Everything is in your home folder: the programs in `~/.local/bin`, the extension
 These packages are worth having. Everything works without them, only with less to see:
 
 ```sh
-sudo apt install libgtk-4-media-gstreamer gstreamer1.0-plugins-good ffmpegthumbnailer poppler-utils 7zip libheif-plugin-libde265
+sudo apt install gstreamer1.0-plugins-good ffmpegthumbnailer poppler-utils 7zip libheif-plugin-libde265
 ```
 
 They are for films and music in the quick look, thumbnails of films and PDF files, more kinds of archives, and photos from iPhones.
