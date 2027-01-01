@@ -67,22 +67,53 @@ impl Drop for Gather {
         }
     }
 }
-struct Ears(Vec<gio::FileMonitor>, #[allow(dead_code)] Rc<Gather>);
+struct Ears(RefCell<Vec<gio::FileMonitor>>, Rc<Gather>);
 impl Drop for Ears {
     fn drop(&mut self) {
-        self.0.iter().for_each(|m| _ = m.cancel());
+        self.0.take().iter().for_each(|m| _ = m.cancel());
     }
 }
+type Ask = Box<dyn FnOnce() + Send>;
 
-/// Tells what changes in a place, at most a few times in a second. Main thread.
-pub fn watch(at: &Location, change: impl Fn(Change) + 'static) -> Option<Watch> {
-    use gio::FileMonitorEvent as E;
+/// Tells what changes in a place, at most a few times in a second. What is read after `ready` misses no change; that
+/// comes at once, or when the place has answered. Main thread.
+pub fn watch(at: &Location, ready: impl FnOnce() + 'static, change: impl Fn(Change) + 'static) -> Option<Watch> {
+    let ask: Option<Ask> = match at {
+        Location::Folder(p) | Location::Archive { file: p, .. } if crate::drives::may_be_slow(p) => {
+            let p = p.clone();
+            Some(Box::new(move || _ = std::fs::metadata(p)))
+        }
+        _ => None,
+    };
+    watch_after(ask, at, ready, change)
+}
+/// To listen asks the disk, and that holds a lock of GLib which every other listener needs. So a place that may not
+/// answer is asked on a thread first.
+fn watch_after(ask: Option<Ask>, at: &Location, ready: impl FnOnce() + 'static, change: impl Fn(Change) + 'static) -> Option<Watch> {
     let g = Rc::new(Gather { paths: RefCell::default(), all: Cell::new(false), gone: Cell::new(false), last: Cell::new(None), timer: RefCell::default(), tell: Box::new(change) });
+    let Some(ask) = ask else {
+        let monitors = listen(at, &g);
+        ready();
+        return Some(Watch(Box::new(Ears(monitors?.into(), g))));
+    };
+    let ears = Rc::new(Ears(RefCell::default(), g));
+    let (weak, at) = (Rc::downgrade(&ears), at.clone());
+    glib::spawn_future_local(async move {
+        let _ = gio::spawn_blocking(ask).await;
+        if let Some(ears) = weak.upgrade() {
+            ears.0.replace(listen(&at, &ears.1).unwrap_or_default());
+            ready();
+        }
+    });
+    Some(Watch(Box::new(ears)))
+}
+fn listen(at: &Location, g: &Rc<Gather>) -> Option<Vec<gio::FileMonitor>> {
+    use gio::FileMonitorEvent as E;
     let flags = gio::FileMonitorFlags::WATCH_MOVES;
     let monitors: Vec<gio::FileMonitor> = match at {
         Location::Folder(dir) => {
             let m = gio::File::for_path(dir).monitor_directory(flags, gio::Cancellable::NONE).ok()?;
-            let (weak, dir) = (Rc::downgrade(&g), dir.clone());
+            let (weak, dir) = (Rc::downgrade(g), dir.clone());
             m.connect_changed(move |_, file, other, event| {
                 let Some(g) = weak.upgrade() else { return };
                 let (path, other) = (file.path(), other.and_then(|o| o.path()));
@@ -118,7 +149,7 @@ pub fn watch(at: &Location, change: impl Fn(Change) + 'static) -> Option<Watch> 
             let listen = |p: PathBuf| {
                 let f = gio::File::for_path(p);
                 let m = if folders { f.monitor_directory(flags, gio::Cancellable::NONE) } else { f.monitor_file(flags, gio::Cancellable::NONE) }.ok()?;
-                let weak = Rc::downgrade(&g);
+                let weak = Rc::downgrade(g);
                 m.connect_changed(move |_, _, _, event| {
                     let Some(g) = weak.upgrade() else { return };
                     if matches!(event, E::AttributeChanged | E::PreUnmount) {
@@ -135,7 +166,7 @@ pub fn watch(at: &Location, change: impl Fn(Change) + 'static) -> Option<Watch> 
         }
         Location::Uri(uri) => {
             let m = gio::File::for_uri(uri).monitor_directory(flags, gio::Cancellable::NONE).ok()?;
-            let weak = Rc::downgrade(&g);
+            let weak = Rc::downgrade(g);
             m.connect_changed(move |_, _, _, _| {
                 if let Some(g) = weak.upgrade() {
                     g.all.set(true);
@@ -146,7 +177,7 @@ pub fn watch(at: &Location, change: impl Fn(Change) + 'static) -> Option<Watch> 
         }
         Location::Home | Location::Computer | Location::Search(_) => return None,
     };
-    Some(Watch(Box::new(Ears(monitors, g))))
+    Some(monitors)
 }
 
 #[cfg(test)]
@@ -161,7 +192,10 @@ mod tests {
         main_loop(|wait| {
             let heard = Rc::new(RefCell::new(Vec::<Change>::new()));
             let h = heard.clone();
-            let w = watch(&Location::Folder(d.clone()), move |c| h.borrow_mut().push(c)).unwrap();
+            let ready = Rc::new(Cell::new(false));
+            let r = ready.clone();
+            let w = watch(&Location::Folder(d.clone()), move || r.set(true), move |c| h.borrow_mut().push(c)).unwrap();
+            assert!(wait(&|| ready.get()));
             let touched = |n: &str| heard.borrow().iter().any(|c| matches!(c, Change::Touched(p) if p.contains(&d.join(n))));
             std::fs::write(d.join("b"), "1").unwrap();
             assert!(wait(&|| touched("b")), "{heard:?}");
@@ -181,5 +215,23 @@ mod tests {
             assert!(wait(&|| heard.borrow().contains(&Change::Gone)), "{heard:?}");
             drop(w);
         });
+    }
+    #[test]
+    fn a_place_that_does_not_answer_holds_nobody_up() {
+        let d = crate::entry::scratch("watch-slow");
+        main_loop(|wait| {
+            let (heard, ready) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+            let (answer, silent) = std::sync::mpsc::channel::<()>();
+            let (h, r, t) = (heard.clone(), ready.clone(), Instant::now());
+            let ask: Ask = Box::new(move || _ = silent.recv_timeout(Duration::from_secs(5)));
+            let w = watch_after(Some(ask), &Location::Folder(d.clone()), move || r.set(true), move |_| h.set(true));
+            assert!(t.elapsed() < Duration::from_secs(1) && !ready.get());
+            answer.send(()).unwrap();
+            assert!(wait(&|| ready.get()));
+            std::fs::write(d.join("a"), "").unwrap();
+            assert!(wait(&|| heard.get()));
+            drop(w);
+        });
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
