@@ -646,8 +646,11 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
         let pid = w.pid();
-        set_nice(pid, started(pid).unwrap(), 0, false).unwrap();
-        assert_eq!(now(), "[not set]");
+        // Where all of the session has a low rank, as on some servers, back to the normal one is for an administrator.
+        if nice(pid) == Some(0) {
+            set_nice(pid, started(pid).unwrap(), 0, false).unwrap();
+            assert_eq!(now(), "[not set]");
+        }
         set_nice(pid, started(pid).unwrap(), 19, false).unwrap();
         assert_eq!(now(), "1");
     }
