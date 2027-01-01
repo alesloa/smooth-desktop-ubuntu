@@ -1013,6 +1013,7 @@ impl App {
             Ev::Drop(h, files, text) => self.dropped(h, files, text),
             Ev::Drag(h, at, app) => self.dragged(h, at, app),
             Ev::Ask(h, n, a) => self.asked(h, n, a),
+            Ev::Pasted(f, text) => self.pasted(f, &text),
             e => self.input(e),
         }
     }

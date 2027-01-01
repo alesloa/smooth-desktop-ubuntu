@@ -1158,7 +1158,13 @@ impl App {
                 }
             }
             VK_V if ctrl => {
-                if let Some(clipboard::Clip::Text(s)) = clipboard::read(host) {
+                // The program it was copied in hands it over, and that one may hang.
+                let late = move |c| {
+                    if let Some(clipboard::Clip::Text(s)) = c {
+                        win::push(Ev::Pasted(f, s))
+                    }
+                };
+                if let Some(Some(clipboard::Clip::Text(s))) = util::within(Duration::from_millis(250), "paste", move || clipboard::read(host), late) {
                     t.insert(&s);
                 }
             }
@@ -1166,6 +1172,13 @@ impl App {
         }
         self.dirty |= topic::EDIT;
         self.st.drafts[&f].text != before
+    }
+    pub fn pasted(&mut self, f: Field, text: &str) {
+        if self.st.field == Some(f) {
+            self.st.drafts.entry(f).or_default().insert(text);
+            self.dirty |= topic::EDIT;
+            self.edited(f);
+        }
     }
     pub fn ime(&mut self, ime: win::Ime) {
         if self.shown.menu.is_some() {
