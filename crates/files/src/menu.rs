@@ -904,7 +904,7 @@ mod tests {
     #[test]
     fn a_folder_can_get_a_colour_but_no_file_and_nothing_in_an_archive() {
         let dir = Entry { path: "/x/dir".into(), name: "dir".into(), folder: true, ..Entry::default() };
-        assert_eq!(texts(&label_of(&dir).into_iter().collect()), ["Color label"]);
+        assert_eq!(crate::home::with(|| texts(&label_of(&dir).into_iter().collect())), ["Color label"]);
         assert!(label_of(&Entry { folder: false, ..dir.clone() }).is_none());
         assert!(label_of(&Entry { inside: Some("dir".into()), ..dir.clone() }).is_none() && label_of(&Entry { path: "dir".into(), ..dir }).is_none());
     }

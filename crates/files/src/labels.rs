@@ -93,7 +93,7 @@ fn read() -> io::Result<Vec<Label>> {
             // A line that is no text says nothing about the others. The next change writes the file anew, so it is kept as `.bad`.
             let good: Vec<&str> = bytes.split(|b| *b == b'\n').filter_map(|l| std::str::from_utf8(l).ok()).collect();
             if std::str::from_utf8(&bytes).is_err() {
-                let _ = std::fs::copy(&file, file.with_extension("bad"));
+                let _ = std::fs::write(file.with_extension("bad"), &bytes);
             }
             Ok(parse(&good.join("\n")))
         }
