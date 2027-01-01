@@ -132,6 +132,9 @@ impl Rows {
                 *open = on;
             }
         }
+        if let Some(h) = me.on_heading().and_then(|g| heads.iter().find(|h| h.1 == g)) {
+            me.canvas.update_relation(&[Relation::ActiveDescendant(h.0.upcast_ref())]);
+        }
     }
     pub fn place(&self, me: &Inner) {
         let (ox, oy) = me.canvas.offset();

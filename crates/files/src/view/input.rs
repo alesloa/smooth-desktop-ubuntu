@@ -472,6 +472,13 @@ impl Inner {
             }
             (r, plan.sideways())
         };
+        self.reveal_at(r, side, glide);
+    }
+    pub(super) fn reveal_place(self: &Rc<Self>, r: Rect, glide: bool) {
+        let side = self.plan.borrow().sideways();
+        self.reveal_at(r, side, glide);
+    }
+    fn reveal_at(self: &Rc<Self>, r: Rect, side: bool, glide: bool) {
         let Some(a) = (if side { self.canvas.across() } else { self.canvas.down() }) else { return };
         let (from, to) = if side { (r.x, r.right()) } else { (r.y, r.bottom()) };
         let now = self.hands.roll.to.get().unwrap_or(a.value());
@@ -497,6 +504,9 @@ impl Inner {
         }
         let typing = self.hands.typed.borrow().as_ref().is_some_and(|t| t.1.elapsed() < PAUSE);
         let filtered = !self.filter.borrow().is_empty();
+        if !ctrl && !shift && self.heading_key(k) {
+            return true;
+        }
         let go = match k {
             Key::Up | Key::KP_Up => Go::Up,
             Key::Down | Key::KP_Down => Go::Down,

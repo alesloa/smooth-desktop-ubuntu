@@ -6,6 +6,7 @@ mod a11y;
 mod canvas;
 mod columns;
 mod drag;
+mod fold;
 mod geom;
 mod input;
 mod model;
@@ -107,6 +108,8 @@ struct Inner {
     chosen: RefCell<Chosen>,
     hot: Cell<Option<u64>>,
     hot_heading: Cell<Option<usize>>,
+    /// The group whose heading has the focus, as long as no file has it.
+    heading: Cell<Option<i64>>,
     hot_title: Cell<Option<columns::Spot>>,
     /// The folder something would be dropped on.
     lit: Cell<Option<u64>>,
@@ -187,6 +190,7 @@ impl FolderView {
             chosen: RefCell::default(),
             hot: Cell::default(),
             hot_heading: Cell::default(),
+            heading: Cell::default(),
             hot_title: Cell::default(),
             lit: Cell::default(),
             by_keys: Cell::default(),
@@ -370,6 +374,7 @@ impl Inner {
         self.look.replace(prefs::look(at));
         self.filter.take();
         self.folded.borrow_mut().clear();
+        self.heading.set(None);
         self.chosen.take();
         self.sizes.borrow_mut().clear();
         self.asked.borrow_mut().clear();
@@ -722,6 +727,7 @@ impl Inner {
         self.close_field(false);
         if old.group != look.group {
             self.folded.borrow_mut().clear();
+            self.heading.set(None);
         }
         let order = old.order != look.order || old.group != look.group;
         if order && self.state.get() == State::Ready {
