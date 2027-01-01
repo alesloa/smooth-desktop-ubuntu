@@ -56,6 +56,19 @@ pub fn set(clip: &Clip) {
         eprintln!("cannot use the clipboard: {e}");
     }
 }
+/// After `cut` was moved: it can be pasted once.
+pub async fn pasted(cut: Clip) {
+    let c = cut.clone();
+    let left = task::background(move || left(c)).await.unwrap_or_default();
+    // Somebody can have copied something else while that took its time.
+    if get().await == Some(cut) {
+        set(&left);
+    }
+}
+/// What was stopped or left out is still where it was, and can be pasted again.
+fn left(cut: Clip) -> Clip {
+    Clip { paths: cut.paths.into_iter().filter(|p| p.symlink_metadata().is_ok()).collect(), ..cut }
+}
 fn gnome(clip: &Clip) -> String {
     let mut text = String::from(if clip.cut { "cut" } else { "copy" });
     clip.paths.iter().for_each(|p| text += &format!("\n{}", file(p).uri()));
@@ -235,6 +248,15 @@ mod tests {
         assert_eq!((parse_gnome("x\nfile:///a"), parse_gnome("")), (None, None));
         assert_eq!(uris(&c.paths[..1]), "file:///home/user/My%20file.txt\r\n");
         assert_eq!(parse("# a comment\r\nfile:///a%20b\r\n\r\nno address\r\n"), [PathBuf::from("/a b")]);
+    }
+    #[test]
+    fn what_a_stopped_move_left_can_be_pasted_again() {
+        let d = crate::entry::scratch("clip");
+        std::os::unix::fs::symlink("nowhere", d.join("link")).unwrap();
+        let cut = |paths: &[&str]| Clip { paths: paths.iter().map(|p| d.join(p)).collect(), cut: true };
+        assert_eq!(left(cut(&["gone", "link"])), cut(&["link"]));
+        assert_eq!(left(cut(&["gone"])), cut(&[]), "once is enough");
+        std::fs::remove_dir_all(&d).unwrap();
     }
     #[test]
     fn texts_get_an_ending_but_never_one_of_a_program() {

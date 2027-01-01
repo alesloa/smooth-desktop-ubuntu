@@ -469,8 +469,7 @@ impl On {
                     let from = crate::drops::useful(&c.paths, &to, true);
                     if !from.is_empty() {
                         on.work(Work::Move { from, to }).await;
-                        // What was cut can be pasted once.
-                        clip::set(&clip::Clip::default());
+                        clip::pasted(c).await;
                     }
                 }
                 Some(c) => on.work(Work::Copy { from: c.paths, to }).await,
