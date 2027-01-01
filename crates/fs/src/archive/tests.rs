@@ -482,7 +482,7 @@ fn bombs() {
 #[test]
 fn a_name_without_an_end() {
     let d = Dir::new("long-name");
-    let t = tar(&[(b"././@LongLink", b'L', b"", &vec![b'a'; 64 << 20]), (b"a", b'0', b"", b"x")]);
+    let t = tar(&[(b"././@LongLink", b'L', b"", &vec![b'a'; 16 << 20]), (b"a", b'0', b"", b"x")]);
     fs::write(d.join("a.tar.zst"), zstd::encode_all(&t[..], 1).unwrap()).unwrap();
     assert!(d.join("a.tar.zst").metadata().unwrap().len() < 1 << 20);
     assert!(list(&d.join("a.tar.zst"), "", None, &Cancel::default()).is_err());

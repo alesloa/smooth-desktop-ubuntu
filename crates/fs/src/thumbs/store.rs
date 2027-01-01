@@ -174,7 +174,7 @@ mod tests {
         let dir = s.0.join(".sh_thumbnails/normal");
         fs::create_dir_all(&dir).unwrap();
         let at = dir.join(name("a.jpg"));
-        for (spaces, good) in [(10, true), (8 << 20, false)] {
+        for (spaces, good) in [(10, true), (1 << 20, false)] {
             let mut png = png::Encoder::new(fs::File::create(&at).unwrap(), 1, 1);
             png.set_color(png::ColorType::Rgba);
             png.add_ztxt_chunk("Thumb::MTime".into(), format!("{}{}", file.modified, " ".repeat(spaces))).unwrap();
