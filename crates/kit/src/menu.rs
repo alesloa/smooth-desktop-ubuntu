@@ -2,7 +2,7 @@
 use crate::icon;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -90,18 +90,39 @@ pub fn show<C: Clone + 'static>(on: &impl IsA<gtk::Widget>, x: f64, y: f64, rows
     // The hint of a button would lie on top of the menu. It is off already if the menu before has not quite gone.
     let (hint, at) = (on.has_tooltip() || on.tooltip_text().is_some(), on.downgrade());
     on.set_has_tooltip(false);
-    // Not in the signal itself: the row that was chosen is still at work.
-    pop.connect_closed(move |p| {
+    pop.connect_closed(move |_| {
         at.upgrade().iter().for_each(|w| w.set_has_tooltip(hint));
         // Back to where it was. The system would take the first button of the window.
         if let Some(f) = focus.as_ref().filter(|f| f.is_mapped()) {
             f.grab_focus();
         }
-        let p = p.clone();
-        glib::idle_add_local_once(move || p.unparent());
     });
+    until_closed(&pop, on);
     pop.popup();
     pop
+}
+/// Takes a menu off `on` when it has closed, or when `on` ends first. With a menu still on it, what is left of `on` would be used
+/// after its end.
+pub fn until_closed(pop: &gtk::Popover, on: &impl IsA<gtk::Widget>) {
+    let leave = |p: &gtk::Popover| {
+        if p.parent().is_some() {
+            p.unparent()
+        }
+    };
+    let menu = pop.downgrade();
+    let end = Cell::new(Some(on.connect_destroy(move |_| menu.upgrade().iter().for_each(leave))));
+    let on = on.upcast_ref::<gtk::Widget>().downgrade();
+    pop.connect_closed(move |p| {
+        // What was chosen may take `on` out of the window at once. It stays until the menu has left it.
+        let (p, on, end) = (p.clone(), on.upgrade(), end.take());
+        // Not in the signal itself: the row that was chosen is still at work.
+        glib::idle_add_local_once(move || {
+            leave(&p);
+            if let (Some(on), Some(end)) = (on, end) {
+                on.disconnect(end);
+            }
+        });
+    });
 }
 
 /// The one menu that is open beside a list of rows, and the one that will be in a moment.

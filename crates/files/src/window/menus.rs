@@ -31,10 +31,7 @@ pub fn long_menu<T: Clone + 'static>(on: &impl IsA<gtk::Widget>, all: Vec<(&'sta
         });
         list.append(&b);
     }
-    pop.connect_closed(|p| {
-        let p = p.clone();
-        smooth_kit::glib::idle_add_local_once(move || p.unparent());
-    });
+    menu::until_closed(&pop, on);
     pop.popup();
 }
 
