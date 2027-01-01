@@ -10,7 +10,7 @@ pub use ask::{may_delete, may_empty};
 use gtk::prelude::*;
 use row::Row;
 use serde::{Deserialize, Serialize};
-use smooth_fs::ops::{self, Answer, Event, Outcome, Progress};
+use smooth_fs::ops::{self, Answer, Event, Outcome, Progress, Work};
 use smooth_kit::async_channel::Receiver;
 use smooth_kit::{dialog, glib, gtk, t, task, tf, Window};
 use std::cell::{Cell, RefCell};
@@ -36,7 +36,8 @@ pub fn start(app: &gtk::Application) {
     let app = app.clone();
     ops::on_job(move |job| {
         let events = job.events.clone();
-        show(&app, events, move |s| match s {
+        let forever = matches!(job.work, Work::Delete(_) | Work::EmptyTrash);
+        follow(&app, events, forever, move |s| match s {
             Say::Pause(on) => job.pause(on),
             Say::Stop => job.stop(),
             Say::Answer(a, all) => job.answer(a, all),
@@ -51,10 +52,20 @@ pub fn stop_shown(win: &gtk::Window) -> bool {
     task::spawn(async move { all.close(&win).await });
     true
 }
+/// Escape while something is deleted for good: there is no way back, so that comes before all else that Escape does, and
+/// nobody is asked. `false` if nothing is.
+pub fn stop_deletes() -> bool {
+    let all: Vec<_> = ALL.with_borrow(|a| a.iter().flat_map(|a| a.live.borrow().clone()).filter(|l| l.forever).collect());
+    all.iter().for_each(|l| l.stop());
+    !all.is_empty()
+}
 /// Shows one job. Nobody else reads its events.
 pub fn show(app: &gtk::Application, events: Receiver<Event>, say: impl Fn(Say) + 'static) {
+    follow(app, events, false, say)
+}
+fn follow(app: &gtk::Application, events: Receiver<Event>, forever: bool, say: impl Fn(Say) + 'static) {
     let all = ALL.with_borrow_mut(|a| a.get_or_insert_with(|| Jobs::new(app)).clone());
-    task::spawn(all.follow(events, Rc::new(say)));
+    task::spawn(all.follow(events, forever, Rc::new(say)));
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -72,6 +83,8 @@ struct Jobs {
 struct Live {
     row: Row,
     say: Rc<dyn Fn(Say)>,
+    /// What it deletes does not go to the trash.
+    forever: bool,
     now: RefCell<Progress>,
     /// Since when it has been working without a question.
     since: Cell<Instant>,
@@ -94,10 +107,10 @@ impl Jobs {
         Rc::new(Jobs { app: app.clone(), win: RefCell::default(), list, live: RefCell::default(), less: Cell::new(smooth_kit::store::load::<Kept>("files-jobs.toml").less) })
     }
 
-    async fn follow(self: Rc<Jobs>, events: Receiver<Event>, say: Rc<dyn Fn(Say)>) {
+    async fn follow(self: Rc<Jobs>, events: Receiver<Event>, forever: bool, say: Rc<dyn Fn(Say)>) {
         // The program stays until the work is done, also when its windows are closed.
         let _hold = self.app.hold();
-        let live = self.add(say.clone());
+        let live = self.add(say.clone(), forever);
         let mut told = false;
         let mut end = None;
         while let Ok(e) = events.recv().await {
@@ -139,7 +152,7 @@ impl Jobs {
         }
     }
 
-    fn add(self: &Rc<Jobs>, say: Rc<dyn Fn(Say)>) -> Rc<Live> {
+    fn add(self: &Rc<Jobs>, say: Rc<dyn Fn(Say)>, forever: bool) -> Rc<Live> {
         let (me, slot) = (Rc::downgrade(self), Rc::new(RefCell::new(std::rc::Weak::<Live>::new())));
         let on = |f: fn(&Rc<Jobs>, &Live)| {
             let (me, slot) = (me.clone(), slot.clone());
@@ -160,7 +173,7 @@ impl Jobs {
             on(|_, l| l.stop()),
             on(|me, _| me.turn()),
         );
-        let live = Rc::new(Live { row, say, now: RefCell::default(), since: Cell::new(Instant::now()), shown: Cell::new(false), question: RefCell::default() });
+        let live = Rc::new(Live { row, say, forever, now: RefCell::default(), since: Cell::new(Instant::now()), shown: Cell::new(false), question: RefCell::default() });
         slot.replace(Rc::downgrade(&live));
         live.row.show(&Progress::default(), None);
         self.live.borrow_mut().push(live.clone());

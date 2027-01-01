@@ -97,6 +97,10 @@ fn smooth_letters() {
         s.set_gtk_hint_font_metrics(false);
     }
 }
+/// Whether Escape among the files closes the field above them: also an empty search, before it stops a job.
+fn closes(mode: address::Mode, searched: bool) -> bool {
+    mode == address::Mode::Filter || mode == address::Mode::Search && !searched
+}
 fn start() -> Location {
     let s: Start = smooth_kit::store::load(START);
     Location::parse(&s.folder, &glib::home_dir()).unwrap_or_else(|| Location::Folder(glib::home_dir()))
@@ -518,8 +522,9 @@ impl Win {
             self.kit.win.unfullscreen();
             return glib::Propagation::Stop;
         }
-        if h.address.mode() == address::Mode::Filter {
-            h.leave(address::Mode::Filter);
+        let mode = h.address.mode();
+        if closes(mode, tab.under.borrow().is_some()) {
+            h.leave(mode);
             return glib::Propagation::Stop;
         }
         if tab.under.borrow().is_some() {
@@ -758,6 +763,12 @@ fn part(w: i32, gap: i32, least: i32, share: f32) -> i32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn escape_closes_an_empty_search_before_it_stops_a_job() {
+        use address::Mode::*;
+        assert_eq!([closes(Search, false), closes(Filter, false), closes(Parts, false)], [true, true, false]);
+        assert!(!closes(Search, true), "what was found goes back to its folder");
+    }
     #[test]
     fn both_sides_keep_room() {
         assert_eq!(part(1007, 7, 260, 0.5), 500);
