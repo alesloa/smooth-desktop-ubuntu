@@ -54,7 +54,7 @@ mod imp {
         fn snapshot(&self, s: &gtk::Snapshot) {
             let (p, w, h) = (pal(), self.obj().width() as f32, self.obj().height() as f32);
             let Some(m) = self.moves.get() else { return };
-            let bg = p.bg.mix(p.text, 0.028);
+            let bg = p.nav();
             let whole = graphene::Rect::new(0.0, 0.0, w, h);
             s.push_clip(&whole);
             s.append_color(&theme::rgba(bg), &whole);

@@ -5,82 +5,9 @@ use gtk::gio::prelude::*;
 use gtk::glib;
 use smooth_core::config::Config;
 pub use smooth_core::config::Theme;
-pub use smooth_shapes::color::{rgb, Color};
+use smooth_shapes::color::{app_accent, gnome_accent};
+pub use smooth_shapes::color::{rgb, Color, Pal};
 use std::cell::{Cell, RefCell};
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Pal {
-    pub dark: bool,
-    /// The window, and the side pane.
-    pub bg: Color,
-    /// Thin lines between parts.
-    pub line: Color,
-    /// Under the pointer, and pressed or chosen.
-    pub hover: Color,
-    pub active: Color,
-    pub accent: Color,
-    /// Text and signs on the accent.
-    pub on_accent: Color,
-    pub text: Color,
-    /// Text that matters less, and what cannot be used now.
-    pub dim: Color,
-    pub off: Color,
-    /// Sunk: lists, and fields to type in.
-    pub list: Color,
-    pub field: Color,
-    /// Raised: cards, menus, questions.
-    pub card: Color,
-    pub good: Color,
-    pub warn: Color,
-    pub bad: Color,
-}
-impl Pal {
-    pub fn new(dark: bool, accent: Color) -> Pal {
-        let white = Color::WHITE;
-        let on_accent = if accent.contrast(rgb(0x101014)) > accent.contrast(white) { rgb(0x101014) } else { white };
-        if dark {
-            let (bg, text, dim) = (rgb(0x161618), rgb(0xf5f5f7), rgb(0x8e8e93));
-            Pal {
-                dark,
-                bg,
-                line: rgb(0x2e2e32),
-                hover: rgb(0x242428),
-                active: rgb(0x2c2c31),
-                accent,
-                on_accent,
-                text,
-                dim,
-                off: dim.mix(bg, 0.45),
-                list: bg.mix(Color::BLACK, 0.22),
-                field: bg.mix(Color::BLACK, 0.35),
-                card: bg.mix(text, 0.06),
-                good: rgb(0x30d158),
-                warn: rgb(0xffd60a),
-                bad: rgb(0xff453a),
-            }
-        } else {
-            let (bg, text, dim) = (rgb(0xf3f3f3), rgb(0x1a1a1a), rgb(0x616161));
-            Pal {
-                dark,
-                bg,
-                line: rgb(0xe0e0e0),
-                hover: rgb(0xeaeaea),
-                active: rgb(0xdcdcdc),
-                accent,
-                on_accent,
-                text,
-                dim,
-                off: dim.mix(bg, 0.45),
-                list: white,
-                field: bg.mix(text, 0.06),
-                card: white,
-                good: rgb(0x16a34a),
-                warn: rgb(0xb7791f),
-                bad: rgb(0xd92d20),
-            }
-        }
-    }
-}
 
 pub fn rgba(c: Color) -> gdk::RGBA {
     gdk::RGBA::new(c.r, c.g, c.b, c.a)
@@ -145,8 +72,7 @@ fn read() -> Pal {
     // An older GNOME has no colour of its own.
     let chosen = |key: &str| system.as_ref().filter(|s| s.settings_schema().is_some_and(|x| x.has_key(key))).map(|s| s.string(key)).unwrap_or_default();
     let dark = is_dark(OWN.get().unwrap_or(look.theme), &chosen("color-scheme"));
-    let accent = Color::parse(&look.accent).unwrap_or_else(|| gnome_accent(&chosen("accent-color")));
-    Pal::new(dark, accent)
+    Pal::new(dark, app_accent(&look.accent, gnome_accent(&chosen("accent-color"))))
 }
 /// As the bar has it. `default` is what Ubuntu begins with, and it is light.
 fn is_dark(theme: Theme, system: &str) -> bool {
@@ -156,20 +82,6 @@ fn is_dark(theme: Theme, system: &str) -> bool {
         Theme::Auto => system == "prefer-dark",
     }
 }
-fn gnome_accent(name: &str) -> Color {
-    rgb(match name {
-        "teal" => 0x2190a4,
-        "green" => 0x3a944a,
-        "yellow" => 0xc88800,
-        "orange" => 0xed5b00,
-        "red" => 0xe62d42,
-        "pink" => 0xd56199,
-        "purple" => 0x9141ac,
-        "slate" => 0x6f8396,
-        _ => 0x0a84ff,
-    })
-}
-
 pub(crate) fn start() {
     let provider = gtk::CssProvider::new();
     if let Some(d) = gdk::Display::default() {
@@ -227,7 +139,7 @@ fn sheet() {
 fn base(p: &Pal) -> String {
     let (bg, line, hover, active, accent, on) = (css(p.bg), css(p.line), css(p.hover), css(p.active), css(p.accent), css(p.on_accent));
     let (text, dim, off, list, field, card, bad) = (css(p.text), css(p.dim), css(p.off), css(p.list), css(p.field), css(p.card), css(p.bad));
-    let (press, chosen, edge) = (css(p.active.mix(p.text, 0.06)), css(p.accent.alpha(0.35)), css(p.text.alpha(0.10)));
+    let (press, chosen, edge) = (css(p.active.mix(p.text, 0.06)), css(p.accent.alpha(0.35)), css(p.edge()));
     format!(
         "
 window.smooth {{ background: {bg}; color: {text}; font-family: Selawik, sans-serif; font-size: 13px; border-radius: 12px; }}

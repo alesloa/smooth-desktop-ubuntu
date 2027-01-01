@@ -2,7 +2,7 @@
 use smooth_kit::theme::{css, Pal};
 
 pub fn sheet(p: &Pal) -> String {
-    let (line, hover, active, off, field, dim) = (css(p.line), css(p.hover), css(p.active), css(p.off), css(p.field.mix(p.text, if p.dark { 0.09 } else { 0.0 })), css(p.dim));
+    let (line, hover, active, off, field, dim) = (css(p.line), css(p.hover), css(p.active), css(p.off), css(p.search()), css(p.dim));
     format!(
         "
 .smooth .band {{ min-height: 51px; border-bottom: 1px solid {line}; padding: 0 12px 0 20px; }}

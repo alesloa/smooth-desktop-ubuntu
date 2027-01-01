@@ -114,22 +114,6 @@ pub(crate) fn language_of(keyboard: &str) -> &str {
         other => other,
     }
 }
-/// What the names of the accent colours stand for in GNOME.
-fn accent(name: &str) -> Option<u32> {
-    Some(match name {
-        "blue" => 0x3584e4,
-        "teal" => 0x2190a4,
-        "green" => 0x3a944a,
-        "yellow" => 0xc88800,
-        "orange" => 0xed5b00,
-        "red" => 0xe62d42,
-        "pink" => 0xd56199,
-        "purple" => 0x9141ac,
-        "slate" => 0x6f8396,
-        "brown" => 0xb39169,
-        _ => return None,
-    })
-}
 pub fn system_look() -> SystemLook {
     SystemLook {
         dark: setting_text(LOOKS, "color-scheme").is_none_or(|c| c == "prefer-dark"),
@@ -137,7 +121,7 @@ pub fn system_look() -> SystemLook {
         animations: setting_on(LOOKS, "enable-animations") != Some(false),
         h24: setting_text(LOOKS, "clock-format").is_none_or(|f| f == "24h"),
         language: smooth_core::i18n::detect(&ui_language()),
-        accent: setting_text(LOOKS, "accent-color").and_then(|a| accent(&a)),
+        accent: setting_text(LOOKS, "accent-color").and_then(|a| smooth_core::color::gnome_accent(&a)),
     }
 }
 

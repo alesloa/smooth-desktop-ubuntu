@@ -1,12 +1,10 @@
 //! Cards with rows, as the settings of the bar have them: words on the left, and on the right what to do about them.
 use smooth_kit::gtk::{self, gdk, glib, pango, prelude::*};
 use smooth_kit::icon;
-use smooth_kit::theme::{self, css, Color};
+use smooth_kit::theme::{self, css};
 
 pub fn add_css() {
     theme::add_css(|p| {
-        let ink = if p.dark { Color::WHITE } else { Color::BLACK };
-        let card = p.bg.mix(ink, 0.05);
         format!(
             "
 .smooth .group {{ background: {}; border-radius: 14px; }}
@@ -25,16 +23,16 @@ pub fn add_css() {
 .smooth .segments button {{ background: transparent; color: {}; border-radius: 9px; min-height: 26px; font-size: 12px; }}
 .smooth .segments button.chosen {{ background: {}; color: {}; }}
 ",
-            css(card),
-            css(card.mix(ink, 0.07)),
-            css(card.mix(ink, 0.045)),
+            css(p.group()),
+            css(p.split()),
+            css(p.lit()),
             css(p.good),
             css(p.warn),
             css(p.bad),
             css(p.accent),
-            css(if p.dark { p.bg.mix(Color::BLACK, 0.35) } else { card.mix(ink, 0.05) }),
+            css(p.trough()),
             css(p.dim),
-            css(if p.dark { card.mix(ink, 0.13) } else { Color::WHITE }),
+            css(p.raised()),
             css(p.text)
         )
     });
