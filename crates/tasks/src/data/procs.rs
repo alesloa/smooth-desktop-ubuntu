@@ -346,6 +346,7 @@ impl One {
         let image = self.p.exe.as_ref().is_some_and(|e| e.starts_with("/tmp/.mount_")).then(|| get("environ").split('\0').find_map(|v| v.strip_prefix("APPIMAGE=").map(PathBuf::from))).flatten();
         let app = if pid == 1 { None } else { apps.find(&place, image.as_deref().or(self.p.exe.as_deref()), words) };
         self.p.shown = app.as_ref().is_some_and(|a| a.shown);
+        self.p.guest = app.as_ref().is_some_and(|a| a.guest);
         self.p.icon = app.as_ref().and_then(|a| a.icon.clone());
         self.p.app_name = app.as_ref().map(|a| a.name.clone()).filter(|n| !n.is_empty());
         self.p.app = app.map(|a| a.id);
@@ -374,10 +375,12 @@ impl One {
     }
 }
 
-/// What an app starts belongs to it as well, as long as it stays in the same group.
+/// What an app starts belongs to it as well, as long as it stays in the same group. That goes also for an app that another
+/// one has opened: the group would give what it starts to the other one.
 fn inherit(all: &mut [Proc]) {
     for i in 0..all.len() {
-        if all[i].app.is_some() || all[i].unit.is_none() {
+        let has = all[i].app.is_some();
+        if all[i].guest || all[i].unit.is_none() {
             continue;
         }
         let mut at = i;
@@ -386,8 +389,9 @@ fn inherit(all: &mut [Proc]) {
             if up == at || all[up].unit != all[i].unit {
                 break;
             }
-            if all[up].app.is_some() {
-                let from = all[up].clone();
+            let from = &all[up];
+            if from.guest || !has && from.app.is_some() {
+                let from = from.clone();
                 (all[i].app, all[i].app_name, all[i].icon, all[i].shown) = (from.app, from.app_name, from.icon, from.shown);
                 break;
             }
@@ -588,6 +592,14 @@ Anonymous:   1380 kB
             vec![p(1, 0, "init.scope", None), p(5, 1, "a.service", Some("a")), p(6, 5, "a.service", None), p(7, 6, "a.service", None), p(8, 7, "other.scope", None), p(9, 9, "a.service", None)];
         inherit(&mut all);
         assert_eq!(all.iter().map(|p| p.app.as_deref()).collect::<Vec<_>>(), [None, Some("a"), Some("a"), Some("a"), None, None]);
+    }
+    #[test]
+    fn what_a_guest_starts_belongs_to_the_guest() {
+        let p = |pid, ppid, app: &str, guest| Proc { pid, ppid, unit: Some("chat.scope".into()), app: Some(app.into()), guest, ..Default::default() };
+        // The chat has opened an editor, and that runs a shell with something in it.
+        let mut all = vec![p(5, 1, "chat", false), p(6, 5, "chat", false), p(7, 1, "editor", true), p(8, 7, "chat", false), p(9, 8, "chat", false)];
+        inherit(&mut all);
+        assert_eq!(all.iter().map(|p| p.app.as_deref().unwrap()).collect::<Vec<_>>(), ["chat", "chat", "editor", "editor", "editor"]);
     }
     #[test]
     fn what_ended_children_did_is_not_shown_twice() {
