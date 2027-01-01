@@ -462,6 +462,7 @@ mod tests {
             [&dir, &a, &b].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
             let host: Rc<dyn Host> = Rc::new(Nobody);
             crate::side::favorites::check(&host, &a, &b);
+            crate::menu::check(&host);
 
             let (h, f) = (host.clone(), a.clone());
             let s = Strip::new(|_| (), move |id| Some((h.clone(), if id == 1 { Location::Folder(f.clone()) } else { Location::Home })));

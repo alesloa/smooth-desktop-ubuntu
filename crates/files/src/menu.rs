@@ -761,6 +761,27 @@ fn of_folder(dir: &Path) -> Rows {
     ]
 }
 
+/// "Apply to all folders" and the rows of "Theme" as somebody picks them. It needs GTK, which only one test can have: see `window::strip`.
+#[cfg(test)]
+pub fn check(host: &Rc<dyn Host>) {
+    let (one, other) = (Location::Folder("/srv/one".into()), Location::Folder("/srv/other".into()));
+    let pick = |rows: Rows, text: &str| {
+        let cmd = rows.into_iter().find_map(|r| if let Row::Item(i) = r { i.cmd.filter(|_| i.text == text) } else { None });
+        let Some(Do::Call(f)) = cmd else { panic!("no row {text}") };
+        f(host);
+    };
+    let look = Look { view: View::List, ..prefs::look(&other) };
+    assert!(prefs::look(&other).view != View::List);
+    pick(views(&one, &look, &Settings::default()), extras::apply_all_text());
+    assert!(prefs::look(&other).view == View::List && prefs::look(&one).view == View::List);
+
+    let theme = |text: &str| {
+        let Row::Item(all) = themes() else { panic!("no themes") };
+        pick(all.sub, text);
+        smooth_kit::theme::pal().dark
+    };
+    assert_eq!((theme("Dark"), theme("Light"), theme("Dark")), (true, false, true), "the windows that are open change at once");
+}
 #[cfg(test)]
 mod tests {
     use super::*;

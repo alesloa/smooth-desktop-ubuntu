@@ -199,18 +199,19 @@ pub fn check(host: &Rc<dyn Host>, a: &Path, b: &Path) {
     let pane = super::SidePane::new(host.clone());
     let me = pane.0.clone();
     let rows = || me.rows.borrow().iter().map(|r| r.0.clone()).collect::<Vec<_>>();
-    let images = || {
-        fn count(w: &gtk::Widget) -> usize {
-            let mut n = usize::from(w.is::<gtk::Image>());
+    let many = |is: fn(&gtk::Widget) -> bool| {
+        fn count(w: &gtk::Widget, is: fn(&gtk::Widget) -> bool) -> usize {
+            let mut n = usize::from(is(w));
             let mut c = w.first_child();
             while let Some(w) = c {
-                n += count(&w);
+                n += count(&w, is);
                 c = w.next_sibling();
             }
             n
         }
-        count(me.list.upcast_ref())
+        count(me.list.upcast_ref(), is)
     };
+    let images = || many(|w| w.is::<gtk::Image>());
     let plain = rows().len();
     labels::set(a, Some(0)).unwrap();
     labels::set(b, Some(4)).unwrap();
@@ -228,6 +229,11 @@ pub fn check(host: &Rc<dyn Host>, a: &Path, b: &Path) {
     assert_eq!((y(a), y(b)), (0, 1));
     labels::move_to(b, 0).unwrap();
     assert_eq!((y(a), y(b)), (1, 0), "dragged above the other one");
+    let red = || many(|w| w.has_css_class("label-red"));
+    assert_eq!(red(), 1);
+    smooth_fs::places::pin(a, None);
+    assert_eq!(red(), 2, "the star, and a spot at the pinned folder");
+    smooth_fs::places::unpin(a);
     labels::set(a, None).unwrap();
     labels::set(b, None).unwrap();
     assert_eq!(rows().len(), plain);
