@@ -206,3 +206,48 @@ mod tests {
         assert_eq!(name(&Location::Recent, None), "", "it keeps its sign");
     }
 }
+
+/// What labels do to a side pane. It needs GTK, which only one test can have: see `window::strip`.
+#[cfg(test)]
+pub fn check(host: &Rc<dyn Host>, a: &Path, b: &Path) {
+    let pane = super::SidePane::new(host.clone());
+    let me = pane.0.clone();
+    let rows = || me.rows.borrow().iter().map(|r| r.0.clone()).collect::<Vec<_>>();
+    let images = || {
+        fn count(w: &gtk::Widget) -> usize {
+            let mut n = usize::from(w.is::<gtk::Image>());
+            let mut c = w.first_child();
+            while let Some(w) = c {
+                n += count(&w);
+                c = w.next_sibling();
+            }
+            n
+        }
+        count(me.list.upcast_ref())
+    };
+    let plain = rows().len();
+    labels::set(a, Some(0)).unwrap();
+    labels::set(b, Some(4)).unwrap();
+    assert_eq!(rows().len(), plain + 2, "they are there at once");
+    let favourite = |p: &Path| me.rows.borrow().iter().find(|r| r.0.folder() == Some(p)).map(|r| r.1.clone()).unwrap();
+    let star = |p: &Path| line(favourite(p).downcast_ref().unwrap()).and_then(|l| l.first_child()).unwrap();
+    assert!(star(a).has_css_class("label-red") && star(b).has_css_class("label-blue"));
+    let y = |p: &Path| {
+        let (mut n, mut w) = (0, favourite(p).prev_sibling());
+        while let Some(x) = w {
+            (n, w) = (n + 1, x.prev_sibling());
+        }
+        n
+    };
+    assert_eq!((y(a), y(b)), (0, 1));
+    labels::move_to(b, 0).unwrap();
+    assert_eq!((y(a), y(b)), (1, 0), "dragged above the other one");
+    labels::set(a, None).unwrap();
+    labels::set(b, None).unwrap();
+    assert_eq!(rows().len(), plain);
+    assert_eq!(images(), 0);
+    extras::change(|e| e.coloured = true);
+    assert!(images() >= 3, "home, the trash and this computer at least");
+    extras::change(|e| e.coloured = false);
+    assert_eq!(images(), 0);
+}

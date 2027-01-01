@@ -6,7 +6,7 @@ mod a11y;
 mod canvas;
 mod columns;
 mod drag;
-mod extra;
+pub(crate) mod extra;
 mod geom;
 mod input;
 mod model;

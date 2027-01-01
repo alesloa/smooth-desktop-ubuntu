@@ -416,7 +416,7 @@ impl Inner {
         let to = self.hands.roll.to.get().unwrap_or(a.value());
         // Turned back, it does not finish the way it was on.
         let to = if (to - a.value()) * by < 0.0 { a.value() } else { to };
-        if self.extras.get().smooth {
+        if self.glides() {
             self.roll_to(&a, to + by * step);
         } else {
             self.roll_stop();

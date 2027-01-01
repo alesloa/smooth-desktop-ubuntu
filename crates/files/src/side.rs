@@ -1,5 +1,5 @@
 //! The pane on the left: places, pinned folders, drives with how full they are.
-mod favorites;
+pub(crate) mod favorites;
 
 use crate::window::names;
 use crate::{drops, labels, menu, Cmd, Host, How};

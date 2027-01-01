@@ -187,7 +187,7 @@ impl Inner {
                 s.pop();
             }
             if let Some(r) = self.box_of(i).filter(|_| hot || on) {
-                self.paint_box(s, &self.canvas, &p, &r, on);
+                self.paint_box(s, &p, &r, on);
             }
         });
         *self.made.glow.borrow_mut() = glow;
@@ -497,7 +497,7 @@ impl Inner {
             }
         }
         if let Some(r) = self.box_of_all() {
-            self.paint_box(s, &self.head, &p, &r, self.all_chosen());
+            self.paint_box(s, &p, &r, self.all_chosen());
         }
         if let Some(d) = drag.as_ref().filter(|d| d.moving && matches!(d.spot, columns::Spot::Title(_))) {
             let x: f64 = widths[..d.gap.min(widths.len())].iter().sum();

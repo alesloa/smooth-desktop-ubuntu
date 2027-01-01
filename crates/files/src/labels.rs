@@ -160,9 +160,20 @@ pub fn css(_: &theme::Pal) -> String {
     };
     format!(".smooth .spot {{ border-radius: 4px; min-width: 8px; min-height: 8px; }}\n{}", COLORS.iter().map(one).collect::<String>())
 }
+/// A tick in a square of 16 pixels. The sign for it is too thin to be seen on a colour.
+pub fn tick(s: &gtk::Snapshot, x: f32, y: f32, c: Color) {
+    let way = gsk::PathBuilder::new();
+    way.move_to(x + 4.6, y + 8.3);
+    way.line_to(x + 7.0, y + 10.7);
+    way.line_to(x + 11.4, y + 5.7);
+    let pen = gsk::Stroke::new(1.6);
+    pen.set_line_cap(gsk::LineCap::Round);
+    pen.set_line_join(gsk::LineJoin::Round);
+    s.append_stroke(&way.to_path(), &pen, &theme::rgba(c));
+}
 /// The spot for a menu, with a tick if it is the one the folder has.
 fn picture(color: usize, ticked: bool) -> Option<gdk::Paintable> {
-    if !gtk::is_initialized() {
+    if !gtk::is_initialized_main_thread() {
         return None;
     }
     let s = gtk::Snapshot::new();
@@ -171,14 +182,7 @@ fn picture(color: usize, ticked: bool) -> Option<gdk::Paintable> {
     s.append_color(&theme::rgba(rgb(COLORS[color].1)), &round);
     s.pop();
     if ticked {
-        let tick = gsk::PathBuilder::new();
-        tick.move_to(5.0, 8.3);
-        tick.line_to(7.2, 10.5);
-        tick.line_to(11.2, 5.9);
-        let pen = gsk::Stroke::new(1.5);
-        pen.set_line_cap(gsk::LineCap::Round);
-        pen.set_line_join(gsk::LineJoin::Round);
-        s.append_stroke(&tick.to_path(), &pen, &theme::rgba(Color::WHITE));
+        tick(&s, 0.0, 0.0, Color::WHITE);
     }
     s.to_paintable(Some(&graphene::Size::new(16.0, 16.0)))
 }

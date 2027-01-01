@@ -10,7 +10,7 @@ use smooth_fs::prefs::View;
 use smooth_fs::Entry;
 use smooth_kit::gtk::{self, prelude::*};
 use smooth_kit::theme::rgb;
-use smooth_kit::{Color, Pal};
+use smooth_kit::{anim, Color, Pal};
 use std::rc::Rc;
 
 const BOX: f64 = 16.0;
@@ -100,6 +100,10 @@ impl Inner {
         self.canvas.queue_draw();
         self.head.queue_draw();
     }
+    /// The wheel moves the files step by step when Ubuntu shows no animations, too.
+    pub(super) fn glides(&self) -> bool {
+        self.extras.get().smooth && anim::enabled()
+    }
     /// How far the icon moves to the right for the box before it.
     pub(super) fn aside(&self) -> f64 {
         if self.extras.get().boxes {
@@ -157,15 +161,13 @@ impl Inner {
         self.choose(|c, items| c.ids = if none { Default::default() } else { items.iter().map(|i| i.id).collect() });
         true
     }
-    pub(super) fn paint_box(&self, s: &gtk::Snapshot, on: &impl IsA<gtk::Widget>, p: &Pal, r: &Rect, checked: bool) {
+    pub(super) fn paint_box(&self, s: &gtk::Snapshot, p: &Pal, r: &Rect, checked: bool) {
         if !checked {
             fill(s, r, p.list, 4.0);
             return outline(s, r, p.dim, 4.0, 1.0);
         }
         fill(s, r, p.accent, 4.0);
-        let l = sign(on, "checkmark", 11);
-        let (w, h) = l.pixel_size();
-        text(s, &l, r.x + (r.w - f64::from(w)) / 2.0, r.y + (r.h - f64::from(h)) / 2.0, p.list);
+        crate::labels::tick(s, r.x as f32, r.y as f32, p.on_accent);
     }
     /// `r`: the square the picture stands in.
     pub(super) fn paint_badge(&self, s: &gtk::Snapshot, p: &Pal, item: &Item, r: &Rect) {
@@ -258,4 +260,116 @@ mod tests {
         snug(&mut w, Some(0), 0.0);
         assert_eq!(w, [330.0, 150.0, 140.0, 90.0]);
     }
+}
+
+/// What the switches do to a view with files in it. It needs GTK, which only one test can have: see `window::strip`.
+#[cfg(test)]
+pub fn check(host: &Rc<dyn crate::Host>, dir: &std::path::Path) {
+    use crate::extras;
+    use smooth_fs::Location;
+    use smooth_kit::{glib, gsk, theme};
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "waited in vain: {what}");
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    for name in ["a.png", "b.txt", "c.zip", "d.rs"] {
+        std::fs::write(dir.join(name), "x").unwrap();
+    }
+    let v = super::FolderView::new(host.clone());
+    v.show(&Location::Folder(dir.into()), vec![]);
+    let me = v.0.clone();
+    until("the files", &|| me.usable() && me.shown.borrow().items.len() == 4);
+    let _ = me.root.measure(gtk::Orientation::Horizontal, -1);
+    me.root.allocate(900, 500, -1, None);
+    let see = |view: View| {
+        let look = smooth_fs::prefs::Look { view, ..me.look.borrow().clone() };
+        me.take_look(look);
+        me.root.allocate(900, 500, -1, None);
+    };
+    // How often a colour is painted.
+    let colours = |c: Color| {
+        fn count(n: &gsk::RenderNode, c: &gtk::gdk::RGBA) -> usize {
+            let of = |n: gsk::RenderNode| count(&n, c);
+            let near = |a: f32, b: f32| (a - b).abs() < 0.002;
+            if let Some(n) = n.downcast_ref::<gsk::ColorNode>() {
+                let k = n.color();
+                return usize::from(near(k.red(), c.red()) && near(k.green(), c.green()) && near(k.blue(), c.blue()) && near(k.alpha(), c.alpha()));
+            }
+            if let Some(n) = n.downcast_ref::<gsk::ContainerNode>() {
+                return (0..n.n_children()).map(|i| of(n.child(i))).sum();
+            }
+            if let Some(n) = n.downcast_ref::<gsk::RoundedClipNode>() {
+                return of(n.child());
+            }
+            if let Some(n) = n.downcast_ref::<gsk::ClipNode>() {
+                return of(n.child());
+            }
+            if let Some(n) = n.downcast_ref::<gsk::TransformNode>() {
+                return of(n.child());
+            }
+            n.downcast_ref::<gsk::OpacityNode>().map_or(0, |n| of(n.child()))
+        }
+        let s = gtk::Snapshot::new();
+        // Another folder fades in.
+        me.made.came.set(-1_000_000);
+        me.paint(&s);
+        s.to_node().map_or(0, |n| count(&n, &theme::rgba(c)))
+    };
+    let p = theme::pal();
+
+    see(View::Details);
+    let odd = stripe(&p, 1).unwrap();
+    assert_eq!(colours(odd), 0);
+    extras::change(|e| e.stripes = true);
+    assert_eq!(colours(odd), 2, "two rows of four");
+    see(View::Icons);
+    assert_eq!(colours(odd), 0, "only the details have rows");
+
+    let plate = if p.dark { p.bg.mix(Color::BLACK, 0.35) } else { p.card };
+    assert_eq!(colours(plate), 0);
+    extras::change(|e| e.badges = true);
+    assert_eq!(colours(plate), 3, "all but the program text");
+
+    for view in [View::Icons, View::List, View::Details] {
+        see(view);
+        let x = me.icon_x(0.0);
+        assert_eq!((me.box_of(0), me.box_of_all(), me.press_box(0, 20.0, 15.0)), (None, None, false), "{view:?}");
+        extras::change(|e| e.boxes = true);
+        assert_eq!(me.icon_x(0.0), x + ASIDE);
+        let at = |i: usize| me.box_of(i).map(|r| (r.x + 8.0, r.y + 8.0)).unwrap();
+        let press = |i: usize| me.press_box(i, at(i).0, at(i).1);
+        assert!(press(1) && press(3));
+        assert_eq!(v.selection().len(), 2, "{view:?}: without Ctrl");
+        assert!(press(1) && v.selection().len() == 1 && me.chosen.borrow().focus == me.shown.borrow().items.get(1).map(|i| i.id));
+        assert!(!me.press_box(1, at(1).0 + 30.0, at(1).1), "beside the box it is a press on the file");
+        v.select_none();
+        extras::change(|e| e.boxes = false);
+    }
+    extras::change(|e| e.boxes = true);
+    let all = me.box_of_all().unwrap();
+    assert!(!me.press_box_of_all(all.x + 60.0, all.y) && v.selection().is_empty());
+    assert!(me.press_box_of_all(all.x + 8.0, all.y + 8.0) && me.all_chosen() && v.selection().len() == 4);
+    assert!(me.press_box_of_all(all.x + 8.0, all.y + 8.0) && v.selection().is_empty());
+
+    let wide = |k: usize| me.widths.borrow()[k];
+    let (name, date) = (wide(0), wide(1));
+    assert!((me.widths.borrow().iter().sum::<f64>() - 900.0).abs() < 1.0);
+    extras::change(|e| e.fitted = true);
+    assert!(wide(0) < name && wide(0) >= NAME.0 && wide(1) == date, "{:?}", me.widths.borrow());
+    assert!(me.plan.borrow().rect(0).w < 900.0, "the rows end where the columns do");
+    let from = me.widths.borrow().clone();
+    me.drag_fitted(1, &from, date + 20.0);
+    assert_eq!((wide(0), wide(1), wide(2)), (from[0], date + 20.0, from[2]), "a drag changes one column");
+    let end: f64 = me.widths.borrow().iter().sum();
+    assert_eq!(me.title_spot(end - 1.0), Some(columns::Spot::Divider(3)), "and the last one has a divider");
+    extras::change(|e| e.fitted = false);
+    assert!((me.widths.borrow().iter().sum::<f64>() - 900.0).abs() < 1.0);
+
+    assert_eq!(me.glides(), anim::enabled(), "on from the start, if Ubuntu moves at all");
+    extras::change(|e| e.smooth = false);
+    assert!(!me.glides());
 }

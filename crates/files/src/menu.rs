@@ -34,6 +34,15 @@ fn switch(text: impl Into<String>, sign: &'static str, on: bool, flip: fn(&mut S
 fn extra((text, sign, field): extras::Switch) -> Item<Do> {
     call(text, sign, move |_| extras::change(|e| *field(e) ^= true)).checked(*field(&mut extras::extras()))
 }
+/// For a folder in the list. One in an archive, or one that only has an address, is no folder that could be remembered.
+fn label_of(e: &Entry) -> Option<Row<Do>> {
+    (e.folder && e.inside.is_none() && e.path.is_absolute()).then(|| label(&e.path))
+}
+fn themes() -> Row<Do> {
+    let now = extras::extras().theme;
+    let rows = extras::themes().map(|(own, text)| Item::new(text, Do::Call(Rc::new(move |_: &Rc<dyn Host>| extras::change(|e| e.theme = own)))).checked(own == now).into());
+    Item::more(extras::theme_text(), rows.into()).sign("color").into()
+}
 /// "Color label" for a folder.
 fn label(dir: &Path) -> Row<Do> {
     let dir = Rc::new(dir.to_path_buf());
@@ -299,10 +308,7 @@ fn items(all: &[Entry], at: &Location, disk: &Disk) -> Rows {
     m.extend(code(all.to_vec()));
     if let Some(e) = folder {
         m.push(if places::is_pinned(&e.path) { run(unpin_text(), "pin_off", Cmd::Unpin(e.path.clone())) } else { run(t!("Закрепить в быстром доступе", "Pin to Quick access", ar: "التثبيت في الوصول السريع", ja: "クイック アクセスにピン留め", pt: "Fixar no Acesso rápido", zh: "固定到快速访问", es: "Anclar a Acceso rápido", de: "An Schnellzugriff anheften", fr: "Épingler à l’accès rapide", tr: "Hızlı erişime sabitle", tw: "釘選到快速存取", uk: "Закріпити у швидкому доступі", pl: "Przypnij do Szybkiego dostępu"), "pin", Cmd::Pin(e.path.clone())) }.into());
-        // What is in an archive or far away by an address has no folder here to remember.
-        if e.inside.is_none() && e.path.is_absolute() {
-            m.push(label(&e.path));
-        }
+        m.extend(label_of(e));
     }
     m.extend(scripts(&disk.scripts, all, at));
     m.push(Row::Line);
@@ -685,6 +691,7 @@ fn views(at: &Location, look: &Look, set: &Settings) -> Rows {
         // These pages have one look, but the side pane stands beside them as well.
         m = extras::switches().into_iter().filter(|x| x.1 == "color").map(|x| extra(x).into()).collect();
     }
+    m.push(themes());
     m.push(Row::Line);
     m.push(run(t!("Боковая панель", "Side pane", ja: "サイド ウィンドウ", pt: "Painel lateral", zh: "侧边栏", es: "Panel lateral", de: "Seitenleiste", fr: "Volet latéral", tr: "Yan bölme", tw: "側邊窗格", uk: "Бічна панель", pl: "Panel boczny"), "panel_left", Cmd::SidePane).checked(set.side_pane).into());
     m.push(run(t!("Панель сведений", "Details pane", ja: "詳細ウィンドウ", pt: "Painel de detalhes", zh: "详细信息窗格", es: "Panel de detalles", de: "Detailbereich", fr: "Volet Détails", tr: "Ayrıntılar bölmesi", tw: "詳細資料窗格", ko: "세부 정보 창", uk: "Панель відомостей", ar: "جزء التفاصيل", pl: "Okienko szczegółów"), "panel_right", Cmd::DetailsPane).checked(set.details_pane).into());
@@ -804,6 +811,32 @@ mod tests {
         assert_eq!(ticked(Look::default()), "Ctrl+Shift+2");
         assert_eq!(ticked(Look { zoom: 64, ..Look::default() }), "Ctrl+Shift+3");
         assert_eq!(ticked(Look { view: View::Details, ..Look::default() }), "Ctrl+Shift+6");
+    }
+    #[test]
+    fn the_view_menu_has_all_switches_and_each_is_ticked_when_it_is_on() {
+        let rows = |at: &Location| views(at, &Look::default(), &Settings::default());
+        let (folder, all) = (Location::Folder("/srv".into()), |r: &Rows| extras::switches().iter().filter(|s| texts(r).iter().any(|t| t == s.0)).count());
+        assert_eq!(all(&rows(&folder)), extras::switches().len());
+        let has = |at: &Location, text: &str| texts(&rows(at)).iter().any(|t| t == text);
+        assert!(has(&folder, "Apply to all folders") && has(&folder, "Theme") && has(&Location::Trash, "Apply to all folders"));
+        assert!(!has(&Location::Computer, "Apply to all folders") && !has(&Location::Computer, "Item check boxes") && !has(&Location::Computer, "Large icons"));
+        assert!(has(&Location::Computer, "Colored icons in the left pane") && has(&Location::Computer, "Side pane"));
+        for s in extras::switches() {
+            let on = |r: Rows| r.iter().find_map(|r| if let Row::Item(i) = r { (i.text == s.0).then_some(i.checked?) } else { None });
+            crate::home::with(|| {
+                let was = on(rows(&folder)).unwrap();
+                extras::change(|e| *(s.2)(e) ^= true);
+                assert_eq!(on(rows(&folder)), Some(!was), "{}", s.0);
+                extras::change(|e| *(s.2)(e) ^= true);
+            });
+        }
+    }
+    #[test]
+    fn a_folder_can_get_a_colour_but_no_file_and_nothing_in_an_archive() {
+        let dir = Entry { path: "/x/dir".into(), name: "dir".into(), folder: true, ..Entry::default() };
+        assert_eq!(texts(&label_of(&dir).into_iter().collect()), ["Color label"]);
+        assert!(label_of(&Entry { folder: false, ..dir.clone() }).is_none());
+        assert!(label_of(&Entry { inside: Some("dir".into()), ..dir.clone() }).is_none() && label_of(&Entry { path: "dir".into(), ..dir }).is_none());
     }
     #[test]
     fn scripts_get_what_nautilus_gives_them() {

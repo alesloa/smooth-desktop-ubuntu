@@ -431,6 +431,54 @@ fn css(p: &theme::Pal) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Cmd, How};
+    use smooth_fs::Entry;
+
+    struct Nobody;
+    impl Host for Nobody {
+        fn window(&self) -> gtk::Window {
+            gtk::Window::new()
+        }
+        fn location(&self) -> Location {
+            Location::Home
+        }
+        fn selection(&self) -> Vec<Entry> {
+            vec![]
+        }
+        fn go(&self, _: Location, _: How) {}
+        fn run(&self, _: Cmd) {}
+        fn toast(&self, _: &str) {}
+    }
+    /// All that needs GTK, since only one thread can have it. Without a display there is nothing to test. No window opens.
+    #[test]
+    fn labels_and_switches_change_what_is_shown() {
+        crate::home::with(|| {
+            if gtk::init().is_err() {
+                return;
+            }
+            smooth_kit::start();
+            let dir = smooth_kit::store::root().join("files");
+            let (a, b) = (dir.join("a"), dir.join("b"));
+            [&dir, &a, &b].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
+            let host: Rc<dyn Host> = Rc::new(Nobody);
+            crate::side::favorites::check(&host, &a, &b);
+
+            let (h, f) = (host.clone(), a.clone());
+            let s = Strip::new(|_| (), move |id| Some((h.clone(), if id == 1 { Location::Folder(f.clone()) } else { Location::Home })));
+            s.set(&[(1, "a".into(), "a".into()), (2, "Home".into(), "".into())], 0, false);
+            let spot = |i: usize| (s.chips.borrow()[i].spot.is_visible(), s.chips.borrow()[i].spot.has_css_class("label-green"));
+            assert_eq!((spot(0), spot(1)), ((false, false), (false, false)));
+            labels::set(&a, Some(3)).unwrap();
+            assert_eq!((spot(0), spot(1)), ((true, true), (false, false)));
+            assert!(s.chips.borrow()[0].root.has_css_class("active"), "it is still the one in front");
+            labels::set(&a, None).unwrap();
+            assert_eq!(spot(0), (false, false));
+
+            std::fs::remove_dir_all(&a).unwrap();
+            std::fs::remove_dir_all(&b).unwrap();
+            crate::view::extra::check(&host, &dir);
+        });
+    }
 
     #[test]
     fn tabs_share_the_room() {

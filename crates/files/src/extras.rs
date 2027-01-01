@@ -1,8 +1,30 @@
 //! What the View menu can turn on beside the settings in `prefs`. Kept with `kit::store`.
 use serde::{Deserialize, Serialize};
+use smooth_kit::theme::{self, Theme};
 use smooth_kit::{store, t};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+
+/// The colours of the file manager alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Own {
+    #[default]
+    Bar,
+    Ubuntu,
+    Dark,
+    Light,
+}
+impl Own {
+    fn theme(self) -> Option<Theme> {
+        match self {
+            Own::Bar => None,
+            Own::Ubuntu => Some(Theme::Auto),
+            Own::Dark => Some(Theme::Dark),
+            Own::Light => Some(Theme::Light),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -19,10 +41,11 @@ pub struct Extras {
     pub coloured: bool,
     /// A small sign on a file says what kind it is.
     pub badges: bool,
+    pub theme: Own,
 }
 impl Default for Extras {
     fn default() -> Extras {
-        Extras { boxes: false, stripes: false, fitted: false, smooth: true, coloured: false, badges: false }
+        Extras { boxes: false, stripes: false, fitted: false, smooth: true, coloured: false, badges: false, theme: Own::Bar }
     }
 }
 const FILE: &str = "files-view.toml";
@@ -34,8 +57,9 @@ thread_local! {
 }
 pub fn extras() -> Extras {
     NOW.get().unwrap_or_else(|| {
-        let e = store::load(FILE);
+        let e: Extras = store::load(FILE);
         NOW.set(Some(e));
+        theme::set_own(e.theme.theme());
         e
     })
 }
@@ -49,6 +73,7 @@ pub fn change(f: impl FnOnce(&mut Extras)) {
     }
     NOW.set(Some(e));
     store::save(FILE, &e);
+    theme::set_own(e.theme.theme());
     ON_CHANGE.with_borrow(Clone::clone).iter().for_each(|f| f(e));
 }
 pub fn on_change(f: impl Fn(Extras) + 'static) {
@@ -91,6 +116,29 @@ pub fn switches() -> [Switch; 6] {
         ),
     ]
 }
+pub fn theme_text() -> &'static str {
+    t!("Тема", "Theme", ar: "السمة", ja: "テーマ", pt: "Tema", zh: "主题", es: "Tema", de: "Design", fr: "Thème", tr: "Tema", tw: "佈景主題", ko: "테마", uk: "Тема", pl: "Motyw")
+}
+pub fn themes() -> [(Own, &'static str); 4] {
+    [
+        (
+            Own::Bar,
+            t!("Как у панели", "Same as the bar", ar: "مثل الشريط", ja: "バーと同じ", pt: "Igual à barra", zh: "与任务栏相同", es: "Igual que la barra", de: "Wie die Leiste", fr: "Comme la barre", tr: "Çubukla aynı", tw: "與工作列相同", ko: "작업 표시줄과 동일", uk: "Як у панелі", pl: "Taki sam jak pasek"),
+        ),
+        (
+            Own::Ubuntu,
+            t!("Как в Ubuntu", "Like Ubuntu", ar: "مثل Ubuntu", ja: "Ubuntu に合わせる", pt: "Como o Ubuntu", zh: "跟随 Ubuntu", es: "Como Ubuntu", de: "Wie Ubuntu", fr: "Comme Ubuntu", tr: "Ubuntu gibi", tw: "跟隨 Ubuntu", ko: "Ubuntu에 맞춤", uk: "Як в Ubuntu", pl: "Jak Ubuntu", it: "Come Ubuntu"),
+        ),
+        (
+            Own::Dark,
+            t!("Тёмная", "Dark", ar: "داكن", ja: "ダーク", pt: "Escuro", zh: "深色", es: "Oscuro", de: "Dunkel", fr: "Sombre", tr: "Koyu", tw: "深色", ko: "어둡게", uk: "Темна", pl: "Ciemny", it: "Scuro"),
+        ),
+        (
+            Own::Light,
+            t!("Светлая", "Light", ar: "فاتح", ja: "ライト", pt: "Claro", zh: "浅色", es: "Claro", de: "Hell", fr: "Clair", tr: "Açık", tw: "淺色", ko: "밝게", uk: "Світла", pl: "Jasny", it: "Chiaro"),
+        ),
+    ]
+}
 pub fn apply_all_text() -> &'static str {
     t!("Применить ко всем папкам", "Apply to all folders", ar: "تطبيق على كل المجلدات", ja: "すべてのフォルダーに適用", pt: "Aplicar a todas as pastas", zh: "应用到所有文件夹", cs: "Použít na všechny složky", es: "Aplicar a todas las carpetas", de: "Für alle Ordner übernehmen", fr: "Appliquer à tous les dossiers", tr: "Tüm klasörlere uygula", tw: "套用到所有資料夾", ko: "모든 폴더에 적용", uk: "Застосувати до всіх тек", pl: "Zastosuj do wszystkich folderów")
 }
@@ -115,6 +163,17 @@ mod tests {
                 assert_eq!(extras(), e, "{name}: read from the file");
             });
         }
+    }
+    #[test]
+    fn the_theme_is_kept_and_read_again() {
+        crate::home::with(|| {
+            for (own, _) in themes() {
+                NOW.set(None);
+                change(|e| e.theme = own);
+                NOW.set(None);
+                assert_eq!(extras().theme, own);
+            }
+        });
     }
     #[test]
     fn who_listens_hears_of_a_change_once() {
