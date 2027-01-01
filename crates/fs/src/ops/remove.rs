@@ -4,6 +4,7 @@ use super::ctl::Stopped;
 use super::run::{already, End, Fail, Run};
 use super::sys::{self, Id};
 use super::tree::{count, go, outermost};
+use crate::trash::of_drive;
 use crate::undo::Act;
 use crate::Entry;
 use smooth_kit::gio::{self, prelude::*};
@@ -88,13 +89,8 @@ fn numbered(name: &OsStr, n: u32) -> OsString {
         OsString::from_vec([&b[..dot], format!(".{n}").as_bytes(), &b[dot..]].concat())
     }
 }
-fn of_drive(top: &Path) -> [PathBuf; 2] {
-    let uid = unsafe { libc::getuid() };
-    [top.join(".Trash").join(uid.to_string()), top.join(format!(".Trash-{uid}"))]
-}
 /// All of them that are ours: of the home folder and of each drive.
 pub(crate) fn trashes() -> Vec<PathBuf> {
-    let uid = unsafe { libc::getuid() };
     if off() {
         return vec![];
     }
@@ -104,7 +100,7 @@ pub(crate) fn trashes() -> Vec<PathBuf> {
     }
     let drives =
         sys::mounts().into_iter().filter(|(_, kind)| !matches!(kind.as_str(), "autofs" | "proc" | "sysfs" | "cgroup2" | "devpts" | "securityfs" | "debugfs" | "tracefs" | "bpf" | "pstore" | "nsfs"));
-    all.extend(drives.flat_map(|(at, _)| of_drive(&at)).filter(|d| d.symlink_metadata().is_ok_and(|m| m.is_dir() && m.uid() == uid)));
+    all.extend(drives.flat_map(|(at, _)| of_drive(&at)));
     all.sort();
     all.dedup();
     all

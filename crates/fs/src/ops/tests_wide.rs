@@ -128,6 +128,27 @@ fn stopped_in_the_middle() {
     }
 }
 
+/// A folder that is closed for writing is finished before the rest is.
+#[test]
+fn stopped_after_closed_folders() {
+    let d = Dir::new("stopped-closed");
+    let Some(far) = Dir::far("stopped-closed") else { return };
+    for n in 0..12 {
+        let at = d.join(format!("from/{n:02}"));
+        put(&at.join("small"), "a");
+        fs::write(at.join("big"), vec![1u8; 4 << 20]).unwrap();
+        fs::set_permissions(at, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    for work in [copy(&[d.join("from")], &far), mv(&[d.join("from")], &far)] {
+        let (o, _) = job_with(work, vec![], |c, e| {
+            if matches!(e, Event::Progress(p) if p.bytes > 16 << 20) {
+                c.stop()
+            }
+        });
+        assert!(o.stopped && all(&far).is_empty(), "{o:?} {:?}", all(&far));
+        assert_eq!(all(&d.join("from")).len(), 36);
+    }
+}
 #[test]
 fn a_pause_and_what_it_says_on_the_way() {
     let d = Dir::new("pause");
@@ -432,14 +453,14 @@ fn the_helper_and_what_it_refuses() {
     let helper = |before: &str| {
         let mut c = Command::new("sh");
         c.arg("-c")
-            .arg(format!("exec {before} env SMOOTH_TEST_JOB=\"$2\" PKEXEC_UID=$(id -u) \"$1\" --exact ops::tests_wide::as_the_helper --ignored --nocapture"))
+            .arg(format!("{before} env SMOOTH_TEST_JOB=\"$2\" SMOOTH_TEST_SUM=\"$3\" PKEXEC_UID=$(id -u) \"$1\" --exact ops::tests_wide::as_the_helper --ignored --nocapture"))
             .arg("sh")
             .arg(std::env::current_exe().unwrap());
         c
     };
     // Without the rights it does nothing.
     let steps = [copy(&a, &d.join("b"), Over::Ask)];
-    let Err(run::Fail::Say(s)) = through(&ctl, &steps, helper("")) else { panic!() };
+    let Err(run::Fail::Say(s)) = through(&ctl, &steps, helper("exec")) else { panic!() };
     assert!(s.contains("not given") && !d.join("b").exists());
     if unsafe { libc::geteuid() } == 0 || std::env::var_os("SMOOTH_TEST_SUDO").is_none() {
         return;
@@ -459,16 +480,40 @@ fn the_helper_and_what_it_refuses() {
         Step::Rename { from: root.join("deep"), to: root.join("deeper") },
         Step::File { at: root.join("empty"), like: None },
     ];
-    let bad = through(&ctl, &steps, helper("sudo -n")).unwrap();
+    let bad = through(&ctl, &steps, helper("exec sudo -n")).unwrap();
     assert!(bad.len() == 1 && bad[0].0 == a && bad[0].1.contains("Already exists"), "{bad:?}");
     let one = [Step::Delete { at: "/usr".into() }, Step::Delete { at: root.join("moved") }];
-    assert!(through(&ctl, &one, helper("sudo -n")).is_err(), "one bad step, and nothing is done");
+    assert!(through(&ctl, &one, helper("exec sudo -n")).is_err(), "one bad step, and nothing is done");
     sudo("chmod 755 \"$1\"");
     assert_eq!(all(&root), ["a", "deeper", "empty", "folder", "link", "moved"]);
     assert_eq!((text(root.join("a")), text(root.join("moved")), root.join("moved").metadata().unwrap().uid()), ("old\n".into(), "a".into(), 0));
+    // Another program of the user writes a job of its own while the password is being typed.
+    let other = serde_json::to_string(&[Step::Delete { at: root.join("deeper") }]).unwrap();
+    assert!(through(&ctl, &[Step::Folder { at: root.join("more") }], helper(&format!("printf %s '{other}' > \"$2\"; exec sudo -n"))).is_err());
+    assert_eq!(all(&root), ["a", "deeper", "empty", "folder", "link", "moved"]);
+    // Or it puts a link in the way, while the helper is busy with something else. One that was there before is no harm.
+    fs::write(d.join("big"), vec![1u8; 300 << 20]).unwrap();
+    put(&d.join("in/a"), "a");
+    symlink(d.join("in"), d.join("link")).unwrap();
+    let steps = [copy(&d.join("big"), &root.join("big"), Over::Ask), Step::Delete { at: d.join("link/a") }];
+    let bad = std::thread::scope(|t| {
+        t.spawn(|| {
+            while fs::read_dir(&root).unwrap().count() < 7 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            fs::rename(d.join("in"), d.join("in2")).unwrap();
+            symlink(&root, d.join("in")).unwrap();
+        });
+        through(&ctl, &steps, helper("exec sudo -n")).unwrap()
+    });
+    assert!(bad.len() == 1 && bad[0].1.contains("link in the way") && root.join("a").exists(), "{bad:?}");
+    fs::remove_file(d.join("in")).unwrap();
+    fs::rename(d.join("in2"), d.join("in")).unwrap();
+    let steps = [Step::Delete { at: d.join("link/a") }, Step::Delete { at: root.join("big") }];
+    assert!(through(&ctl, &steps, helper("exec sudo -n")).unwrap().is_empty() && !d.join("in/a").exists());
     // The same through a question: a folder that only the administrator may change.
     let steps = [copy(&a, &root.join("a"), Over::Replace)];
-    assert!(through(&ctl, &steps, helper("sudo -n")).unwrap().is_empty());
+    assert!(through(&ctl, &steps, helper("exec sudo -n")).unwrap().is_empty());
     assert_eq!(text(root.join("a")), "a");
     sudo("rm -r \"$1\"");
 }
@@ -478,7 +523,7 @@ fn the_helper_and_what_it_refuses() {
 fn as_the_helper() {
     let Some(job) = std::env::var_os("SMOOTH_TEST_JOB") else { return };
     println!();
-    std::process::exit(as_admin(Path::new(&job)));
+    std::process::exit(as_admin(Path::new(&job), &std::env::var("SMOOTH_TEST_SUM").unwrap_or_default()));
 }
 #[test]
 fn a_drive_that_goes_away() {
@@ -495,6 +540,48 @@ fn a_drive_that_goes_away() {
     assert_eq!(run.out.failed[1], ("/b".into(), "The drive is gone or does not answer".into()));
 }
 
+/// A drive that somebody has prepared: what looks like a trash leads to other files.
+#[test]
+fn a_trash_that_leads_elsewhere_keeps_them() {
+    let d = Dir::new("led-away");
+    let (can, own) = (d.join(format!(".Trash-{}", unsafe { libc::getuid() })), d.join("own"));
+    put(&own.join("letter"), "mine");
+    put(&own.join("note.trashinfo"), "mine");
+    fs::create_dir_all(&can).unwrap();
+    for n in ["files", "info", "expunged"] {
+        symlink(&own, can.join(n)).unwrap();
+    }
+    let (tx, _rx) = async_channel::unbounded();
+    let ctl = Ctl::new(1 << 51, tx, String::new());
+    remove::empty(&mut Run::new(&ctl), &crate::trash::of_drive(&d)).unwrap();
+    assert_eq!(all(&own), ["letter", "note.trashinfo"]);
+    // A real one is emptied, and a link in it is only a link.
+    ["files", "info", "expunged"].iter().for_each(|n| fs::remove_file(can.join(n)).unwrap());
+    fs::create_dir(can.join("files")).unwrap();
+    symlink(&own, can.join("files/link")).unwrap();
+    remove::empty(&mut Run::new(&ctl), &crate::trash::of_drive(&d)).unwrap();
+    assert_eq!((all(&can), all(&own).len()), (vec!["files".to_string()], 2));
+}
+/// By hand: `SMOOTH_TEST_DRIVE` is a folder on a drive where `a` and `A` are one name, such as a stick.
+#[test]
+#[ignore]
+fn names_that_become_one() {
+    let Some(at) = std::env::var_os("SMOOTH_TEST_DRIVE").map(PathBuf::from) else { return };
+    let d = Dir::new("one-name");
+    for moves in [false, true] {
+        for (n, t) in [("x/A", "first"), ("x/a", "second"), ("x/Dir/1", "1"), ("x/dir/1", "2")] {
+            put(&d.join(n), t);
+        }
+        let from = [d.join("x")];
+        let (o, asked) = job(if moves { mv(&from, &at) } else { copy(&from, &at) }, vec![(Answer::Replace, true)]);
+        println!("moves {moves}: asked {}, {o:?}\nthere: {:?}", asked.len(), all(&at));
+        let mut texts: Vec<String> = all(&at).iter().map(|n| at.join(n)).filter(|p| p.is_file()).map(text).collect();
+        texts.sort();
+        let _ = fs::remove_dir_all(at.join("x"));
+        assert_eq!(texts, ["1", "2", "first", "second"]);
+        assert!(asked.is_empty() && o.failed.is_empty(), "{asked:?} {o:?}");
+    }
+}
 /// By hand: `SMOOTH_TEST_DRIVE` is a folder on a small drive that may get full.
 #[test]
 #[ignore]

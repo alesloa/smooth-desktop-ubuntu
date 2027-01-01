@@ -2,6 +2,7 @@
 use crate::{drives, Cancel, Entry};
 use smooth_kit::glib;
 use std::ffi::OsStr;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -17,20 +18,24 @@ fn home() -> Can {
 }
 /// Those of the drives. Asks them, so never on the main thread.
 fn far() -> Vec<Can> {
+    drives::tops().into_iter().flat_map(|top| of_drive(&top).into_iter().map(move |dir| Can { dir, top: Some(top.clone()) })).collect()
+}
+/// The trash folders of a drive that are ours, and are what they seem. Somebody else can have prepared the drive: with a
+/// link in the place of `files`, emptying the trash would delete what the link leads to.
+pub(crate) fn of_drive(top: &Path) -> Vec<PathBuf> {
     // SAFETY: always works.
     let me = unsafe { libc::getuid() };
-    let mut all = vec![];
-    for top in drives::tops() {
-        let shared = top.join(".Trash");
-        // As the standard wants it: nobody else can have put a link there.
-        let good = shared.symlink_metadata().is_ok_and(|m| m.is_dir() && m.mode() & 0o1000 != 0);
-        for dir in [good.then(|| shared.join(me.to_string())), Some(top.join(format!(".Trash-{me}")))].into_iter().flatten() {
-            if dir.symlink_metadata().is_ok_and(|m| m.is_dir() && m.uid() == me) {
-                all.push(Can { dir, top: Some(top.clone()) });
-            }
-        }
-    }
-    all
+    let shared = top.join(".Trash");
+    // As the standard wants it: nobody else can have put a link there.
+    let good = shared.symlink_metadata().is_ok_and(|m| m.is_dir() && m.mode() & 0o1000 != 0);
+    let ours = |d: &PathBuf| d.symlink_metadata().is_ok_and(|m| m.is_dir() && m.uid() == me);
+    let leads_away = |d: &PathBuf| ["files", "info", "expunged"].iter().any(|n| d.join(n).is_symlink());
+    [good.then(|| shared.join(me.to_string())), Some(top.join(format!(".Trash-{me}")))].into_iter().flatten().filter(|d| ours(d) && !leads_away(d)).collect()
+}
+/// Whether this is a place on the drive, also when the links on the way are followed.
+fn stays(p: &Path, top: &Path) -> bool {
+    let real = p.ancestors().skip(1).find_map(|d| d.canonicalize().ok());
+    real.zip(top.canonicalize().ok()).is_some_and(|(p, top)| p.starts_with(top))
 }
 
 /// Everything in it, with `origin` and `deleted`. On a thread.
@@ -63,7 +68,8 @@ fn look_into(can: &Can, stop: &Cancel, one: &mut dyn FnMut(Entry)) {
         e.hidden = false;
         let mut info = f.file_name();
         info.push(".trashinfo");
-        if let Some((origin, deleted)) = std::fs::read(can.dir.join("info").join(info)).ok().and_then(|t| parse(&t, can.top.as_deref())) {
+        let note = note(&can.dir.join("info").join(info)).and_then(|t| parse(&t, can.top.as_deref()));
+        if let Some((origin, deleted)) = note.filter(|(p, _)| can.top.as_ref().is_none_or(|t| stays(p, t))) {
             if let Some(n) = origin.file_name() {
                 e.name = n.to_string_lossy().into_owned();
             }
@@ -76,6 +82,11 @@ fn look_into(can: &Can, stop: &Cancel, one: &mut dyn FnMut(Entry)) {
         e.sniff();
         one(e);
     }
+}
+fn note(at: &Path) -> Option<Vec<u8>> {
+    let mut text = vec![];
+    crate::ops::sys::open_file(at).ok()?.take(1 << 20).read_to_end(&mut text).ok()?;
+    Some(text)
 }
 /// The path and the day out of a `.trashinfo`.
 fn parse(text: &[u8], top: Option<&Path>) -> Option<(PathBuf, i64)> {
@@ -150,6 +161,29 @@ mod tests {
         assert_eq!(parse(b"Path=../../etc/x", Some(Path::new("/media/stick"))), None);
         assert_eq!(parse(b"Path=a", None), None);
         assert_eq!(parse(b"nothing", None), None);
+    }
+    #[test]
+    fn a_trash_that_somebody_has_prepared() {
+        let d = crate::entry::scratch("trash-prepared");
+        let (can, own) = (Can { dir: d.join("stick/.Trash-1000"), top: Some(d.join("stick")) }, d.join("own"));
+        for p in [&can.dir.join("files"), &can.dir.join("info"), &own] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        // Back to where it was would be a place that is not on the drive.
+        std::os::unix::fs::symlink(&own, d.join("stick/way")).unwrap();
+        std::fs::write(can.dir.join("files/a"), "text").unwrap();
+        std::fs::write(can.dir.join("info/a.trashinfo"), "[Trash Info]\nPath=way/a\n").unwrap();
+        std::fs::write(can.dir.join("files/b"), "text").unwrap();
+        std::fs::write(can.dir.join("files/c"), "text").unwrap();
+        std::fs::write(can.dir.join("info/c.trashinfo"), format!("[Trash Info]\nPath={}/c\n", own.display())).unwrap();
+        crate::entry::pipe(can.dir.join("info/b.trashinfo"));
+        let all = crate::entry::soon(move || {
+            let mut all = vec![];
+            look_into(&can, &Cancel::default(), &mut |e| all.push(e));
+            all
+        });
+        assert_eq!(all.iter().map(|e| e.origin.clone()).collect::<Vec<_>>(), [None, None, None]);
+        std::fs::remove_dir_all(d).unwrap();
     }
     #[test]
     fn a_trash_folder_is_listed_with_the_old_names() {

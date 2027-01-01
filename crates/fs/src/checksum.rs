@@ -33,7 +33,7 @@ impl Kind {
 }
 /// On a thread. `step` hears how many bytes are done.
 pub fn sum(path: &Path, kind: Kind, stop: &Cancel, step: &mut dyn FnMut(u64)) -> std::io::Result<String> {
-    let mut from = std::fs::File::open(path)?;
+    let mut from = crate::ops::sys::open_file(path)?;
     let mut sum: Box<dyn DynDigest> = match kind {
         Kind::Md5 => Box::new(md5::Md5::new()),
         Kind::Sha1 => Box::new(sha1::Sha1::new()),

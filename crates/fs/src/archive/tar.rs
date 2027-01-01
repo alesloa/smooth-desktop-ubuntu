@@ -1,10 +1,12 @@
 //! Tar, plain or packed with gzip, bzip2, xz, zstd. It has no list of what is in it: all of it is read, from the start.
 use super::{damaged, no_archive, Item, Kind, Source, Work};
 use crate::ops::run::Fail;
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Packed {
@@ -55,6 +57,24 @@ fn open<'a>(file: &Path, p: Packed, told: Told<'a>) -> io::Result<Box<dyn Read +
         }
     })
 }
+/// A name can be as long as it likes, and is read into memory. So no more than this may come between two files.
+const BETWEEN: u64 = 8 << 20;
+struct Fenced<R> {
+    from: R,
+    at: u64,
+    /// As far as it may be read.
+    end: Rc<Cell<u64>>,
+}
+impl<R: Read> Read for Fenced<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.at >= self.end.get() {
+            return Err(io::Error::other("a name without an end"));
+        }
+        let n = self.from.read(buf)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
 pub(super) fn head(file: &Path, p: Packed, go: &dyn Fn() -> bool) -> Result<Vec<Item>, Fail> {
     let mut all = vec![];
     each(file, p, &|_| go(), &mut |i, _| {
@@ -64,11 +84,15 @@ pub(super) fn head(file: &Path, p: Packed, go: &dyn Fn() -> bool) -> Result<Vec<
     Ok(all)
 }
 pub(super) fn each(file: &Path, p: Packed, told: Told, take: super::Take) -> Result<(), Fail> {
-    let mut a = ::tar::Archive::new(open(file, p, told).map_err(|e| wrong(e, no_archive()))?);
+    let end = Rc::new(Cell::new(BETWEEN));
+    let mut a = ::tar::Archive::new(Fenced { from: open(file, p, told).map_err(|e| wrong(e, no_archive()))?, at: 0, end: end.clone() });
     let mut at = 0;
     for e in a.entries().map_err(|e| wrong(e, no_archive()))? {
         let mut e = e.map_err(|e| wrong(e, if at == 0 { no_archive() } else { damaged() }))?;
         let (h, name) = (e.header(), e.path_bytes().into_owned());
+        // A file with holes says how long it is with them. In the archive it is shorter.
+        let long = if h.entry_type().is_gnu_sparse() { h.entry_size().unwrap_or(0) } else { e.size() };
+        end.set(e.raw_file_position().saturating_add(long).saturating_add(BETWEEN));
         let to = || e.link_name_bytes().map(|l| l.into_owned());
         use ::tar::EntryType as T;
         let kind = match h.entry_type() {
@@ -93,6 +117,7 @@ pub(super) fn each(file: &Path, p: Packed, told: Told, take: super::Take) -> Res
     if p == Plain {
         return Ok(());
     }
+    end.set(u64::MAX);
     // The check sum stands at the very end. What others have put behind it is not ours to judge.
     match io::copy(&mut a.into_inner(), &mut io::sink()) {
         Err(e) if e.raw_os_error().is_some() => Err(e.into()),

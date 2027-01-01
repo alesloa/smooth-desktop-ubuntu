@@ -3,6 +3,7 @@
 use super::{damaged, local, needs, no_archive, Form, Head, Item, Kind, Step, Take};
 use crate::ops::run::Fail;
 use crate::ops::sys;
+use crate::thumbs::outside;
 use smooth_kit::glib;
 use std::collections::HashSet;
 use std::io::{self, BufReader, Read, Write};
@@ -24,9 +25,19 @@ struct Running {
     said: Option<JoinHandle<String>>,
 }
 impl Running {
-    fn new(args: &[&str], file: &Path, more: &[PathBuf], password: Option<&str>) -> Result<Running, Fail> {
+    /// To look into an archive, which can come from anywhere, and has its other parts beside it.
+    fn reading(args: &[&str], file: &Path, more: &[PathBuf], password: Option<&str>) -> Result<Running, Fail> {
         let Some(program) = program() else { return Err(needs("7zip")) };
-        let mut c = Command::new(program);
+        // Where it really is: a link would lead out of what it can see.
+        let file = file.canonicalize()?;
+        let c = outside::boxed(program.as_os_str(), file.parent().unwrap_or(&file), None).ok_or_else(|| needs("bubblewrap"))?;
+        Running::start(c, args, &file, more, password)
+    }
+    fn packing(args: &[&str], file: &Path, more: &[PathBuf], password: Option<&str>) -> Result<Running, Fail> {
+        let Some(program) = program() else { return Err(needs("7zip")) };
+        Running::start(Command::new(program), args, file, more, password)
+    }
+    fn start(mut c: Command, args: &[&str], file: &Path, more: &[PathBuf], password: Option<&str>) -> Result<Running, Fail> {
         c.args(args).args(["-sccUTF-8", "-spd", "--"]).arg(std::path::absolute(file)?).args(more);
         // It knows only the time zone of today, and would be wrong by an hour in summer.
         c.env("LC_ALL", "C.UTF-8").env("TZ", "UTC").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -77,6 +88,8 @@ impl Drop for Running {
 fn why(said: &str, password: Option<&str>) -> Fail {
     let has = |w: &[&str]| w.iter().any(|w| said.contains(w));
     match () {
+        // It has not even looked at the archive.
+        _ if said.starts_with("bwrap:") => Fail::Say(said.trim().into()),
         _ if has(&["Wrong password", "encrypted archive", "Enter password", "Break signaled"]) => Fail::Password { wrong: password.is_some() },
         _ if has(&["Unsupported Method", "Unsupported method"]) => needs("7zip-rar"),
         _ if has(&["No space left", "errno=28"]) => io::Error::from_raw_os_error(libc::ENOSPC).into(),
@@ -91,7 +104,7 @@ pub(super) fn head(file: &Path, password: Option<&str>) -> Result<Head, Fail> {
     // The old rar, and zip, have the time of the place where they were made.
     let here = &start == b"Rar!\x1A\x07\0" || start.starts_with(b"PK");
     let read = |password| {
-        let mut r = Running::new(&["l", "-slt", "-bd"], file, &[], password)?;
+        let mut r = Running::reading(&["l", "-slt", "-bd"], file, &[], password)?;
         let mut out = vec![];
         if let Some(mut o) = r.child.stdout.take() {
             o.read_to_end(&mut out)?;
@@ -162,7 +175,7 @@ pub(super) fn each(file: &Path, items: &[Item], password: Option<&str>, want: &d
     let alone = items.iter().all(|i| names.insert(name(i)));
     let some = gets.len() < items.len() && gets.len() <= 200 && alone && gets.iter().all(|i| i.direct && !i.text.contains(['_', '\u{FFFD}']));
     let (printed, more): (Vec<&Item>, Vec<PathBuf>) = if some { (gets.clone(), gets.iter().map(|i| name(i).into()).collect()) } else { (items.iter().filter(data).collect(), vec![]) };
-    let mut r = if gets.is_empty() { None } else { Some(Running::new(&["x", "-so", "-bd"], file, &more, password)?) };
+    let mut r = if gets.is_empty() { None } else { Some(Running::reading(&["x", "-so", "-bd"], file, &more, password)?) };
     let mut out = r.as_mut().and_then(|r| r.child.stdout.take()).map(|o| BufReader::with_capacity(1 << 18, o));
     let mut printed = printed.into_iter().peekable();
     let result = items.iter().try_for_each(|i| {
@@ -206,7 +219,7 @@ pub(super) fn pack(from: &[PathBuf], to: &Path, password: Option<&str>, step: St
     // It writes to this name first.
     let _half = sys::Temp(to.with_extension("part.tmp"));
     let from = from.iter().map(std::path::absolute).collect::<io::Result<Vec<_>>>()?;
-    let mut r = Running::new(&args, to, &from, password)?;
+    let mut r = Running::packing(&args, to, &from, password)?;
     let (out, parts) = (r.child.stdout.take(), AtomicU64::new(0));
     std::thread::scope(|t| {
         t.spawn(|| {
@@ -238,4 +251,16 @@ pub(super) fn pack(from: &[PathBuf], to: &Path, password: Option<&str>, step: St
         Some(n) => Fail::Say(format!("{}: {}", line.rsplit(" : ").next().unwrap_or_default().trim(), Fail::from(io::Error::from_raw_os_error(n)).why())),
         None => Fail::Say(format!("7z: {}", line.trim())),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_archive_is_not_damaged_when_the_box_is_missing() {
+        let Fail::Say(s) = why("bwrap: No permissions to create a new namespace\n", None) else { panic!() };
+        assert_eq!(s, "bwrap: No permissions to create a new namespace");
+        assert!(matches!(why("ERROR: Data Error", None), Fail::Part(_)));
+    }
 }
