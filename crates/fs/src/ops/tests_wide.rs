@@ -61,6 +61,34 @@ fn a_name_that_is_taken() {
     }
 }
 
+/// The old file is gone for good. Taking the new one away as well would leave neither of them.
+#[test]
+fn what_replaced_a_file_stays_when_it_is_taken_back() {
+    for (moving, far) in [(false, false), (true, false), (true, true)] {
+        let d = Dir::new(&format!("replaced-{moving}-{far}"));
+        let other = if far { Dir::far("replaced") } else { None };
+        if far && other.is_none() {
+            continue;
+        }
+        let to = other.as_deref().unwrap_or(&d).join("to");
+        put(&d.join("from/a"), "new a");
+        put(&d.join("from/b"), "new b");
+        put(&to.join("a"), "old a");
+        let work = |f: &str| if moving { mv(&[d.join("from").join(f)], &to) } else { copy(&[d.join("from").join(f)], &to) };
+        job(work("a"), vec![(Answer::Replace, NO)]);
+        let (o, _) = job(Work::Undo, vec![]);
+        assert!(why(&o)[0].contains("can't be undone"), "{o:?}");
+        assert_eq!((text(to.join("a")), d.join("from/a").exists()), ("new a".into(), !moving));
+        // What replaced nothing can go back.
+        put(&d.join("from/a"), "newer a");
+        let both = [d.join("from/a"), d.join("from/b")];
+        job(if moving { mv(&both, &to) } else { copy(&both, &to) }, vec![(Answer::Replace, NO)]);
+        let (o, _) = job(Work::Undo, vec![]);
+        assert!(o.failed.is_empty(), "{o:?}");
+        assert_eq!((all(&to), text(to.join("a")), text(d.join("from/b"))), (vec!["a".to_string()], "newer a".into(), "new b".into()));
+    }
+}
+
 #[test]
 fn folders_become_one() {
     for (moving, far) in [(false, false), (true, false), (true, true)] {
