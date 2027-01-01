@@ -17,6 +17,10 @@ the same looks. What is below this section was written for Windows.
 - Texts, search words and settings speak of Ubuntu, in all 16 languages, with the words GNOME uses.
 - Files are found through the index GNOME keeps. Apps are removed with `apt`, snap, flatpak or Steam, whichever brought them.
 
+### Fixed
+
+- A window that is put away shrinks into its icon on the bar, and grows out of it when it comes back. It went to the top left corner of the screen.
+
 ### Different
 
 - The text is set in Selawik and the icons are Fluent UI System Icons. Those of Windows may not be given away.

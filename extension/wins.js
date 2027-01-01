@@ -4,6 +4,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
+import Mtk from 'gi://Mtk';
 import Shell from 'gi://Shell';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {boxToPixels, screenById, screens, toStage} from './space.js';
@@ -136,7 +137,8 @@ export function make(host) {
 
     const watch = w => {
         w.connectObject(...TOLD.flatMap(s => [s, changed]), 'workspace-changed', changed, 'shown', changed,
-            'position-changed', moved, 'size-changed', moved, 'unmanaged', () => {
+            'position-changed', moved, 'size-changed', moved, 'notify::minimized', () => shrinkTo(w), 'unmanaged', () => {
+                told.delete(w);
                 // GNOME's list of who listens to whom would keep the window for ever.
                 w.disconnectObject(mine);
                 changed();
@@ -186,6 +188,30 @@ export function make(host) {
         }
     };
 
+    // Where windows shrink to when they are put away, and grow from again. Without it GNOME takes the corner of the
+    // screen. Window → its place, and the one it had before, which a dock may have given it.
+    const told = new Map();
+    const homes = list => {
+        const all = screens();
+        const places = new Map((list ?? []).map(([id, ...rest]) => [id, rest]));
+        for (const w of display.list_all_windows()) {
+            const [screen, x, y, width, height] = places.get(idOf(w)) ?? [];
+            const s = all.find(q => q.id === screen);
+            const at = s ? [...toStage(x, y, [s]), width / s.scale, height / s.scale].map(Math.round) : [];
+            if (at.length && at.every(v => Math.abs(v) < FAR) && at[2] > 0 && at[3] > 0) {
+                const [had, old] = told.has(w) ? [] : w.get_icon_geometry();
+                const before = told.get(w)?.before ?? (had ? old : null);
+                told.set(w, {at: new Mtk.Rectangle({x: at[0], y: at[1], width: at[2], height: at[3]}), before});
+                shrinkTo(w);
+            } else if (told.has(w)) {
+                w.set_icon_geometry(told.get(w).before);
+                told.delete(w);
+            }
+        }
+    };
+    // Said again right before it is needed: a dock that is out of sight goes on telling GNOME where its own icons are.
+    const shrinkTo = w => told.has(w) && w.set_icon_geometry(told.get(w).at);
+
     // Does something with a window, if it is still there.
     const on = f => p => {
         const w = windowById(p?.w ?? p);
@@ -197,6 +223,7 @@ export function make(host) {
             'wins.list': read,
             'wins.follow': yes => (follow = yes),
             'wins.let_forward': () => (forward = GLib.get_monotonic_time() + FORWARD * 1000),
+            'wins.homes': homes,
             'wins.activate': on(activate),
             'wins.minimize': on(w => w.minimize()),
             'wins.maximize': on(w => w.maximize()),
@@ -228,6 +255,7 @@ export function make(host) {
         },
         gone() {
             forget();
+            homes([]);
             hush(false);
         },
         destroy() {

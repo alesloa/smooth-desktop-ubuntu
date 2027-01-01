@@ -3,7 +3,7 @@ use crate::clips::Flight;
 use crate::layout;
 use crate::state::*;
 use crate::surface::{px, Cx, Place, Surface};
-use crate::ui::{Ctx, Spot};
+use crate::ui::{Ctx, Drawn, Spot};
 use crate::views;
 use crate::win;
 use smooth_compose::comp::*;
@@ -11,6 +11,7 @@ use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
 use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer, Thumbs};
 use smooth_core::config::{Edge, Island};
+use smooth_core::tasks::Places;
 use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
 use smooth_platform::taskbar::Strip;
@@ -668,6 +669,28 @@ impl Overlay {
     }
     pub fn island(&self, i: Island) -> Option<Rect> {
         self.bar.iter().find(|b| b.0 == i).map(|b| b.1.rect)
+    }
+
+    /// Where the icons of the apps are on the desktop, whether the bar is out at the moment or not.
+    pub fn places(&self) -> Places {
+        let on_desktop = |r: Rect| {
+            let r = px(r, self.scale);
+            [self.m.x + r.x as i32, self.m.y + r.y as i32, r.w as i32, r.h as i32]
+        };
+        let apps = self.surface(Slot::Bar(Island::Apps)).filter(|s| matches!(s.what, What::Island(_)));
+        let (mut icons, mut rest) = (vec![], None);
+        if let Some(s) = apps {
+            let out = &s.page.out;
+            let pictures = out.sprites.iter().filter(|p| !matches!(p.draw, Drawn::Dot(_) | Drawn::Mark));
+            icons = pictures.map(|p| (p.key.clone(), on_desktop(p.r.offset(s.rect.x, s.rect.y)))).collect();
+            // Those there is no room for are behind this button.
+            let more = out.spots.iter().find(|p| matches!(p.act, Act::Toggle(What::Widget(Island::Apps))));
+            rest = more.map(|p| p.r.offset(s.rect.x, s.rect.y));
+        }
+        // Without one, the middle of the bar.
+        let bar = rest.or_else(|| self.island(Island::Apps)).or_else(|| self.island(Island::Pill));
+        let (x, y) = bar.map_or((self.ctx.w / 2.0, self.ctx.h), |r| (r.cx(), r.cy()));
+        Places { screen: self.m.id, icons, rest: on_desktop(rect(x - 12.0, y - 12.0, 24.0, 24.0)) }
     }
 
     /// The pointer is over the apps, at `x` in units of the interface, or no longer there.

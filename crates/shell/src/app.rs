@@ -165,6 +165,8 @@ pub struct App {
     timers: Vec<(Tick, Instant)>,
     pub unsaved: Unsaved,
     lister: wins::Lister,
+    /// Where GNOME was last told that windows go when they are put away.
+    homes: Vec<smooth_core::tasks::Home>,
     walls: HashMap<isize, Rc<Bitmap>>,
     /// How full each limit was at the last look: account, limit, length.
     used_up: HashMap<(String, String, i64), f32>,
@@ -289,6 +291,7 @@ impl App {
             timers: vec![],
             unsaved: Unsaved::default(),
             lister: wins::Lister,
+            homes: vec![],
             walls: HashMap::new(),
             used_up: HashMap::new(),
             agents_at: None,
@@ -428,6 +431,17 @@ impl App {
         self.timers.iter().map(|t| t.1).chain(next).min()
     }
 
+    /// GNOME lets a window shrink into its icon, but only if it knows where that is.
+    fn tell_homes(&mut self) {
+        let bars: Vec<_> = self.screens.iter().map(Overlay::places).collect();
+        let app = |h: isize| self.st.owner.get(&h).map_or("", String::as_str);
+        let homes = smooth_core::tasks::homes(self.st.wins.iter().map(|w| (w.hwnd, app(w.hwnd), w.monitor)), &bars);
+        if homes != self.homes {
+            wins::homes(&homes);
+            self.homes = homes;
+        }
+    }
+
     fn refresh(&mut self, dirty: u32) {
         let mut failed = false;
         for s in &mut self.screens {
@@ -465,6 +479,7 @@ impl App {
         }
         self.check_focus();
         self.demand();
+        self.tell_homes();
         crate::uia::publish(self);
     }
 

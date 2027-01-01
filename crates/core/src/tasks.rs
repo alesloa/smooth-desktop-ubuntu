@@ -46,6 +46,34 @@ pub fn only(tasks: &[Task], pins: bool, here: impl Fn(isize) -> bool) -> Vec<Tas
     own.filter(|t| !t.windows.is_empty() || pins && t.pinned).collect()
 }
 
+/// The bar of one screen: where the icons of the apps are, and a place for windows whose app has none there.
+/// A place is `x, y, width, height` in pixels of the desktop.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Places {
+    pub screen: isize,
+    pub icons: Vec<(String, [i32; 4])>,
+    pub rest: [i32; 4],
+}
+
+/// Where a window goes when it is put away, and where it comes from when it is back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Home {
+    pub window: isize,
+    pub screen: isize,
+    pub at: [i32; 4],
+}
+
+/// The home of every window: the icon of its app on the screen it is on, or on the first one if there is no bar.
+/// `windows` are `(window, app id, screen)`.
+pub fn homes<'a>(windows: impl Iterator<Item = (isize, &'a str, isize)>, bars: &[Places]) -> Vec<Home> {
+    let home = |(window, app, screen)| {
+        let bar = bars.iter().find(|b| b.screen == screen).or(bars.first())?;
+        let at = bar.icons.iter().find(|i| i.0 == app).map_or(bar.rest, |i| i.1);
+        Some(Home { window, screen: bar.screen, at })
+    };
+    windows.filter_map(home).collect()
+}
+
 /// Pins first and in their order, then the rest as it was. For when the pins become known after the open windows.
 pub fn pins_first(order: &mut [String], pins: &[String]) {
     order.sort_by_key(|id| pins.iter().position(|p| p == id).unwrap_or(pins.len()));
@@ -207,6 +235,16 @@ mod tests {
         assert_eq!(there[0].windows, [4], "not the one on the other screen");
         let main = only(&all, true, |h| h == 1);
         assert_eq!((ids(&main).as_str(), main[1].windows.len()), ("abx", 0), "pins stay, without a mark");
+    }
+    #[test]
+    fn a_window_goes_to_its_icon() {
+        let bar = |screen, x| Places { screen, icons: vec![("a".into(), [x, 900, 32, 32]), ("b".into(), [x + 40, 900, 32, 32])], rest: [x + 80, 900, 32, 32] };
+        let at = |w: &[(isize, &str, isize)], bars: &[Places]| homes(w.iter().copied(), bars).iter().map(|h| (h.window, h.screen, h.at[0])).collect::<Vec<_>>();
+        let both = [bar(1, 100), bar(2, 2000)];
+        assert_eq!(at(&[(10, "b", 1), (11, "b", 1), (12, "a", 2)], &both), [(10, 1, 140), (11, 1, 140), (12, 2, 2000)]);
+        assert_eq!(at(&[(13, "z", 2)], &both), [(13, 2, 2080)], "no icon: still the bar, never the corner of the screen");
+        assert_eq!(at(&[(14, "a", 2)], &both[..1]), [(14, 1, 100)], "no bar on its screen");
+        assert_eq!(at(&[(15, "a", 1)], &[]), []);
     }
     #[test]
     fn a_helper_belongs_to_its_app() {

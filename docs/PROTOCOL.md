@@ -136,6 +136,7 @@ away. `x`: what X calls it, or 0.
 | `wins.activate id` | to the front, with the dialog of it that was used last; comes back if it was put away |
 | `wins.minimize id`, `wins.maximize id`, `wins.restore id`, `wins.close id` | |
 | `wins.move {w, screen, box}` | without `box` it stays maximised or full-screen, on that screen |
+| `wins.homes [[id, screen, x, y, w, h], …]` | where windows shrink to when they are put away, and grow from again: their icons on the bar. Those that are not in the list lose theirs |
 | `wins.let_forward` | for five seconds a window that asks for attention comes to the front instead |
 | `wins.follow true` or `false` | |
 

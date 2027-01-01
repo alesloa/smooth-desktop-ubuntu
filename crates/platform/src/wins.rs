@@ -9,6 +9,7 @@ use crate::Post;
 use gio::prelude::*;
 use serde_json::{json, Value};
 use smooth_core::layout::land;
+use smooth_core::tasks::Home;
 use smooth_core::{rect, Rect};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -330,6 +331,11 @@ pub fn move_to(h: isize, l: &Landing) -> bool {
 }
 pub fn minimize(h: isize) {
     bridge::tell("wins.minimize", json!(h));
+}
+/// Say where windows go when they are put away, by whatever means, and where they come from again.
+pub fn homes(list: &[Home]) {
+    let list: Vec<Value> = list.iter().map(|h| json!([h.window, h.screen, h.at[0], h.at[1], h.at[2], h.at[3]])).collect();
+    bridge::tell("wins.homes", json!(list));
 }
 /// Win+Up and Win+Down, for a window that has the buttons for it.
 pub fn resize(h: isize, up: bool) {
