@@ -21,23 +21,53 @@ const MEMORY: u64 = 4 << 30;
 pub fn there(program: &str) -> bool {
     glib::find_program_in_path(program).is_some()
 }
-fn start(program: &OsStr, args: &[OsString], out: Stdio, own: Option<&Path>) -> Option<Child> {
-    let mut run = Command::new(program);
-    if let Some(own) = own {
-        // What it puts aside is gone with the rest, and AppArmor would not let it into the usual place.
-        run.env("TMPDIR", own);
+/// Whether a program that reads the files of the user can work here.
+pub fn able(program: &str) -> bool {
+    there(program) && there("bwrap")
+}
+/// A file from anywhere can be made so that a program that reads it does something else. So it sees `files`, which it
+/// cannot change, `own`, and the programs of the system: no other file of the user, and no network.
+pub fn boxed(program: &OsStr, files: &Path, own: Option<&Path>) -> Option<Command> {
+    let program = glib::find_program_in_path(program)?;
+    let mut run = Command::new(glib::find_program_in_path("bwrap")?);
+    run.args(["--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--ro-bind", "/usr", "/usr"]);
+    for d in ["/bin", "/sbin", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/alternatives", "/etc/fonts", "/var/cache/fontconfig"] {
+        run.args(["--ro-bind-try", d, d]);
     }
-    let child = run.args(args).stdin(Stdio::null()).stdout(out).stderr(Stdio::null()).process_group(0).spawn().ok()?;
+    run.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
+    let mut bind = |how: &str, p: &Path| _ = run.arg(how).args([p, p]);
+    if !program.starts_with("/usr") {
+        bind("--ro-bind", &program);
+    }
+    bind("--ro-bind", files);
+    if let Some(own) = own {
+        bind("--bind", own);
+    }
+    let temp = own.unwrap_or(Path::new("/tmp"));
+    // What it puts aside is gone with the rest, and AppArmor would not let it into the usual place.
+    for (k, v) in [("PATH", Path::new("/usr/bin:/bin")), ("HOME", temp), ("TMPDIR", temp), ("LC_ALL", Path::new("C.UTF-8")), ("TZ", Path::new("UTC")), ("GIO_USE_VFS", Path::new("local"))] {
+        run.args(["--setenv", k]).arg(v);
+    }
+    run.args(["--chdir", "/", "--"]).arg(program);
+    Some(run)
+}
+fn start(mut run: Command, args: &[OsString], out: Stdio) -> Option<Child> {
     let limit = |what, most: u64| {
         let most = libc::rlimit { rlim_cur: most, rlim_max: most };
-        // SAFETY: a child of our own that nobody has waited for yet, and a limit that lives until the call is over.
-        unsafe { libc::prlimit(child.id() as i32, what, &most, std::ptr::null_mut()) };
+        // SAFETY: a limit that lives until the call is over.
+        unsafe { libc::setrlimit(what, &most) };
     };
-    limit(libc::RLIMIT_AS, MEMORY);
-    limit(libc::RLIMIT_CPU, LONGEST.as_secs());
-    // SAFETY: the same child. What the user does comes first.
-    unsafe { libc::setpriority(libc::PRIO_PROCESS, child.id(), 10) };
-    Some(child)
+    // SAFETY: system calls and nothing else, as it has to be between fork and exec. Set there, they hold for all it starts.
+    unsafe {
+        run.pre_exec(move || {
+            limit(libc::RLIMIT_AS, MEMORY);
+            limit(libc::RLIMIT_CPU, LONGEST.as_secs());
+            // What the user does comes first.
+            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            Ok(())
+        });
+    }
+    run.args(args).stdin(Stdio::null()).stdout(out).stderr(Stdio::null()).process_group(0).spawn().ok()
 }
 fn end(child: &mut Child) {
     // SAFETY: the group of a child that has not been waited for, so the number is still its own.
@@ -61,10 +91,17 @@ fn wait(mut child: Child, stop: &Cancel) -> bool {
         nap = (nap * 2).min(Duration::from_millis(30));
     }
 }
-/// What a program writes, at most `most` bytes of it.
+/// What a program writes about a file, at most `most` bytes of it. The file is one of its arguments.
+pub fn about(file: &Path, program: &str, args: &[&OsStr], most: u64, stop: &Cancel) -> Option<Vec<u8>> {
+    read(boxed(OsStr::new(program), file, None)?, args, most, stop)
+}
+/// The same for one that is not given a file from anywhere.
 pub fn output(program: &str, args: &[&OsStr], most: u64, stop: &Cancel) -> Option<Vec<u8>> {
+    read(Command::new(program), args, most, stop)
+}
+fn read(run: Command, args: &[&OsStr], most: u64, stop: &Cancel) -> Option<Vec<u8>> {
     let args: Vec<OsString> = args.iter().map(|a| a.into()).collect();
-    let mut child = start(OsStr::new(program), &args, Stdio::piped(), None)?;
+    let mut child = start(run, &args, Stdio::piped())?;
     let from = child.stdout.take()?;
     let reader = std::thread::Builder::new().name("output".into()).spawn(move || {
         let mut all = vec![];
@@ -113,11 +150,11 @@ impl Drop for Scratch {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-/// Runs a program that writes a picture into the file `out` makes an argument of.
-pub fn picture(program: &str, args: impl Fn(&Path) -> Vec<OsString>, px: u32, stop: &Cancel) -> Option<Pic> {
+/// Runs a program that makes a picture of `file`, and writes it into the one `out` makes an argument of.
+pub fn picture(file: &Path, program: &str, args: impl Fn(&Path) -> Vec<OsString>, px: u32, stop: &Cancel) -> Option<Pic> {
     let scratch = Scratch::new()?;
     let out = scratch.file("out.png");
-    wait(start(OsStr::new(program), &args(&out), Stdio::null(), Some(&scratch.0))?, stop).then(|| pic::open(&out, px)).flatten().map(|p| p.0)
+    wait(start(boxed(OsStr::new(program), file, Some(&scratch.0))?, &args(&out), Stdio::null())?, stop).then(|| pic::open(&out, px)).flatten().map(|p| p.0)
 }
 
 /// The lines of `.thumbnailer` files that can work here, for each type.
@@ -152,7 +189,7 @@ fn thumbnailer(file: &Path) -> Option<(Vec<String>, Vec<OsString>)> {
         return None;
     }
     let line = glib::shell_parse_argv(get("Exec")?).ok()?;
-    there(line.first()?.to_str()?).then_some(())?;
+    able(line.first()?.to_str()?).then_some(())?;
     Some((get("MimeType")?.split(';').filter(|t| !t.is_empty()).map(Into::into).collect(), line))
 }
 /// Fills in what stands for the file, the picture and its size.
@@ -193,7 +230,7 @@ pub fn make(path: &Path, mime: &str, px: u32, stop: &Cancel) -> Option<Pic> {
             return None;
         }
         let program = line.first()?.to_str()?;
-        picture(program, |out| filled(&line[1..], path, out, px), px, stop)
+        picture(path, program, |out| filled(&line[1..], path, out, px), px, stop)
     })
 }
 
@@ -221,6 +258,27 @@ mod tests {
         let line: Vec<OsString> = ["-s", "%s", "%u", "--to=%o", "%i", "100%%", "%x"].map(Into::into).into();
         let got = filled(&line, Path::new("/a b.pdf"), Path::new("/o.png"), 256);
         assert_eq!(got, ["-s", "256", "file:///a%20b.pdf", "--to=/o.png", "/a b.pdf", "100%", ""]);
+    }
+    #[test]
+    fn a_program_sees_its_file_and_nothing_else() {
+        if !there("bwrap") {
+            return;
+        }
+        let d = crate::entry::scratch("boxed");
+        for n in ["a file", "secret"] {
+            std::fs::write(d.join(n), n).unwrap();
+        }
+        let (file, secret, stop) = (d.join("a file"), d.join("secret"), Cancel::default());
+        let sh = |line: &str| about(&file, "sh", &[OsStr::new("-c"), OsStr::new(line), OsStr::new("sh"), file.as_os_str(), secret.as_os_str()], 9999, &stop).map(|o| String::from_utf8(o).unwrap());
+        assert_eq!(sh("cat \"$1\"").unwrap(), "a file");
+        assert_eq!(sh("cat \"$2\" || ls \"$HOME\" /home /run /root"), None);
+        assert_eq!(sh("echo changed > \"$1\""), None);
+        assert_eq!(sh("env | grep -c -e SESSION -e CARGO; true").unwrap(), "0\n");
+        // The network has nothing but a way to itself.
+        assert_eq!(sh("tail -n +3 /proc/net/dev | grep -vc lo:; true").unwrap(), "0\n");
+        assert_eq!(sh("ulimit -v; ulimit -t").unwrap(), format!("{}\n{}\n", MEMORY / 1024, LONGEST.as_secs()));
+        assert_eq!(std::fs::read(&file).unwrap(), b"a file");
+        std::fs::remove_dir_all(d).unwrap();
     }
     #[test]
     fn programs_that_hang_or_talk_too_much_are_ended() {

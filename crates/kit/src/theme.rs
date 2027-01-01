@@ -127,13 +127,17 @@ pub fn config() -> Config {
 fn read() -> Pal {
     let look = config().look;
     let system = gtk::gio::Settings::new("org.gnome.desktop.interface");
-    let dark = match look.theme {
-        Theme::Dark => true,
-        Theme::Light => false,
-        Theme::Auto => system.string("color-scheme") != "prefer-light",
-    };
+    let dark = is_dark(look.theme, &system.string("color-scheme"));
     let accent = Color::parse(&look.accent).unwrap_or_else(|| gnome_accent(&system.string("accent-color")));
     Pal::new(dark, accent)
+}
+/// As the bar has it. `default` is what Ubuntu begins with, and it is light.
+fn is_dark(theme: Theme, system: &str) -> bool {
+    match theme {
+        Theme::Dark => true,
+        Theme::Light => false,
+        Theme::Auto => system == "prefer-dark",
+    }
 }
 fn gnome_accent(name: &str) -> Color {
     rgb(match name {
@@ -173,7 +177,10 @@ pub(crate) fn start() {
     std::mem::forget((system, watch));
 }
 fn refresh() {
-    crate::lang::forget();
+    // A window keeps the words it was built with, so the language stays for as long as there is one.
+    if gtk::Window::list_toplevels().is_empty() {
+        crate::lang::forget();
+    }
     let p = read();
     if NOW.replace(Some(p)) != Some(p) {
         sheet();
@@ -222,6 +229,7 @@ window.smooth label {{ color: inherit; }}
 .smooth button:disabled {{ color: {off}; }}
 .smooth button.primary {{ background: {accent}; color: {on}; }}
 .smooth button.danger {{ background: {bad}; color: white; }}
+.smooth button.primary:disabled, .smooth button.danger:disabled {{ background: {active}; color: {off}; }}
 .smooth button.tool {{ background: transparent; padding: 0; min-width: 34px; min-height: 34px; }}
 .smooth button.tool:hover {{ background: {hover}; }}
 .smooth button.tool:active, .smooth button.tool:checked {{ background: {active}; }}
@@ -231,6 +239,7 @@ window.smooth label {{ color: inherit; }}
 window.smooth:not(.maximized) button.caption.close {{ border-top-right-radius: 12px; }}
 .smooth entry, .smooth text.field {{ background: {field}; color: {text}; border: none; box-shadow: none; outline: none; border-radius: 8px; min-height: 32px; padding: 0 10px; caret-color: {text}; }}
 .smooth entry:focus-within {{ box-shadow: inset 0 -2px 0 0 {accent}; }}
+.smooth entry.error, .smooth entry.error:focus-within {{ box-shadow: inset 0 -2px 0 0 {bad}; }}
 .smooth selection {{ background: {chosen}; color: inherit; }}
 .smooth scrollbar {{ background: transparent; border: none; }}
 .smooth scrollbar slider {{ background: {dim}; opacity: 0.45; min-width: 4px; min-height: 4px; border-radius: 4px; }}
@@ -242,11 +251,25 @@ window.smooth:not(.maximized) button.caption.close {{ border-top-right-radius: 1
 .smooth progressbar trough {{ background: {active}; min-height: 4px; border-radius: 2px; border: none; }}
 .smooth progressbar progress {{ background: {accent}; min-width: 0; min-height: 4px; margin: 0; border-radius: 2px; border: none; }}
 popover.smooth > contents, tooltip.background {{ background: {card}; color: {text}; border: 1px solid {edge}; border-radius: 12px; padding: 5px; box-shadow: 0 10px 30px rgba(0,0,0,0.35); font-family: Selawik, sans-serif; font-size: 13px; }}
-tooltip.background {{ border-radius: 8px; padding: 4px 8px; }}
+/* Its window is no larger than itself: of a shadow only the corners would be seen. */
+tooltip.background {{ border-radius: 8px; padding: 4px 8px; box-shadow: none; }}
 popover.smooth > arrow {{ background: transparent; border: none; }}
 popover.smooth button.row {{ background: transparent; border-radius: 7px; min-height: 30px; padding: 0 10px; }}
 popover.smooth button.row:hover, popover.smooth button.row:focus {{ background: {press}; box-shadow: none; }}
 popover.smooth button.row.danger {{ color: {bad}; background: transparent; }}
 "
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn like_the_system_is_dark_only_when_the_system_is() {
+        for (system, dark) in [("default", false), ("prefer-light", false), ("prefer-dark", true)] {
+            assert_eq!(is_dark(Theme::Auto, system), dark, "{system}");
+            assert!(is_dark(Theme::Dark, system) && !is_dark(Theme::Light, system), "{system}");
+        }
+    }
 }

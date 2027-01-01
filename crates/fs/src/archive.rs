@@ -218,7 +218,7 @@ impl Form {
     fn of(file: &Path) -> Result<Form, Fail> {
         use tar::Packed::*;
         let mut b = [0u8; 512];
-        let (mut f, mut n) = (File::open(file)?, 0);
+        let (mut f, mut n) = (sys::open_file(file)?, 0);
         while n < b.len() {
             match f.read(&mut b[n..])? {
                 0 => break,
@@ -268,10 +268,10 @@ fn head(file: &Path, password: Option<&str>, go: &dyn Fn() -> bool) -> Result<Ar
     let head = Arc::new(match Form::of(file)? {
         Form::Zip => match zip::head(file)? {
             Some(items) => Head { form: Form::Zip, items, secret: false },
-            None => seven::head(file, password)?,
+            None => seven::head(file, password, go)?,
         },
         Form::Tar(p) => Head { form: Form::Tar(p), items: tar::head(file, p, go)?, secret: false },
-        Form::Seven => seven::head(file, password)?,
+        Form::Seven => seven::head(file, password, go)?,
     });
     let mut all = lock();
     all.retain(|k| k.0 != file);

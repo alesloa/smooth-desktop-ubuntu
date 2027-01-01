@@ -163,6 +163,25 @@ impl App {
         end.set_active(r.end);
         body.append(&line("", &end));
         body.append(&dim(t!("Если ничего не выбрано, правило только сообщит.", "With nothing chosen the rule only tells you.", de: "Ohne Auswahl meldet die Regel nur.", es: "Si no elige nada, la regla solo avisa.", fr: "Sans choix, la règle ne fait que prévenir.", pl: "Bez wyboru reguła tylko powiadamia.", pt: "Sem escolha, a regra só avisa.", it: "Senza scelte, la regola avvisa soltanto.", uk: "Якщо нічого не вибрано, правило лише повідомить.", ja: "何も選ばない場合は通知のみです。", zh: "如果什么都不选，规则只会通知。")));
+        // What cannot be read would be lost without a word, and the rule would be another one.
+        let check = {
+            let (win, program, cores) = (win.downgrade(), program.clone(), cores.clone());
+            move || {
+                let read = parse_cores(&cores.text()).is_some();
+                if read {
+                    cores.remove_css_class("error");
+                } else {
+                    cores.add_css_class("error");
+                }
+                let save = win.upgrade().and_then(|w| w.default_widget());
+                save.iter().for_each(|b| b.set_sensitive(read && !program.text().trim().is_empty()));
+            }
+        };
+        let c = check.clone();
+        program.connect_changed(move |_| c());
+        let c = check.clone();
+        cores.connect_changed(move |_| c());
+        win.connect_default_widget_notify(move |_| check());
         let a = self.rc();
         task::spawn(async move {
             if answer(&win, &body, &[(cancel(), Kind::Plain), (save(), Kind::Primary)]).await != Some(1) {
@@ -177,7 +196,7 @@ impl App {
                 above: if only.is_active() { above.value() as f32 } else { 0.0 },
                 secs: secs.value() as u32,
                 nice: (rank.selected() as usize).checked_sub(1).and_then(|i| all.get(i)).map(|r| r.1),
-                cores: parse_cores(&cores.text()),
+                cores: parse_cores(&cores.text()).flatten(),
                 end: end.is_active(),
                 ..r
             };
@@ -212,10 +231,10 @@ impl App {
             let ok = answer(&win, &body, &[(cancel(), Kind::Plain), (save(), Kind::Primary)]).await == Some(1);
             let on: Vec<usize> = (0..n).filter(|i| boxes[*i].is_active()).collect();
             if ok && !on.is_empty() {
-                // The rows may have gone on since, but these are the ones that were meant.
-                let keys: Vec<u32> = procs.iter().map(|p| p.pid).collect();
-                if a.chosen_procs().iter().map(|p| p.pid).collect::<Vec<_>>() == keys {
-                    a.act(Act::Cores(Some(on)));
+                // The rows may have gone on since, but these are the ones that were meant. Some can have ended.
+                let left = model::still_there(procs, &a.data.borrow().snap.procs);
+                if !left.is_empty() {
+                    a.pin(left, on);
                 }
             }
         });
@@ -290,7 +309,7 @@ impl App {
             n.set_valign(gtk::Align::Start);
             n.set_wrap(false);
             let v = gtk::Label::builder()
-                .label(&value)
+                .label(one_paragraph(&value))
                 .selectable(true)
                 .xalign(0.0)
                 .wrap(true)
@@ -350,8 +369,15 @@ impl App {
     }
 }
 
-/// `0-3, 8` as numbers; `None` for nothing and for what cannot be read.
-fn parse_cores(s: &str) -> Option<Vec<usize>> {
+/// A label cuts each paragraph by itself. A script in a command line has many, and the window would be higher than the screen.
+fn one_paragraph(s: &str) -> String {
+    s.split(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join(" ")
+}
+/// `0-3, 8` as numbers. `Some(None)` are all of them: nothing, or a word. `None` cannot be read, or has no core that is here.
+fn parse_cores(s: &str) -> Option<Option<Vec<usize>>> {
+    if !s.contains(|c: char| c.is_numeric()) {
+        return Some(None);
+    }
     let mut v = vec![];
     for part in s.split([',', ' ']).filter(|p| !p.is_empty()) {
         let (a, b) = part.split_once(['-', '–']).unwrap_or((part, part));
@@ -360,19 +386,31 @@ fn parse_cores(s: &str) -> Option<Vec<usize>> {
     }
     v.sort();
     v.dedup();
-    (!v.is_empty()).then_some(v)
+    let here = std::thread::available_parallelism().map_or(1, |n| n.get());
+    v.first().is_some_and(|&c| c < here).then_some(Some(v))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_cores;
+    use super::{one_paragraph, parse_cores};
 
     #[test]
     fn cores_are_read_as_they_are_written() {
-        assert_eq!(parse_cores("0-3, 8"), Some(vec![0, 1, 2, 3, 8]));
-        assert_eq!(parse_cores("2,1 1"), Some(vec![1, 2]));
-        assert_eq!(parse_cores(""), None);
-        assert_eq!(parse_cores("all"), None);
-        assert_eq!(parse_cores(&crate::model::core_text(&[0, 1, 2, 5])), Some(vec![0, 1, 2, 5]));
+        let of = |s: &str| parse_cores(s).unwrap();
+        assert_eq!(of("0-3, 8"), Some(vec![0, 1, 2, 3, 8]));
+        assert_eq!(of("2,0 0"), Some(vec![0, 2]));
+        assert_eq!((of(""), of("all")), (None, None));
+        assert_eq!(of(&crate::model::core_text(&[0, 1, 2, 5])), Some(vec![0, 1, 2, 5]));
+    }
+    #[test]
+    fn a_script_in_a_command_line_is_one_paragraph() {
+        assert_eq!(one_paragraph("sh -c if a\r\nthen\n\n  b\nfi"), "sh -c if a then   b fi");
+        assert_eq!(one_paragraph("/opt/a b/c  d"), "/opt/a b/c  d");
+    }
+    #[test]
+    fn cores_that_cannot_be_read_are_not_all_of_them() {
+        for s in ["0-3; 8", "1.2", "-1", "3-1", "0x1", "1000"] {
+            assert_eq!(parse_cores(s), None, "{s}");
+        }
     }
 }

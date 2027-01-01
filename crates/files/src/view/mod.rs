@@ -127,6 +127,8 @@ struct Inner {
     /// Ends the work for this place, and the number of the last change of the order.
     stop: RefCell<Cancel>,
     turn: Cell<u64>,
+    /// How many places it has shown.
+    shows: Cell<u64>,
     watch: RefCell<Option<Watch>>,
     /// Files that will be chosen as soon as they are there.
     awaited: RefCell<(Vec<u64>, Option<Instant>, bool)>,
@@ -203,6 +205,7 @@ impl FolderView {
             rows: Default::default(),
             stop: RefCell::default(),
             turn: Cell::default(),
+            shows: Cell::default(),
             watch: RefCell::default(),
             awaited: RefCell::default(),
             told: Cell::default(),
@@ -392,15 +395,34 @@ impl Inner {
         for a in [self.canvas.across(), self.canvas.down()].into_iter().flatten() {
             a.set_value(0.0);
         }
+        let stop = self.quiet();
         // What changes while it is read must not be missed.
-        let me = self.me.clone();
-        let watch = listing::watch(at, move |c| {
+        let (me, me2) = (self.me.clone(), self.me.clone());
+        let ready = move || {
+            if let Some(me) = me2.upgrade().filter(|_| !stop.is()) {
+                me.read(true)
+            }
+        };
+        let watch = listing::watch(at, ready, move |c| {
             if let Some(me) = me.upgrade() {
                 me.changed(c)
             }
         });
         self.watch.replace(watch);
-        self.read(true);
+    }
+    /// Nothing of it is shown yet, and after a while the view says that it reads.
+    fn quiet(self: &Rc<Self>) -> Cancel {
+        let stop = Cancel::default();
+        self.stop.replace(stop.clone()).cancel();
+        self.set_state(State::Quiet);
+        let (me, turn) = (self.me.clone(), self.shows.get() + 1);
+        self.shows.set(turn);
+        glib::timeout_add_local_once(Duration::from_millis(300), move || {
+            if let Some(me) = me.upgrade().filter(|me| me.shows.get() == turn && me.state.get() == State::Quiet) {
+                me.set_state(State::Reading);
+            }
+        });
+        stop
     }
     /// `fresh`: nothing of it is shown yet.
     fn read(self: &Rc<Self>, fresh: bool) {
@@ -409,15 +431,6 @@ impl Inner {
         self.stop.replace(stop.clone());
         self.measuring.set(false);
         self.turn.set(self.turn.get() + 1);
-        if fresh {
-            self.set_state(State::Quiet);
-            let (me, stop) = (self.me.clone(), stop.clone());
-            glib::timeout_add_local_once(Duration::from_millis(300), move || {
-                if let Some(me) = me.upgrade().filter(|me| !stop.is() && me.state.get() == State::Quiet) {
-                    me.set_state(State::Reading);
-                }
-            });
-        }
         let (tx, rx) = async_channel::unbounded();
         let (at, hidden, rule, quit) = (self.at.borrow().clone(), self.settings.borrow().hidden, self.rule(), stop.clone());
         let asked = rule.clone();

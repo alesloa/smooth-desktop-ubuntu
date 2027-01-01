@@ -134,9 +134,10 @@ fn is_shortcut(e: &Entry) -> bool {
     &*e.mime == "application/x-desktop" && !e.folder
 }
 /// A `.desktop` file can look like a picture and start anything: only those that are installed or may be run are started.
+/// On a drive made for Windows every file may be run, which says nothing. The name has to show what it is.
 fn trusted(e: &Entry) -> bool {
     let apps = || glib::system_data_dirs().into_iter().chain([glib::user_data_dir()]).any(|d| e.path.starts_with(d.join("applications")));
-    e.inside.is_none() && e.origin.is_none() && (e.mode & 0o111 != 0 || apps())
+    e.inside.is_none() && e.origin.is_none() && (apps() || e.mode & 0o111 != 0 && e.name.to_lowercase().ends_with(".desktop") && !crate::ops::sys::plain_names(&e.path))
 }
 fn shortcut(e: &Entry) -> Result<(), String> {
     let wrong = || tf!("«{}» не удалось запустить.", "“{}” could not be started.", de: "„{}“ konnte nicht gestartet werden.", es: "No se pudo iniciar «{}».", fr: "Impossible de lancer « {} ».", pl: "Nie można uruchomić „{}”.", e.name);
@@ -264,9 +265,22 @@ mod tests {
         assert!(is_shortcut(&f) && !trusted(&f));
         f.mode |= 0o100;
         assert!(trusted(&f));
+        // What is in it can say so too, and then nobody sees what it is.
+        assert!(!trusted(&Entry { name: "photo".into(), ..f.clone() }));
         assert_eq!(app_of(&p).unwrap().display_name(), "Photo");
         assert!(app_of(&d.join("none.desktop")).is_none());
         std::fs::remove_dir_all(d).unwrap();
+    }
+    /// By hand: `SMOOTH_TEST_DRIVE` is a folder on a stick, where every file may be run.
+    #[test]
+    #[ignore]
+    fn a_shortcut_on_a_stick_starts_nothing() {
+        let Some(p) = std::env::var_os("SMOOTH_TEST_DRIVE").map(|d| Path::new(&d).join("photo.desktop")) else { return };
+        std::fs::write(&p, "[Desktop Entry]\nType=Application\nName=Photo\nExec=true\n").unwrap();
+        let f = Entry::read(&p).unwrap();
+        let starts = trusted(&f);
+        std::fs::remove_file(&p).unwrap();
+        assert!(f.mode & 0o111 != 0 && is_shortcut(&f) && !starts);
     }
     #[test]
     fn a_program_starts_in_its_folder() {

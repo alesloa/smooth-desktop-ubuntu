@@ -469,6 +469,8 @@ impl Open {
                 if t != info::Total::default() {
                     lines.insert(1, fmt::size(t.bytes));
                     o.card.set_lines(&lines);
+                    // The system has to know of the larger size: GTK takes a card away that has less than it needs.
+                    o.hold();
                 }
             }
         });
