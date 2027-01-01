@@ -35,6 +35,8 @@ pub struct Item {
 #[serde(default)]
 pub struct Undo {
     profile: String,
+    /// What would not start the last time. The next time is the last one: no profile stays on for ever.
+    failed: Vec<String>,
     pub apps: Vec<Item>,
     /// Services of the user, and those of the system.
     pub user: Vec<Item>,
@@ -104,7 +106,7 @@ pub fn on(book: Book, id: Id, apps: &[App], stop: &[(Item, Service)], patience: 
         ));
     }
     let of = |user: bool| stop.iter().filter(|s| s.1.user == user).map(|s| s.0.clone()).collect();
-    let mut undo = Undo { profile: id.key().into(), apps: apps.iter().map(|a| a.item.clone()).collect(), user: of(true), system: of(false), late: vec![] };
+    let mut undo = Undo { profile: id.key().into(), failed: vec![], apps: apps.iter().map(|a| a.item.clone()).collect(), user: of(true), system: of(false), late: vec![] };
     // First the way back. If it cannot be written, or we end in the middle, nothing has gone without a trace.
     book.write(&undo)?;
     let mut stayed = close(apps, patience);
@@ -171,6 +173,8 @@ pub struct Back {
     pub services: usize,
     /// Kept for the next try.
     pub failed: Vec<String>,
+    /// Would not start for the second time, and is forgotten.
+    pub lost: Vec<String>,
     pub gone: Vec<String>,
 }
 /// Brings all of it back. `service` also gets whether it is one of the user.
@@ -178,16 +182,21 @@ pub fn off(book: Book, mut app: impl FnMut(&str) -> Came, mut service: impl FnMu
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut back = Back::default();
     let Some(mut undo) = book.read() else { return Ok(back) };
+    let before = std::mem::take(&mut undo.failed);
     let mut again = |list: &mut Vec<Item>, n: &mut usize, start: &mut dyn FnMut(&str) -> Came| {
         list.retain(|i| {
-            let came = start(&i.id);
-            match came {
+            match start(&i.id) {
                 Came::Started => *n += 1,
                 Came::Here => {}
                 Came::Gone => back.gone.push(i.name.clone()),
-                Came::Failed => back.failed.push(i.name.clone()),
+                Came::Failed if before.contains(&i.id) => back.lost.push(i.name.clone()),
+                Came::Failed => {
+                    back.failed.push(i.name.clone());
+                    undo.failed.push(i.id.clone());
+                    return true;
+                }
             }
-            came == Came::Failed
+            false
         })
     };
     let (mut apps, mut services) = (0, 0);
@@ -322,7 +331,7 @@ mod tests {
     fn what_did_not_come_back_is_kept_for_the_next_try() {
         crate::store::own_home();
         let book = Book("profile-back.toml");
-        let undo = Undo { profile: "game".into(), apps: ["a", "b", "c", "d"].map(item).into(), user: vec![item("u")], system: vec![item("s")], late: vec![] };
+        let undo = Undo { profile: "game".into(), apps: ["a", "b", "c", "d"].map(item).into(), user: vec![item("u")], system: vec![item("s")], ..Default::default() };
         // As after a crash: the file is all there is.
         book.write(&undo).unwrap();
         let mut asked = vec![];
@@ -340,12 +349,13 @@ mod tests {
                 Came::Failed
             }
         });
-        assert_eq!(back.unwrap(), Back { apps: 1, services: 1, failed: vec!["D".into(), "S".into()], gone: vec!["C".into()] });
+        assert_eq!(back.unwrap(), Back { apps: 1, services: 1, failed: vec!["D".into(), "S".into()], gone: vec!["C".into()], ..Default::default() });
         assert_eq!(asked, [("u".into(), true), ("s".into(), false)]);
         let left = book.read().unwrap();
         assert_eq!((left.id(), left.apps, left.user, left.system), (Some(Id::Game), vec![item("d")], vec![], vec![item("s")]));
-        let back = off(book, |_| Came::Started, |_, _| Came::Here).unwrap();
-        assert_eq!((back.apps, back.services, book.read()), (1, 0, None));
+        // One of them comes back at the second try, and the other one keeps no profile on for ever.
+        let back = off(book, |_| Came::Started, |_, _| Came::Failed).unwrap();
+        assert_eq!((back, book.read()), (Back { apps: 1, lost: vec!["S".into()], ..Default::default() }, None));
         assert!(!store::dir().join(book.0).exists());
         assert_eq!(off(book, |_| panic!(), |_, _| panic!()), Ok(Back::default()), "no profile is on");
     }

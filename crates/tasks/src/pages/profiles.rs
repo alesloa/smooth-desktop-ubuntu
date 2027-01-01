@@ -111,11 +111,14 @@ fn closed(d: &Done) -> String {
 }
 fn returned(b: &Back) -> String {
     let mut text = vec![];
-    if b.apps + b.services > 0 || b.failed.is_empty() && b.gone.is_empty() {
+    if b.apps + b.services > 0 || b.failed.is_empty() && b.gone.is_empty() && b.lost.is_empty() {
         text.push(tf!("Запущено снова программ: {}, служб: {}", "Programs started again: {}, services: {}", de: "Programme wieder gestartet: {}, Dienste: {}", es: "Programas iniciados de nuevo: {}, servicios: {}", fr: "Programmes relancés : {}, services : {}", pl: "Programy uruchomione ponownie: {}, usługi: {}", ja: "再び起動したプログラム: {}、サービス: {}", zh: "已重新启动程序：{}，服务：{}", b.apps, b.services));
     }
     if !b.gone.is_empty() {
         text.push(tf!("Больше не установлены: {}", "No longer installed: {}", de: "Nicht mehr installiert: {}", es: "Ya no están instalados: {}", fr: "Plus installés : {}", pl: "Już niezainstalowane: {}", ja: "もうインストールされていません: {}", zh: "已不再安装：{}", b.gone.join(", ")));
+    }
+    if !b.lost.is_empty() {
+        text.push(tf!("Так и не запустились: {}. Откройте их сами", "Still did not start: {}. Open them yourself", de: "Wieder nicht gestartet: {}. Öffne sie selbst", es: "Siguen sin iniciarse: {}. Ábrelos tú mismo", fr: "Toujours pas relancés : {}. Ouvrez-les vous-même", pl: "Nadal się nie uruchomiły: {}. Otwórz je samodzielnie", ja: "やはり起動できませんでした: {}。手動で開いてください", zh: "仍未能启动：{}。请自行打开", b.lost.join(", ")));
     }
     if !b.failed.is_empty() {
         text.push(tf!("Не запустились: {}. Выключите профиль ещё раз, чтобы повторить", "Did not start: {}. Switch the profile off again to retry", de: "Nicht gestartet: {}. Schalte das Profil erneut aus, um es zu wiederholen", es: "No se iniciaron: {}. Desactiva el perfil otra vez para reintentar", fr: "Non relancés : {}. Désactivez à nouveau le profil pour réessayer", pl: "Nie uruchomiły się: {}. Wyłącz profil ponownie, aby spróbować jeszcze raz", ja: "起動できませんでした: {}。もう一度オフにすると再試行します", zh: "未能启动：{}。再次关闭配置即可重试", b.failed.join(", ")));
@@ -169,7 +172,7 @@ pub fn undo() -> glib::ExitCode {
     match bring_back(profiles::BOOK) {
         Ok(b) => {
             println!("{}", returned(&b));
-            if b.failed.is_empty() {
+            if b.failed.is_empty() && b.lost.is_empty() {
                 glib::ExitCode::SUCCESS
             } else {
                 glib::ExitCode::FAILURE
@@ -408,6 +411,7 @@ mod tests {
         assert_eq!(closed(&Done { apps: 2, services: 1, stayed: vec![] }), "Programs closed: 2, services stopped: 1");
         assert_eq!(closed(&Done { stayed: vec!["Slack".into(), "Zoom".into()], ..Default::default() }), "Still open: Slack, Zoom");
         assert_eq!(returned(&Back { apps: 1, ..Default::default() }), "Programs started again: 1, services: 0");
+        assert_eq!(returned(&Back { lost: vec!["Slack".into()], ..Default::default() }), "Still did not start: Slack. Open them yourself");
         let b = Back { failed: vec!["Slack".into()], gone: vec!["Zoom".into()], ..Default::default() };
         assert_eq!(returned(&b), "No longer installed: Zoom. Did not start: Slack. Switch the profile off again to retry");
     }
