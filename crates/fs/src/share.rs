@@ -86,7 +86,11 @@ impl Own {
             let w = w.to_string_lossy();
             // A word with all files is there once for each of them: `--file={paths}`.
             let times = if w.contains("{paths}") { files } else { files.get(..1).unwrap_or_default() };
-            all.extend(times.iter().map(|f| fill(&w, f)));
+            all.extend(times.iter().map(|f| fill(&w, f)).map(|got| match got.as_encoded_bytes().first() {
+                // A file called `-rf` must not become an option. The program starts in its folder.
+                Some(b'-') if !w.starts_with('-') => [OsString::from("./"), got].into_iter().collect(),
+                _ => got,
+            }));
         }
         all
     }
@@ -207,6 +211,7 @@ mod tests {
         assert_eq!(texts(&own("--send {paths} --to 'a b'").command(&files)), ["p", "--send", "/my docs/hello world.pdf", "/my docs/$(b).txt", "--to", "a b"]);
         assert_eq!(texts(&own("--file={paths} {dir}/{stem}.{ext} {x}").command(&files)), ["p", "--file=/my docs/hello world.pdf", "--file=/my docs/$(b).txt", "/my docs/hello world.pdf", "{x}"]);
         assert_eq!(texts(&own("{path} {name}").command(&[Path::new("/{dir}/{name}")])), ["p", "/{dir}/{name}", "{name}"]);
+        assert_eq!(texts(&own("-o {stem}.pdf -{name} {name}").command(&[Path::new("/a/-rf.txt")])), ["p", "-o", "./-rf.pdf", "--rf.txt", "./-rf.txt"], "no option");
     }
     #[test]
     fn each_kind_of_package_gets_the_files() {
