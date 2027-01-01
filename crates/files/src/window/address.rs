@@ -217,6 +217,8 @@ impl Address {
             } else if !self.has_keys() && self.entry.text() != q.text {
                 self.set_text(&q.text);
             }
+            // The folder of this search is known only now.
+            self.label_scope();
             return;
         }
         if !same || self.parts.borrow().is_empty() {
