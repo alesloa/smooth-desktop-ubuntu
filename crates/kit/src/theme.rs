@@ -222,6 +222,7 @@ window.smooth label {{ color: inherit; }}
 .smooth button:disabled {{ color: {off}; }}
 .smooth button.primary {{ background: {accent}; color: {on}; }}
 .smooth button.danger {{ background: {bad}; color: white; }}
+.smooth button.primary:disabled, .smooth button.danger:disabled {{ background: {active}; color: {off}; }}
 .smooth button.tool {{ background: transparent; padding: 0; min-width: 34px; min-height: 34px; }}
 .smooth button.tool:hover {{ background: {hover}; }}
 .smooth button.tool:active, .smooth button.tool:checked {{ background: {active}; }}
@@ -231,6 +232,7 @@ window.smooth label {{ color: inherit; }}
 window.smooth:not(.maximized) button.caption.close {{ border-top-right-radius: 12px; }}
 .smooth entry, .smooth text.field {{ background: {field}; color: {text}; border: none; box-shadow: none; outline: none; border-radius: 8px; min-height: 32px; padding: 0 10px; caret-color: {text}; }}
 .smooth entry:focus-within {{ box-shadow: inset 0 -2px 0 0 {accent}; }}
+.smooth entry.error, .smooth entry.error:focus-within {{ box-shadow: inset 0 -2px 0 0 {bad}; }}
 .smooth selection {{ background: {chosen}; color: inherit; }}
 .smooth scrollbar {{ background: transparent; border: none; }}
 .smooth scrollbar slider {{ background: {dim}; opacity: 0.45; min-width: 4px; min-height: 4px; border-radius: 4px; }}
