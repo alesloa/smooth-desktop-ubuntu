@@ -135,7 +135,8 @@ Programs that make thumbnails and open archives see only the file they work on, 
 - What opened folders before is written down **before** Smooth takes over, and gets its place back afterwards. If you have chosen another app
   meanwhile, your choice stays.
 - A second, tiny process waits for the first, and tidies up if that one is killed.
-- No system file is touched. Smooth asks for your password only for things that need an administrator, such as a file that belongs to the system.
+- No system file is touched. Smooth asks for your password only for things that need an administrator, such as a file that belongs to the system. What runs then
+  is the program in your home folder, so only give the password when you have just asked for such a thing.
 
 If all else fails: `gnome-extensions disable smooth@alesloa.github.io`.
 
