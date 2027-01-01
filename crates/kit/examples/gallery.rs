@@ -51,7 +51,7 @@ fn rows() -> Vec<Row<u8>> {
         Row::Bar(["cut", "copy", "rename", "delete"].map(|s| Item::new(s, 0).sign(s)).into()),
         Row::Line,
         Item::new("Open", 1).sign("folder_open").keys("Enter").into(),
-        Item::more("Open with", vec![Item::new("Text Editor", 2).into()]).sign("open").into(),
+        Item::more("Open with", vec![Item::new("Text Editor", 2).into(), Item::more("More", vec![Item::new("Browser", 6).into()]).into()]).sign("open").into(),
         Item::new("Hidden files", 3).checked(true).keys("Ctrl+H").into(),
         Item::new("Paste", 4).sign("clipboard_paste").keys("Ctrl+V").enabled(false).into(),
         Row::Line,

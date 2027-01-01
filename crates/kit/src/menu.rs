@@ -2,7 +2,12 @@
 use crate::icon;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
+
+/// How long the pointer rests on a row before its rows open, and how long it may cross others on its way there.
+const REST: Duration = Duration::from_millis(180);
 
 pub enum Row<C> {
     Item(Item<C>),
@@ -88,8 +93,49 @@ pub fn show<C: Clone + 'static>(on: &impl IsA<gtk::Widget>, x: f64, y: f64, rows
     pop
 }
 
+/// The one menu that is open beside a list of rows, and the one that will be in a moment.
+#[derive(Default)]
+struct Beside {
+    open: RefCell<Option<gtk::Popover>>,
+    wait: RefCell<Option<glib::SourceId>>,
+}
+impl Beside {
+    fn stay(&self) {
+        if let Some(w) = self.wait.take() {
+            w.remove();
+        }
+    }
+    fn set(&self, next: Option<gtk::Popover>) {
+        self.stay();
+        if *self.open.borrow() == next {
+            return;
+        }
+        if let Some(old) = self.open.replace(next.clone()) {
+            old.popdown();
+        }
+        if let Some(n) = next {
+            n.popup();
+        }
+    }
+    fn soon(self: &Rc<Self>, next: Option<gtk::Popover>) {
+        self.stay();
+        if *self.open.borrow() == next {
+            return;
+        }
+        let me = self.clone();
+        let w = glib::timeout_add_local_once(REST, move || {
+            me.wait.take();
+            me.set(next);
+        });
+        self.wait.replace(Some(w));
+    }
+}
+
 fn fill<C: Clone + 'static>(rows: Vec<Row<C>>, pick: &Rc<dyn Fn(C)>) -> gtk::Box {
     let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let beside = Rc::new(Beside::default());
+    let b = beside.clone();
+    list.connect_unrealize(move |_| b.stay());
     for r in rows {
         match r {
             Row::Line => {
@@ -113,12 +159,12 @@ fn fill<C: Clone + 'static>(rows: Vec<Row<C>>, pick: &Rc<dyn Fn(C)>) -> gtk::Box
                 }
                 list.append(&b);
             }
-            Row::Item(i) => list.append(&row(i, pick)),
+            Row::Item(i) => list.append(&row(i, pick, &beside)),
         }
     }
     list
 }
-fn row<C: Clone + 'static>(i: Item<C>, pick: &Rc<dyn Fn(C)>) -> gtk::Button {
+fn row<C: Clone + 'static>(i: Item<C>, pick: &Rc<dyn Fn(C)>, beside: &Rc<Beside>) -> gtk::Button {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     let first: gtk::Widget = match (&i.picture, i.sign, i.checked) {
         (Some(p), ..) => gtk::Image::builder().paintable(p).pixel_size(16).build().upcast(),
@@ -139,17 +185,48 @@ fn row<C: Clone + 'static>(i: Item<C>, pick: &Rc<dyn Fn(C)>) -> gtk::Button {
     if i.danger {
         b.add_css_class("danger");
     }
+    let over = gtk::EventControllerMotion::new();
     if i.sub.is_empty() {
         let pick = pick.clone();
         b.connect_clicked(move |_| i.cmd.clone().into_iter().for_each(|c| pick(c)));
+        let beside = beside.clone();
+        over.connect_enter(move |_, _, _| beside.soon(None));
     } else {
         line.append(&icon::label("chevron_right", 12));
-        let side = gtk::Popover::builder().has_arrow(false).position(gtk::PositionType::Right).autohide(false).child(&fill(i.sub, pick)).build();
+        let rows = fill(i.sub, pick);
+        let side = gtk::Popover::builder().has_arrow(false).position(gtk::PositionType::Right).autohide(false).child(&rows).build();
         side.add_css_class("smooth");
         side.set_parent(&b);
-        let open = side.clone();
-        b.connect_clicked(move |_| open.popup());
+        let (s, o) = (side.clone(), beside.clone());
+        over.connect_enter(move |_, _, _| o.soon(Some(s.clone())));
+        // Once the pointer is in there, the rows it crossed do not matter.
+        let (inside, o) = (gtk::EventControllerMotion::new(), beside.clone());
+        inside.connect_enter(move |_, _, _| o.stay());
+        rows.add_controller(inside);
+        let (s, o) = (side.clone(), beside.clone());
+        b.connect_clicked(move |_| o.set(Some(s.clone())));
+        let (keys, s, o) = (gtk::EventControllerKey::new(), side.clone(), beside.clone());
+        keys.connect_key_pressed(move |_, k, _, _| {
+            if k != gdk::Key::Right {
+                return glib::Propagation::Proceed;
+            }
+            o.set(Some(s.clone()));
+            s.child_focus(gtk::DirectionType::TabForward);
+            glib::Propagation::Stop
+        });
+        b.add_controller(keys);
+        let (keys, o, back) = (gtk::EventControllerKey::new(), beside.clone(), b.downgrade());
+        keys.connect_key_pressed(move |_, k, _, _| {
+            if k != gdk::Key::Left {
+                return glib::Propagation::Proceed;
+            }
+            o.set(None);
+            back.upgrade().inspect(|b| _ = b.grab_focus());
+            glib::Propagation::Stop
+        });
+        rows.add_controller(keys);
         b.connect_destroy(move |_| side.unparent());
     }
+    b.add_controller(over);
     b
 }
