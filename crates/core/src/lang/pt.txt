@@ -382,6 +382,7 @@ The cover of a song is loaded from the address its player names. AI limits are a
 Your data = Seus dados
 Open folder = Abrir pasta
 Version = Versão
+This is Smooth Desktop by laroping, made to work on Ubuntu. = Este é o Smooth Desktop de laroping, adaptado para o Ubuntu.
 Free software under the GPL 3.0 licence. An independent project, not connected with Canonical or GNOME. = Software livre sob a licença GPL 3.0. Um projeto independente, sem ligação com a Canonical ou o GNOME.
 The dock and top bar come back at once = O dock e a barra superior voltam na hora
 Accent = Destaque

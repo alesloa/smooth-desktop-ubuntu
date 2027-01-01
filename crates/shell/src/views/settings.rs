@@ -766,6 +766,7 @@ fn rows(l: &mut List, p: Page) {
                 (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
             }
             l.toggle(tr("Look for new versions"), tr("Asks GitHub a few times a day; nothing is installed by itself"), cfg.general.updates, |c| c.general.updates ^= true);
+            l.button("Smooth Desktop", tr("This is Smooth Desktop by laroping, made to work on Ubuntu."), tr("Open"), Act::Url("https://github.com/laroping/smooth-desktop".into()));
             l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Canonical or GNOME."));
             l.button(tr("Quit"), tr("The dock and top bar come back at once"), tr("Quit"), Act::Quit);
         }

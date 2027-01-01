@@ -379,6 +379,7 @@ The cover of a song is loaded from the address its player names. AI limits are a
 Your data = Adataid
 Open folder = Mappa megnyitása
 Version = Verzió
+This is Smooth Desktop by laroping, made to work on Ubuntu. = Ez laroping Smooth Desktop programja, Ubuntura átdolgozva.
 Free software under the GPL 3.0 licence. An independent project, not connected with Canonical or GNOME. = Szabad szoftver GPL 3.0 licenc alatt. Független projekt, nem kapcsolódik a Canonicalhoz vagy a GNOME-hoz.
 The dock and top bar come back at once = A dokk és a felső sáv azonnal visszatér
 Accent = Kiemelőszín
