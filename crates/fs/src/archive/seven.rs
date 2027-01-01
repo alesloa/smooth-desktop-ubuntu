@@ -213,7 +213,8 @@ pub(super) fn each(file: &Path, items: &[Item], password: Option<&str>, want: &d
         Err(Fail::Part(s)) => {
             // Too little came, or something else. It may know better.
             drop(out);
-            r.signal(libc::SIGTERM);
+            // No softer signal: one that comes while its box begins leaves half of that behind, which then waits for ever.
+            r.signal(libc::SIGKILL);
             match r.end(password)? {
                 Some(e @ (Fail::Password { .. } | Fail::Io(_) | Fail::Say(_))) => Err(e),
                 _ => Err(Fail::Part(s)),

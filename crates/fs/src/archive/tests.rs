@@ -1,5 +1,6 @@
 //! Archives made here byte by byte, by ourselves, or by the programs `7z` and `tar`.
 use super::*;
+use crate::ops::run::Fail;
 use crate::ops::tests::{all, job, put, text, Dir};
 use crate::ops::{Answer, Trouble, Work};
 use ::zip::write::SimpleFileOptions;
@@ -360,6 +361,34 @@ fn nothing_lands_outside_the_folder() {
     assert!(says(out(&d.join("hard.tar"), &to)).contains("mine"));
     assert!(all(&evil).is_empty(), "{:?}", all(&evil));
     assert!(!d.join("evil.txt").exists() && !d.join("in/evil.txt").exists());
+}
+
+/// What is refused is refused at once, when the program that reads the archive has hardly begun. Stopped softly at that moment,
+/// its box could stay for ever, and we with it: about one time in a hundred.
+#[test]
+fn a_name_that_is_refused_never_waits_for_ever() {
+    if seven::program().is_none() {
+        return;
+    }
+    const TIMES: u64 = 400;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let d = Dir::new("refused");
+        let a = d.join("a.rar");
+        fs::write(&a, rar5(&[("../evil.txt", b"x")])).unwrap();
+        let Ok(head) = seven::head(&a, None, &|| true) else { panic!("it can be read") };
+        for i in 0..TIMES {
+            // At another moment of its beginning each time.
+            let r = seven::each(&a, &head.items, None, &|_| true, &mut |_, _| {
+                std::thread::sleep(std::time::Duration::from_micros(i % 100 * 30));
+                Err(Fail::Part("no".into()))
+            });
+            let _ = tx.send(matches!(r, Err(Fail::Part(s)) if s == "no"));
+        }
+    });
+    for i in 0..TIMES {
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(20)), Ok(true), "{i}");
+    }
 }
 
 #[test]
