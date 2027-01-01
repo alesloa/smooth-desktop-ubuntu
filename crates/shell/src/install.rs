@@ -696,18 +696,18 @@ mod tests {
     }
     #[test]
     fn a_profile_is_undone_by_our_task_manager_only() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("smooth-profile-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (exe, tasks, told) = (dir.join("smooth"), dir.join(TASKS), dir.join("told"));
         assert_eq!(undo_profile(&exe), None);
+        // Not by us: a test beside this one that starts a program holds on to what we write, and then it does not run.
+        let write = |text: &str| assert!(Command::new("sh").args(["-c", "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\""]).arg(&tasks).arg(text).status().unwrap().success());
         for (mark, ours) in [("", false), ("# io.github.alesloa.Smooth.Tasks", true)] {
-            std::fs::write(&tasks, format!("#!/bin/sh\n{mark}\necho \"$@\" > '{}'\n", told.display())).unwrap();
-            std::fs::set_permissions(&tasks, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write(&format!("#!/bin/sh\n{mark}\necho \"$@\" > '{}'\n", told.display()));
             assert_eq!(undo_profile(&exe), None);
             assert_eq!(std::fs::read_to_string(&told).unwrap_or_default(), if ours { "--undo-profile\n" } else { "" });
         }
-        std::fs::write(&tasks, "#!/bin/sh\n# io.github.alesloa.Smooth.Tasks\necho 'Did not start: Chat'\nexit 1\n").unwrap();
+        write("#!/bin/sh\n# io.github.alesloa.Smooth.Tasks\necho 'Did not start: Chat'\nexit 1\n");
         assert_eq!(undo_profile(&exe).as_deref(), Some("Did not start: Chat"), "nobody else would say it");
         std::fs::remove_dir_all(dir).unwrap();
     }

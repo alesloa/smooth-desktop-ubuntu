@@ -339,7 +339,7 @@ mod tests {
     fn the_new_one_takes_the_place() {
         let (dir, exe) = folder("swap", "#!/bin/sh\ncase $1 in sleep) sleep 5;; *) echo \"$@\" > \"$0.told\";; esac\n");
         std::fs::write(old(&exe), "an older one").unwrap();
-        let mut busy = Command::new(&exe).arg("sleep").spawn().unwrap();
+        let mut busy = spawn(Command::new(&exe).arg("sleep")).unwrap();
         replace(&exe, &bytes([NEXT; 3]), &release(), true).unwrap();
         assert_eq!(there(&exe), [NEXT; 3]);
         let told = dir.join("smooth.old.told");

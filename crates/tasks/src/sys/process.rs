@@ -646,12 +646,21 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
         let pid = w.pid();
-        // Where all of the session has a low rank, as on some servers, back to the normal one is for an administrator.
-        if nice(pid) == Some(0) {
-            set_nice(pid, started(pid).unwrap(), 0, false).unwrap();
-            assert_eq!(now(), "[not set]");
+        // Linux leaves the rank of a program alone if that may do something we may not. On some servers the session gives its
+        // programs such a right, and the tests run outside of it.
+        let rights = |p: u32| {
+            let all = std::fs::read_to_string(format!("/proc/{p}/status")).unwrap();
+            u64::from_str_radix(all.lines().find_map(|l| l.strip_prefix("CapPrm:")).unwrap().trim(), 16).unwrap()
+        };
+        let (its, ours) = (rights(pid), rights(std::process::id()));
+        if its & !ours != 0 {
+            assert!(set_nice(pid, started(pid).unwrap(), 0, false).unwrap_err().denied);
+            return eprintln!("the programs of this session may do more than we");
         }
-        set_nice(pid, started(pid).unwrap(), 19, false).unwrap();
+        let set = |to: i32| set_nice(pid, started(pid).unwrap(), to, false).unwrap_or_else(|e| panic!("{e:?}, rank {:?}, rights {its:x} {ours:x}", nice(pid)));
+        set(0);
+        assert_eq!(now(), "[not set]");
+        set(19);
         assert_eq!(now(), "1");
     }
     #[test]

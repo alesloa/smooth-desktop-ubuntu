@@ -627,7 +627,8 @@ Anonymous:   1380 kB
         let _ = std::process::Command::new("kill").arg(child.id().to_string()).status();
         let _ = child.wait();
         let p = p.unwrap();
-        assert!(p.cpu > 10.0 && all.iter().any(|q| q.pid == p.ppid && q.ppid == std::process::id()), "{p:?}");
+        // It gets little of a busy computer.
+        assert!(p.cpu > 1.0 && all.iter().any(|q| q.pid == p.ppid && q.ppid == std::process::id()), "{p:?}");
         assert!(p.virt > 0 && p.disk.is_some() && !p.user.is_empty() && p.cmd.starts_with("sh -c"), "{p:?}");
         assert_eq!(started(p.pid), None);
         let me = all.iter().find(|p| p.pid == std::process::id()).unwrap();

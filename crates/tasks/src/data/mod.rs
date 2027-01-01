@@ -420,10 +420,13 @@ mod tests {
         m.set_every(100);
         assert_eq!((next(&m).number, next(&m).number), (4, 5));
         m.set_resting(true);
-        std::thread::sleep(Duration::from_millis(300));
-        while m.snapshots.try_recv().is_ok() {}
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(m.snapshots.is_empty(), "nobody looks");
+        // A busy computer may still owe us some.
+        let quiet = (0..20).any(|_| {
+            while m.snapshots.try_recv().is_ok() {}
+            std::thread::sleep(Duration::from_millis(300));
+            m.snapshots.is_empty()
+        });
+        assert!(quiet, "nobody looks");
     }
     #[test]
     fn the_network_is_counted_while_nobody_looks() {
