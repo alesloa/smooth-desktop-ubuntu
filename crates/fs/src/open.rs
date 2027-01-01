@@ -110,10 +110,14 @@ pub fn run(e: &Entry) -> Result<(), String> {
     if is_program(e) {
         return spawn(Command::new(&e.path).current_dir(dir));
     }
-    terminal_with(dir, Some(&e.path))
+    run_in_terminal(e)
+}
+/// The same in the terminal, where a program can be read and answered.
+pub fn run_in_terminal(e: &Entry) -> Result<(), String> {
+    terminal_with(e.path.parent().unwrap_or(Path::new("/")), &[e.path.as_os_str()])
 }
 /// On its own: it goes on when we end, and hears nothing of Ctrl+C in a terminal of ours.
-fn spawn(c: &mut Command) -> Result<(), String> {
+pub(crate) fn spawn(c: &mut Command) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     let mut child = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().map_err(|e| e.to_string())?;
     // Or it would stay as a zombie when it ends.
@@ -156,7 +160,11 @@ fn app_of(path: &Path) -> Option<gio::AppInfo> {
 
 /// The terminal the user has chosen, in a folder.
 pub fn terminal(dir: &Path) -> Result<(), String> {
-    terminal_with(dir, None)
+    terminal_with(dir, &[])
+}
+/// A terminal of the administrator, which asks for the password itself.
+pub fn terminal_as_admin(dir: &Path) -> Result<(), String> {
+    terminal_with(dir, &["sudo", "-s"].map(std::ffi::OsStr::new))
 }
 /// Terminals, how each is told the folder, and what comes before a command.
 const TERMINALS: [(&str, &[&str], &str); 11] = [
@@ -172,11 +180,11 @@ const TERMINALS: [(&str, &[&str], &str); 11] = [
     ("alacritty", &["--working-directory="], "-e"),
     ("foot", &["--working-directory="], "--"),
 ];
-fn terminal_with(dir: &Path, program: Option<&Path>) -> Result<(), String> {
+fn terminal_with(dir: &Path, program: &[&std::ffi::OsStr]) -> Result<(), String> {
     let with = |mut all: Vec<std::ffi::OsString>, sep: &str| {
-        if let Some(p) = program {
+        if !program.is_empty() {
             all.extend([sep.into()].into_iter().filter(|s: &std::ffi::OsString| !s.is_empty()));
-            all.push(p.into());
+            all.extend(program.iter().map(Into::into));
         }
         all
     };
