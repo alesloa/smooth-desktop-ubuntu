@@ -30,6 +30,22 @@ struct Unit {
     /// Of `log`. Empty: renamed, with no need to copy.
     log: std::ops::Range<usize>,
 }
+/// What other things of this job are called. Nobody is asked whether one of them may replace another: on many drives `a`
+/// and `A` are one name, and the first would be gone.
+#[derive(Default)]
+struct Taken(HashMap<String, Vec<PathBuf>>);
+impl Taken {
+    fn key(p: &Path) -> String {
+        p.to_string_lossy().to_lowercase()
+    }
+    fn add(&mut self, p: &Path) {
+        self.0.entry(Taken::key(p)).or_default().push(p.into());
+    }
+    /// `now` is what has this name at the moment.
+    fn has(&self, p: &Path, now: &Metadata) -> bool {
+        self.0.get(&Taken::key(p)).is_some_and(|all| all.iter().any(|q| q == p || q.symlink_metadata().is_ok_and(|m| sys::same(&m, now))))
+    }
+}
 enum Put {
     There(Option<Made>),
     /// On another drive.
@@ -46,8 +62,7 @@ struct Tree<'r, 'a> {
     mine: HashSet<(u64, u64)>,
     /// The size of this, and of all that is in it, is known.
     counted: Option<PathBuf>,
-    /// What other things of this job are called.
-    taken: HashSet<PathBuf>,
+    taken: Taken,
     /// Folders that were moved into others, with their rights, and those of them that are gone.
     merged: HashMap<PathBuf, u32>,
     emptied: Vec<(PathBuf, u32)>,
@@ -168,7 +183,7 @@ fn left_out(run: &Run, src: &Path) -> Result<(), Stopped> {
 
 impl<'r, 'a> Tree<'r, 'a> {
     fn new(run: &'r mut Run<'a>, moving: bool) -> Tree<'r, 'a> {
-        Tree { run, moving, log: vec![], units: vec![], mine: HashSet::new(), counted: None, taken: HashSet::new(), merged: HashMap::new(), emptied: vec![] }
+        Tree { run, moving, log: vec![], units: vec![], mine: HashSet::new(), counted: None, taken: Taken::default(), merged: HashMap::new(), emptied: vec![] }
     }
     fn top(&mut self, src: &Path, dst: &Path) -> Result<(), Stopped> {
         let (log, units, acts) = (self.log.len(), self.units.len(), self.run.acts.len());
@@ -223,7 +238,7 @@ impl<'r, 'a> Tree<'r, 'a> {
             if let Some(old) = old {
                 let target = dst.metadata().ok();
                 let old_dir = target.as_ref().is_some_and(|m| m.is_dir());
-                if self.taken.contains(&dst) {
+                if self.taken.has(&dst, &old) {
                     dst = self.other_name(&dst, m.is_dir());
                     continue;
                 }
@@ -300,7 +315,7 @@ impl<'r, 'a> Tree<'r, 'a> {
                 End::Done(Put::There(_)) => {
                     self.run.ctl.did(0, 1);
                     self.run.barrier |= over;
-                    self.taken.insert(dst.into());
+                    self.taken.add(dst);
                     self.units.push(Unit { from: src.into(), at: dst.into(), log: 0..0 });
                     return Ok(Some(true));
                 }
@@ -326,7 +341,7 @@ impl<'r, 'a> Tree<'r, 'a> {
             End::Done(Put::There(Some(made))) => {
                 self.run.ctl.did(0, 1);
                 self.run.barrier |= over;
-                self.taken.insert(dst.into());
+                self.taken.add(dst);
                 if made.was.links > 1 {
                     // Another name for the same file changes the file a little.
                     self.log.iter_mut().filter(|l| (l.id.dev, l.id.ino) == (made.id.dev, made.id.ino)).for_each(|l| l.id = made.id);
@@ -351,7 +366,7 @@ impl<'r, 'a> Tree<'r, 'a> {
             _ => return Ok(Some(false)),
         };
         self.mine.insert((id.dev, id.ino));
-        self.taken.insert(dst.into());
+        self.taken.add(dst);
         self.log.push(Made { from: src.into(), was: Id::new(m), at: dst.into(), id, folder: true, over: false });
         let whole = self.children(src, dst)?;
         // At the end, because what is written into a folder changes its time, and a folder can be closed for writing.

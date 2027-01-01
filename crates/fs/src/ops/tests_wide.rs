@@ -517,6 +517,26 @@ fn a_trash_that_leads_elsewhere_keeps_them() {
     remove::empty(&mut Run::new(&ctl), &crate::trash::of_drive(&d)).unwrap();
     assert_eq!((all(&can), all(&own).len()), (vec!["files".to_string()], 2));
 }
+/// By hand: `SMOOTH_TEST_DRIVE` is a folder on a drive where `a` and `A` are one name, such as a stick.
+#[test]
+#[ignore]
+fn names_that_become_one() {
+    let Some(at) = std::env::var_os("SMOOTH_TEST_DRIVE").map(PathBuf::from) else { return };
+    let d = Dir::new("one-name");
+    for moves in [false, true] {
+        for (n, t) in [("x/A", "first"), ("x/a", "second"), ("x/Dir/1", "1"), ("x/dir/1", "2")] {
+            put(&d.join(n), t);
+        }
+        let from = [d.join("x")];
+        let (o, asked) = job(if moves { mv(&from, &at) } else { copy(&from, &at) }, vec![(Answer::Replace, true)]);
+        println!("moves {moves}: asked {}, {o:?}\nthere: {:?}", asked.len(), all(&at));
+        let mut texts: Vec<String> = all(&at).iter().map(|n| at.join(n)).filter(|p| p.is_file()).map(text).collect();
+        texts.sort();
+        let _ = fs::remove_dir_all(at.join("x"));
+        assert_eq!(texts, ["1", "2", "first", "second"]);
+        assert!(asked.is_empty() && o.failed.is_empty(), "{asked:?} {o:?}");
+    }
+}
 /// By hand: `SMOOTH_TEST_DRIVE` is a folder on a small drive that may get full.
 #[test]
 #[ignore]
