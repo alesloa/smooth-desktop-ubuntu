@@ -1,6 +1,6 @@
 //! Pages, columns and rows, made of the data. Knows no widgets, so that all of it can be tested.
 use crate::data::Snapshot;
-use crate::store::{Past, Rule};
+use crate::store::{Minute, Past, Rule};
 use crate::suspect::Reason;
 use crate::sys::{services::Service, startup::Item, users::Session};
 use smooth_kit::{fmt, t, tf};
@@ -32,6 +32,8 @@ pub enum Page {
     Rules,
     Boost,
     Settings,
+    /// The other view of the history, which has no place of its own on the left.
+    Minutes,
 }
 /// The pages from top to bottom: what they are called on the command line and in the settings, and their icon.
 pub const PAGES: [(Page, &str, &str); 10] = [
@@ -48,7 +50,15 @@ pub const PAGES: [(Page, &str, &str); 10] = [
 ];
 impl Page {
     pub fn id(self) -> &'static str {
-        PAGES.iter().find(|p| p.0 == self).map_or("", |p| p.1)
+        PAGES.iter().find(|p| p.0 == self).map_or("minutes", |p| p.1)
+    }
+    /// Where it is on the left.
+    pub fn listed(self) -> Page {
+        if self == Page::Minutes {
+            Page::History
+        } else {
+            self
+        }
     }
     pub fn parse(s: &str) -> Option<Page> {
         let s = s.trim_start_matches('-').to_lowercase();
@@ -62,7 +72,7 @@ impl Page {
             Page::Performance => {
                 t!("Производительность", "Performance", ar: "الأداء", ja: "パフォーマンス", pt: "Desempenho", zh: "性能", es: "Rendimiento", de: "Leistung", fr: "Performances", tr: "Performans", tw: "效能", uk: "Продуктивність", pl: "Wydajność")
             }
-            Page::History => {
+            Page::History | Page::Minutes => {
                 t!("Журнал приложений", "App history", ar: "محفوظات التطبيق", ja: "アプリの履歴", pt: "Histórico de apps", zh: "应用历史记录", es: "Historial de aplicaciones", de: "App-Verlauf", fr: "Historique des applications", tr: "Uygulama geçmişi", tw: "應用程式歷程記錄", uk: "Журнал програм", pl: "Historia aplikacji")
             }
             Page::Startup => {
@@ -93,7 +103,7 @@ impl Page {
     }
     /// The page after this one (or before it), round and round.
     pub fn next(self, back: bool) -> Page {
-        let (n, i) = (PAGES.len(), PAGES.iter().position(|p| p.0 == self).unwrap_or(0));
+        let (n, i) = (PAGES.len(), PAGES.iter().position(|p| p.0 == self.listed()).unwrap_or(0));
         PAGES[(i + if back { n - 1 } else { 1 }) % n].0
     }
 }
@@ -309,6 +319,26 @@ pub fn columns(p: Page) -> Vec<Col> {
                 Right,
             ),
         ],
+        Page::Minutes => vec![
+            col(t!("Время", "Time", de: "Zeit", es: "Hora", fr: "Heure", pl: "Czas", pt: "Hora", it: "Ora", uk: "Час", ja: "時刻", zh: "时间"), 170.0, Left),
+            col(t!("ЦП", "CPU", ar: "CPU", ja: "CPU", pt: "CPU", zh: "CPU", es: "CPU", fr: "Processeur", tw: "CPU", uk: "ЦП", de: "CPU", pl: "Procesor"), 90.0, Right),
+            col(
+                t!("Память", "Memory", ar: "الذاكرة", ja: "メモリ", pt: "Memória", zh: "内存", es: "Memoria", de: "Arbeitsspeicher", fr: "Mémoire", tr: "Bellek", tw: "記憶體", uk: "Пам'ять", pl: "Pamięć"),
+                90.0,
+                Right,
+            ),
+            col(t!("Диск", "Disk", ar: "القرص", ja: "ディスク", pt: "Disco", zh: "磁盘", es: "Disco", de: "Datenträger", fr: "Disque", tw: "磁碟", uk: "Диск", pl: "Dysk"), 120.0, Right),
+            col(
+                t!("Сеть", "Network", ar: "الشبكة", ja: "ネットワーク", pt: "Rede", zh: "网络", es: "Red", de: "Netzwerk", fr: "Réseau", tr: "Ağ", tw: "網路", ko: "네트워크", uk: "Мережа", pl: "Sieć"),
+                120.0,
+                Right,
+            ),
+            col(
+                t!("Больше всех занимало процессор", "Busiest program", de: "Aktivstes Programm", es: "Programa más activo", fr: "Programme le plus actif", pl: "Najbardziej aktywny program", pt: "Programa mais ativo", it: "Programma più attivo", uk: "Найактивніша програма", ja: "最も CPU を使ったプログラム", zh: "最繁忙的程序"),
+                0.0,
+                Left,
+            ),
+        ],
         Page::Rules => vec![
             col(
                 t!("Процесс", "Process", ar: "العملية", ja: "プロセス", pt: "Processo", zh: "进程", es: "Proceso", de: "Prozess", fr: "Processus", tr: "İşlem", tw: "處理程序", uk: "Процес", pl: "Proces"),
@@ -337,6 +367,7 @@ pub fn default_sort(p: Page) -> (usize, bool) {
         Page::Users => (3, true),
         Page::Details => (4, true),
         Page::History => (1, true),
+        Page::Minutes => (0, true),
         _ => (0, false),
     }
 }
@@ -350,6 +381,8 @@ pub struct Data {
     pub services: Option<Vec<Service>>,
     pub startup: Option<Vec<Item>>,
     pub history: Option<Vec<Past>>,
+    /// Each with its time in words: to find those takes longer than all the rest, so it is not done for each row again.
+    pub minutes: Option<Vec<(String, Minute)>>,
     pub sessions: Vec<Session>,
     pub rules: Vec<Rule>,
     pub show: Show,

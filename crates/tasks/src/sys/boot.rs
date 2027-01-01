@@ -11,6 +11,9 @@ pub struct Boot {
     pub all: f32,
     /// The services that took longest, in seconds.
     pub slowest: Vec<(String, f32)>,
+    /// From the kernel to the end of the system, the newest first: this start and some before it, as far as the journal goes back.
+    /// It does not know how long firmware and loader took.
+    pub starts: Vec<f32>,
 }
 
 /// Microseconds, as systemd keeps them. 0: it was not so, or nobody knows. Firmware and loader count backwards from the kernel.
@@ -74,7 +77,18 @@ pub fn last() -> Option<Boot> {
         .collect();
     slowest.sort_by(|a, b| b.1.total_cmp(&a.1));
     slowest.truncate(10);
-    Some(Boot { all: parts.iter().map(|p| p.1).sum(), parts, slowest })
+    Some(Boot { all: parts.iter().map(|p| p.1).sum(), parts, slowest, starts: starts() })
+}
+fn starts() -> Vec<f32> {
+    // `Startup finished in …`, said by the first process.
+    let args = ["--quiet", "--no-pager", "--output=json", "--output-fields=KERNEL_USEC,INITRD_USEC,USERSPACE_USEC", "--reverse", "--lines=6", "MESSAGE_ID=b07a249cd024414a82dd00cd181378ff", "_PID=1"];
+    let out = std::process::Command::new("journalctl").args(args).stdin(std::process::Stdio::null()).output();
+    out.map(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(start).collect()).unwrap_or_default()
+}
+fn start(line: &str) -> Option<f32> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let of = |k: &str| v.get(k)?.as_str()?.parse::<u64>().ok();
+    Some(secs(of("KERNEL_USEC")? + of("INITRD_USEC").unwrap_or(0) + of("USERSPACE_USEC")?))
 }
 /// From the moment it was wanted until it was there, or through if it is one that does its work and ends.
 fn took(from: u64, there: u64, through: u64, finish: u64) -> Option<u64> {
@@ -97,6 +111,13 @@ mod tests {
         let p = Marks { user: 500_000, finish: 2_000_000, ..Default::default() }.parts().unwrap();
         assert_eq!(p, [("Kernel", 0.5), ("System", 1.5)]);
         assert_eq!(Marks { user: 500_000, ..Default::default() }.parts(), None, "still starting");
+    }
+    #[test]
+    fn earlier_starts_are_in_the_journal() {
+        let line = r#"{"KERNEL_USEC":"632632","INITRD_USEC":"2157384","USERSPACE_USEC":"18900483","_BOOT_ID":"x"}"#;
+        assert_eq!(start(line), Some(21.690499));
+        assert_eq!(start(r#"{"KERNEL_USEC":"500000","USERSPACE_USEC":"1500000"}"#), Some(2.0), "without an initial disk");
+        assert_eq!(start("-- No entries --"), None);
     }
     #[test]
     fn only_what_ran_during_the_start_counts() {

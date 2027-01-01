@@ -11,6 +11,7 @@ mod hints;
 mod items;
 mod paint;
 pub mod performance;
+pub mod profiles;
 pub mod settings;
 mod sheet;
 

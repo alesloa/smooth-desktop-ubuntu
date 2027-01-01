@@ -82,6 +82,7 @@ impl App {
             }
             Act::Days(n) => {
                 self.days.set(n);
+                self.show_page(Page::History);
                 self.read_lists(true);
             }
             Act::Forget => self.forget(),

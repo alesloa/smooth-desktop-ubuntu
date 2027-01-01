@@ -62,7 +62,8 @@ fn rows_have_a_cell_for_each_column() {
     d.startup = Some(vec![Item { id: "a".into(), name: "A".into(), ..Default::default() }]);
     d.history = Some(vec![Past { app: "a".into(), ..Default::default() }]);
     d.rules = vec![Rule { program: "a".into(), ..Default::default() }];
-    for (p, ..) in PAGES.into_iter().filter(|p| p.0.has_table()) {
+    d.minutes = Some(vec![Default::default()]);
+    for p in PAGES.map(|p| p.0).into_iter().chain([Page::Minutes]).filter(|p| p.has_table()) {
         let n = columns(p).len();
         let rows = build(&d, p, "", &["note", "user:me"]);
         assert!(!rows.is_empty(), "{p:?}");
@@ -273,4 +274,18 @@ fn held_rows_stay_while_the_list_changes() {
     // A group that opens has its processes right below it, not at the end.
     let rows = vec![r("a", 0), r("a#2", 1), r("c", 0), r("b", 0), r("new", 0), r("new2", 0)];
     assert_eq!(keys(keep_order(rows, &old)), ["b", "a", "a#2", "c", "new", "new2"]);
+}
+#[test]
+fn minutes_are_a_view_of_the_history_with_the_newest_on_top() {
+    let m = |at: i64, cpu, top: &str| (format!("at {at}"), Minute { at, secs: 60.0, cpu, mem: 41.6, disk: 2048, net: 0, top: top.into() });
+    let d = Data { minutes: Some(vec![m(1_700_000_040, 3.0, "Files"), m(1_700_000_100, 91.24, "cc1plus"), m(1_699_999_980, 0.0, "")]), ..Default::default() };
+    let rows = |search, sort| build_rows(&d, &BuildCtx { page: Page::Minutes, search, expanded: &HashSet::new(), sort });
+    let keys = |search, sort| rows(search, sort).into_iter().map(|r| r.key).collect::<Vec<_>>();
+    assert_eq!(keys("", default_sort(Page::Minutes)), ["1700000100", "1700000040", "1699999980"]);
+    assert_eq!(keys("", (1, true)), ["1700000100", "1700000040", "1699999980"]);
+    assert_eq!((keys("CC1", (0, true)), keys("at 17000000", (0, false))), (vec!["1700000100".into()], vec!["1700000040".to_string()]));
+    assert_eq!(rows("cc1", (0, true))[0].cells, ["at 1700000100", "91.2%", "42%", "2.00 KB", "0 B", "cc1plus"]);
+    // On the left it is the history, and that is where the next start begins.
+    assert_eq!((Page::Minutes.listed(), Page::Minutes.id(), Page::parse("minutes")), (Page::History, "minutes", None));
+    assert_eq!((Page::Minutes.next(false), Page::Minutes.title()), (Page::History.next(false), Page::History.title()));
 }

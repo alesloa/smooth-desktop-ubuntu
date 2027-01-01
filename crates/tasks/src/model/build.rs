@@ -24,6 +24,7 @@ pub fn build_rows(d: &Data, c: &BuildCtx) -> Vec<Row> {
         Page::Services => services(d, &q),
         Page::Startup => startup(d, &q),
         Page::History => history(d, &q),
+        Page::Minutes => minutes(d, &q),
         Page::Rules => rules(&d.rules, &q),
         Page::Performance | Page::Boost | Page::Settings => vec![],
     };
@@ -266,6 +267,22 @@ fn history(d: &Data, q: &str) -> Vec<Row> {
         Row { icon: h.icon.clone(), ..plain(h.app.clone(), cells) }
     };
     d.history.iter().flatten().map(row).filter(|r| q.is_empty() || r.cells[0].to_lowercase().contains(q)).collect()
+}
+
+fn minutes(d: &Data, q: &str) -> Vec<Row> {
+    let row = |(when, m): &(String, crate::store::Minute)| {
+        let cells = [
+            (when.clone(), m.at as f64),
+            (fmt_cpu(m.cpu), m.cpu.into()),
+            (fmt_gpu(Some(m.mem)), m.mem.round().into()),
+            (fmt::size(m.disk), m.disk as f64),
+            (fmt::size(m.net), m.net as f64),
+            text(&m.top),
+        ];
+        plain(m.at.to_string(), cells)
+    };
+    let found = |r: &Row| q.is_empty() || [0, 5].iter().any(|&i| r.cells[i].to_lowercase().contains(q));
+    d.minutes.iter().flatten().map(row).filter(found).collect()
 }
 
 /// What a rule does, in words.
