@@ -6,7 +6,7 @@ use crate::{layout, views};
 use smooth_compose::{Bitmap, Gfx, Painter};
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{rgb, Color, Palette};
-use smooth_core::config::{Agents, Config, Island};
+use smooth_core::config::{Agents, Config, Edge, Island};
 use smooth_core::date::Date;
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Sky, Town, Weather};
@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// `what out.png [light] [en|pl|ru|…] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`
+/// `what out.png [light] [en|pl|ru|…] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb] [whole]`, `whole` with all of a long list.
 /// With an accent the picture is used as it is, so that several views can be put back into one scene.
 pub fn run(args: &[String]) -> Result<()> {
     let has = |f: &str| args.iter().any(|a| a == f);
@@ -36,6 +36,51 @@ pub fn run(args: &[String]) -> Result<()> {
     gfx.shared.set_locale(smooth_core::i18n::tag());
     let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
     let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
+    st.cfg.general.show_seconds = has("seconds");
+    st.cfg.general.uniform_clock_style = has("uniform-clock");
+    if let Some(format) = val("clock") {
+        st.cfg.general.clock_format = smooth_core::bar_clock::pattern(format).into();
+        st.drafts.insert(Field::ClockFormat, TextBox::new(&st.cfg.general.clock_format));
+    }
+    if let (Some(b), Some(n)) = (&mut st.battery, val("battery").and_then(|v| v.parse().ok())) {
+        (b.percent, b.plugged) = (n, has("plugged"));
+    }
+    if let Some(t) = val("find") {
+        st.drafts.insert(Field::Find, TextBox::new(t));
+    }
+    if has("network") {
+        st.cfg.bar.order.retain(|i| !matches!(i, Island::Wallpaper | Island::Github));
+        st.cfg.bar.order.insert(0, Island::Network);
+    }
+    st.cfg.bar.locked = has("locked");
+    st.cfg.bar.same_height = has("even");
+    if let Some(playback) = val("playback") {
+        st.cfg.bar.pill_only_playing = true;
+        st.code = None;
+        if let Some(track) = &mut st.track {
+            track.playing = playback == "playing";
+        }
+    }
+    if let Some(e) = [("left", Edge::Left), ("right", Edge::Right), ("top", Edge::Top)].iter().find(|e| has(e.0)) {
+        st.cfg.bar.edge = e.1;
+    }
+    if has("apart") {
+        use smooth_core::config::Stand;
+        for (i, to) in [(Island::Status, Stand::End), (Island::ShowDesktop, Stand::Row), (Island::Memory, Stand::Start), (Island::Disk, Stand::Start)] {
+            st.cfg.bar.set_stand(i, to);
+        }
+    }
+    if let Some(v) = args.iter().find_map(|a| a.strip_prefix("corners=")?.parse::<f32>().ok()) {
+        st.cfg.look.corners = v;
+    }
+    smooth_compose::painter::set_corners(st.cfg.look.corners / 100.0);
+    st.cfg.bar.battery = if has("ring") {
+        smooth_core::config::BatteryLook::Ring
+    } else if has("rounded") {
+        smooth_core::config::BatteryLook::Rounded
+    } else {
+        Default::default()
+    };
     let name = args.first().map_or("bar", |s| s.as_str());
     if name == "layers" {
         let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
@@ -61,10 +106,12 @@ pub fn run(args: &[String]) -> Result<()> {
         std::process::exit(2);
     };
     let out = args.get(1).cloned().unwrap_or("out.png".into());
-    // The first pass finds out which pictures are needed.
+    // The first pass finds out which pictures are needed, and how much of a list is out of sight.
+    let mut more = 0.0;
     for _ in 0..2 {
         gfx.shared.cut();
-        let (w, h, px) = paint(&gfx, &st, &list, scale)?;
+        let (w, h, px, hidden) = paint(&gfx, &st, &list, scale, more)?;
+        more = if has("whole") { more + hidden } else { 0.0 };
         let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
         for k in wanted {
             let i = crate::icons::load(&k, None).map(|p| Bitmap::new(p.w, p.h, p.bgra));
@@ -83,7 +130,15 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
         "bar" => return Some(vec![]),
+        "clock" => {
+            st.now += 35;
+            What::Island(Island::Status)
+        }
         "home" => What::Home,
+        "home-exact" => {
+            (st.timer, st.timer_exact) = (None, true);
+            What::Home
+        }
         "month" => {
             st.month = true;
             st.tab = Tab::Todo;
@@ -94,6 +149,44 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Home
         }
         "start" => What::Start,
+        "start-folders" | "start-folder" | "start-rename" | "start-group" | "start-insert" => {
+            use smooth_core::start::{Drag, Tile, Zone};
+            let mut pins = st.start_pins();
+            let app = |i: usize| Tile::App(st.taskbar_pins[i].clone());
+            pins.group(&app(1), &app(0), "Work");
+            if name != "start-insert" && name != "start-group" {
+                pins.group(&app(2), &Tile::Folder(1), "Work");
+            }
+            st.cfg.bar.start_pins = Some(pins);
+            match name {
+                "start-folder" | "start-rename" => {
+                    st.start_folder = Some(1);
+                    if name == "start-rename" {
+                        st.field = Some(Field::FolderName);
+                        st.drafts.insert(Field::FolderName, TextBox::new("Work"));
+                    }
+                    return Some(vec![What::StartFolder(1)]);
+                }
+                "start-group" | "start-insert" => {
+                    let mut d = Drag::new(&st.start_pins(), None, &Tile::App(st.taskbar_pins[4].clone()))?;
+                    d.aim(Some(if name == "start-group" { Zone::Over(1) } else { Zone::Between(1) }), false);
+                    d.arm();
+                    st.pin_drag = Some(d);
+                }
+                _ => {}
+            }
+            What::Start
+        }
+        "find" => {
+            st.field = Some(Field::Search);
+            What::Find
+        }
+        "find-results" => {
+            st.drafts.insert(Field::Search, TextBox::new("no"));
+            st.field = Some(Field::Search);
+            st.results = crate::search::results(st, "no");
+            What::Find
+        }
         "search" => {
             st.drafts.insert(Field::Search, TextBox::new("no"));
             st.field = Some(Field::Search);
@@ -101,15 +194,6 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Start
         }
         "code" => What::Code,
-        "update" | "updating" | "updated" | "stuck" => {
-            st.update = new_version(name != "updated");
-            match name {
-                "updating" => st.update.stage = Stage::Fetching(0.46),
-                "stuck" => st.update.stage = Stage::Failed(tr("What arrived is not what was published").into()),
-                _ => {}
-            }
-            What::Update
-        }
         "clips" | "clips-pictures" | "clips-search" | "clips-empty" | "shot" | "pill-shot" => {
             copy(st);
             if name.ends_with("pictures") {
@@ -133,6 +217,15 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 _ => What::Clips,
             }
         }
+        "update" | "updating" | "updated" | "stuck" => {
+            st.update = new_version(name != "updated");
+            match name {
+                "updating" => st.update.stage = Stage::Fetching(0.46),
+                "stuck" => st.update.stage = Stage::Failed(tr("What arrived is not what was published").into()),
+                _ => {}
+            }
+            What::Update
+        }
         "about" => {
             st.update = new_version(true);
             What::Settings(Page::About)
@@ -152,6 +245,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         }
         "carried" => What::Carried(61),
         "quick" => What::Quick(Quick::Main),
+        "quick-display" => {
+            st.screens.clear();
+            What::Quick(Quick::Main)
+        }
         "tray-quick" | "tray-pins" | "tray-bar" => {
             for (id, label) in [
                 ("org.gnome.Nautilus.desktop", "Files"),
@@ -200,8 +297,18 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "power" => What::Quick(Quick::Power),
         "weather" => What::Weather,
         "menu" => What::Menu(Menu::App("Notes".into())),
-        "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
+        "menu-bar" => What::Menu(Menu::Bar),
+        "menu-files" => What::Menu(Menu::Part(0)),
+        "menu-tasks" => What::Menu(Menu::Part(1)),
+        "menu-bluetooth" => What::Menu(Menu::Bluetooth("Headphones".into())),
+        "find-tool" => {
+            st.drafts.insert(Field::Search, TextBox::new("disks"));
+            st.field = Some(Field::Search);
+            st.results = crate::search::results(st, "disks");
+            What::Find
+        }
         "menu-language" => What::Menu(Menu::Language),
+        "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
         "menu-uninstall" => What::Menu(Menu::Uninstall("Notes".into())),
         "tip" => What::Tip("Visual Studio Code".into()),
         "welcome0" => What::Welcome(0),
@@ -244,26 +351,31 @@ fn copy(st: &mut State) {
     let mut put = |k, ago, p| {
         st.stash.push(k, utc - ago, p);
     };
-    let mut at = 86400 * 3;
-    for (i, name) in [
-        "mizuno-as-Winter_Grand_Triangle.jpg",
-        "mizuno-as-Big_Dipper.jpg",
-        "manuej-Vor.jpg",
-        "mendhak-Red_Acer.jpg",
-        "endycal-Flying_Boxes_Dark.png",
-        "iryge-Anomaly.png",
-        "cnusr25-Simple_Raccoon_Light.png",
-        "mendhak-Bluebells_Suspended_In_Time.jpg",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let path = format!("/usr/share/backgrounds/{name}");
-        if let Ok(Pixels { w, h, .. }) = os::image::load(&path, 4096) {
+    // To know how large they are takes seconds, and the tests ask for each view.
+    static FOUND: std::sync::OnceLock<Vec<(String, Picture)>> = std::sync::OnceLock::new();
+    let found = FOUND.get_or_init(|| {
+        let names = [
+            "mizuno-as-Winter_Grand_Triangle.jpg",
+            "mizuno-as-Big_Dipper.jpg",
+            "manuej-Vor.jpg",
+            "mendhak-Red_Acer.jpg",
+            "endycal-Flying_Boxes_Dark.png",
+            "iryge-Anomaly.png",
+            "cnusr25-Simple_Raccoon_Light.png",
+            "mendhak-Bluebells_Suspended_In_Time.jpg",
+        ];
+        let look = |(i, name): (usize, &str)| {
+            let path = format!("/usr/share/backgrounds/{name}");
+            let Pixels { w, h, .. } = os::image::load(&path, 4096).ok()?;
             let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
-            put(StashKind::Image(path), at, Some(Picture { w, h, bytes, shot: i % 2 == 1 }));
-            at /= 3;
-        }
+            Some((path, Picture { w, h, bytes, shot: i % 2 == 1 }))
+        };
+        names.into_iter().enumerate().filter_map(look).collect()
+    });
+    let mut at = 86400 * 3;
+    for (path, picture) in found {
+        put(StashKind::Image(path.clone()), at, Some(*picture));
+        at /= 3;
     }
     put(StashKind::Text("#2f7cf6".into()), 400, None);
     put(
@@ -301,7 +413,7 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
                 st.selected = v as usize;
                 st.switch.truncate(6);
             }
-            ("search", _) if !value.is_empty() => {
+            ("search" | "find", _) if !value.is_empty() => {
                 st.drafts.insert(Field::Search, TextBox::new(value));
                 st.results = crate::search::results(&st, value);
                 st.selected = 0;
@@ -353,7 +465,7 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
                 sprites.push(serde_json::json!({ "key": s.key, "at": four(s.r), "file": name }));
             }
             let view = serde_json::json!({
-                "file": file(""), "at": four(r), "radius": views::radius(&what, r.h), "sprites": sprites,
+                "file": file(""), "at": four(r), "radius": views::radius(&what, r), "sprites": sprites,
                 "ring": out.ring.map(|(r, q)| serde_json::json!([r.x, r.y, r.w, r.h, q])),
                 "wave": out.wave.map(|(r, c)| serde_json::json!({ "at": four(r), "colour": hex(c) })),
                 "caret": out.caret.map(four),
@@ -381,7 +493,7 @@ fn new_version(newer: bool) -> Update {
         item("Notifications show the picture of whoever wrote."),
     ];
     let version = if newer { Version(own.0, own.1 + 1, 0) } else { own };
-    let release = Release { version, notes, url: String::new(), api: String::new(), size: 1, sum: String::new(), page: String::new() };
+    let release = Release { version, notes, page: String::new(), files: vec![] };
     Update { release: Some(release), stage: Stage::Rest, looked: Some(Date::new(2026, 5, 14).at(16 * 60)) }
 }
 
@@ -390,9 +502,11 @@ fn agent(title: &str, phase: Phase) -> Agent {
 }
 
 fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32) {
+    // The painter makes corners less round by itself.
+    let radius = radius / smooth_compose::painter::corners().max(0.01);
     for i in (1..=14).rev() {
         let g = i as f32 * 1.6;
-        p.fill(rect(r.x - g, r.y - g + 5.0, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, Color::BLACK.alpha(if st.pal.dark { 0.018 } else { 0.007 }));
+        p.fill(rect(r.x - g, r.y - g + 2.0, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, Color::BLACK.alpha(if st.pal.dark { 0.011 } else { 0.005 }));
     }
     p.fill_gradient(r, radius, &[(0.0, st.pal.tint.0), (1.0, st.pal.tint.1)], false);
     p.stroke(r, radius, 1.0, st.pal.rim);
@@ -438,20 +552,32 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
                 if let Some(c) = o.caret {
                     p.fill(c, 0.8, st.pal.accent);
                 }
+                if let Some(d) = &st.pin_drag {
+                    for (i, t) in d.tiles.iter().enumerate().filter(|(i, _)| *i != d.from) {
+                        p.inner(o.pin_cells[d.position(i)], |p| {
+                            let ui = Ui::new(p, st, ctx);
+                            views::start::paint_tile(&ui, ui.p.area(), t, d.preview(i));
+                        });
+                    }
+                }
             });
             p.unclip();
         }
     });
     out
 }
-fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u32, Vec<u8>)> {
+/// The view `more` taller than it is, and how much of its list is still out of sight.
+fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, more: f32) -> Result<(u32, u32, Vec<u8>, f32)> {
+    let mut hidden = 0.0;
     let sh = &gfx.shared;
     let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
     let (w, h) = match list.first() {
+        // The whole length of the bar, and what is next to it.
+        None if st.cfg.bar.edge.upright() => (430.0, 1080.0),
         None => (1920.0, 130.0),
         Some(x) => {
             let s = views::size(st, sh, ctx, x);
-            (s.0 + 80.0, s.1 + 80.0)
+            (s.0 + 80.0, s.1 + 80.0 + more)
         }
     };
     let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
@@ -464,20 +590,20 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
             None => {
                 let all = layout::islands(st, sh, &mut ctx, None);
                 for (i, r) in all {
-                    let r = r.offset(0.0, h - ctx.h);
+                    let r = r.offset(if st.cfg.bar.edge == Edge::Right { w - ctx.w } else { 0.0 }, if st.cfg.bar.edge == Edge::Bottom { h - ctx.h } else { 0.0 });
                     let what = What::Island(i);
-                    glass(p, st, r, views::radius(&what, r.h));
+                    glass(p, st, r, views::radius(&what, r));
                     view(p, st, ctx, &what, r);
                 }
             }
             Some(x) => {
                 let r = rect(40.0, 40.0, w - 80.0, h - 80.0);
-                glass(p, st, r, views::radius(x, r.h));
-                view(p, st, ctx, x, r);
+                glass(p, st, r, views::radius(x, r));
+                hidden = view(p, st, ctx, x, r).body.map_or(0.0, |(r, h)| (h - r.h).max(0.0));
             }
         }
     })?;
-    Ok((pw, ph, px))
+    Ok((pw, ph, px, hidden))
 }
 
 /// A made-up day, so that every view has something to show.
@@ -579,16 +705,17 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         sources: 2,
     });
     let dev = |id: &str, name: &str, h| os::audio::Device { id: id.into(), name: name.into(), headphones: h };
-    let ses = |exe: &str, volume, muted| os::audio::Session { exe: exe.into(), volume, muted, playing: true };
+    let ses = |exe: &str, volume, muted| os::audio::Session { exe: exe.into(), volume, muted, playing: true, device: "a".into() };
     st.sound = os::audio::Sound {
         volume: 0.62,
         muted: false,
         device: "a".into(),
         devices: vec![dev("a", "Headphones", true), dev("b", "Desk speakers", false)],
         sessions: vec![ses("org.gnome.Nautilus.desktop", 0.8, false), ses("org.gnome.TextEditor.desktop", 0.4, true), ses("", 0.5, false)],
+        stepped: None,
     };
     let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
-    let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery };
+    let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery, audio: true };
     st.net = os::net::Net {
         online: true,
         name: "Lighthouse".into(),
@@ -600,6 +727,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         networks: vec![wifi("Lighthouse", 90, true, true, true), wifi("Harbour Guest", 70, false, false, false), wifi("Library", 40, true, false, false)],
         failed: Some("Harbour Guest".into()),
         devices: vec![bt("Headphones", true, Some(80)), bt("Keyboard", false, None)],
+        ..Default::default()
     };
     st.wifi_ask = Some("Library".into());
     st.battery = Some(os::power::Battery { percent: 78, charging: false, plugged: false, saver: false, minutes: Some(312) });
@@ -671,4 +799,77 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.wallpapers = os::wallpaper::choices(12);
     st.towns = vec![];
     st
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Light under the pointer that all but touches what is beside it looks like a mistake.
+    #[test]
+    fn highlights_keep_apart() {
+        let mut names: Vec<String> = "home home-exact month notes start search search:file code clips clips-pictures clips-search shot switcher windows media-preview quick tray-quick tray-pins wifi bluetooth mixer sound power weather menu menu-language menu-start menu-uninstall welcome0 welcome1 welcome2 pill-toast pill-agent pill-shot pill-code pill-timer pill-music update updating stuck about newer find find-results menu-files menu-tasks menu-bluetooth start-folders start-folder"
+            .split(' ')
+            .map(String::from)
+            .collect();
+        names.extend(Page::ALL.iter().map(|p| format!("settings-{p:?}").to_lowercase()));
+        names.extend(Island::ALL.iter().map(|i| format!("widget-{i:?}").to_lowercase()));
+        // The slow ones are neighbours, so they are dealt out.
+        let parts = (0..4).map(|n| names.iter().skip(n).step_by(4));
+        let bad: Vec<String> = std::thread::scope(|s| {
+            let all: Vec<_> = parts.map(|names| s.spawn(move || too_close(names))).collect();
+            all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        assert!(bad.is_empty(), "{}\n{}", bad.len(), bad.join("\n"));
+    }
+    fn too_close<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String> {
+        let gfx = Gfx::new().unwrap();
+        let sh = &gfx.shared;
+        let mut bad = vec![];
+        for full in names {
+            let mut st = demo(true, None, None);
+            let name = full.split(':').next().unwrap();
+            let Some(list) = pick(&mut st, name) else { panic!("{name}") };
+            let Some(what) = list.first() else { continue };
+            if full.ends_with(":file") {
+                let f = os::files::Hit { name: "os-release".into(), path: "/etc/os-release".into(), folder: false };
+                st.results = vec![crate::search::file_hit(&f)];
+                st.selected = 0;
+            }
+            let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+            let (w, h) = views::size(&st, sh, ctx, what);
+            let mut all = vec![];
+            gfx.offscreen(w as u32, h as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                views::draw(&mut ui, what);
+                let out = ui.out;
+                let body = out.body;
+                all.push(out.spots);
+                if let Some((a, h)) = body {
+                    p.inner(rect(0.0, 0.0, a.w, h), |p| {
+                        let mut ui = Ui::new(p, &st, ctx);
+                        views::body(&mut ui, what);
+                        all.push(ui.out.spots);
+                    });
+                }
+            })
+            .unwrap();
+            for spots in all {
+                let lit: Vec<&Spot> = spots.iter().filter(|s| s.glow.is_some()).collect();
+                for (i, a) in lit.iter().enumerate() {
+                    for b in &lit[i + 1..] {
+                        let dx = (b.r.x - a.r.right()).max(a.r.x - b.r.right());
+                        let dy = (b.r.y - a.r.bottom()).max(a.r.y - b.r.bottom());
+                        let gap = dx.max(dy);
+                        // The parts of a switch share one trough, and in a menu there is never more than one light.
+                        let switch = dx > dy && matches!((&a.role, &b.role), (Role::Radio(_), Role::Radio(_)));
+                        let menu = full.starts_with("menu");
+                        if gap > -0.5 && gap < 3.9 && dx.min(dy) < -4.0 && !switch && !menu {
+                            bad.push(format!("{full}: {gap:.1} {} {:?} | {:?}", if dy > dx { "v" } else { "h" }, a.label, b.label));
+                        }
+                    }
+                }
+            }
+        }
+        bad
+    }
 }

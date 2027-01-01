@@ -7,15 +7,18 @@ mod guard;
 mod icons;
 mod input;
 mod install;
+mod instead;
 mod jobs;
 mod layout;
 mod overlay;
+mod parts;
 mod pick;
 mod render;
 mod search;
 mod state;
 mod surface;
 mod take;
+mod tools;
 mod ui;
 mod uia;
 mod update;
@@ -29,8 +32,8 @@ const HELP: &str = "smooth [option]
   (nothing)     start, or open the settings of the running copy
   --try         start beside Ubuntu's own bar and dock: nothing is hidden, no keys are taken
   --quit        end the running copy
-  --restore     bring Ubuntu's own bar and dock back
-  --install     copy to your programs, with a menu entry and the GNOME extension
+  --restore     bring Ubuntu's own bar and dock back, and the app that opened folders
+  --install     copy Smooth, its file manager and its task manager to your programs, with menu entries and the GNOME extension
   --uninstall   remove all of that
   --version";
 
@@ -61,7 +64,10 @@ fn main() {
         "--guard" => guard::detach(arg(1).parse().unwrap_or(0)),
         "--watch" => guard::watch(arg(1).parse().unwrap_or(0)),
         "--handover" => update::hand_over(arg(1).parse().unwrap_or(0), arg(2), &args[3.min(args.len())..]),
-        "--restore" => taskbar::restore(),
+        "--restore" => {
+            instead::give_back();
+            taskbar::restore();
+        }
         "--quit" => {
             // Come back only when it is gone, so that whatever follows can start a new one.
             if let Some(pid) = win::call(win::Call::Quit) {
@@ -97,6 +103,10 @@ fn run(trial: bool) {
     if !trial {
         // A copy that did not end properly may have left the bar and the dock hidden.
         taskbar::give_back(PATIENCE);
+        // Nor may an update that was cut off leave programs of two versions.
+        update::repair();
+        // Nor may what was set before be mixed up with what that copy has set.
+        instead::ended();
         guard::start();
     }
     let before = std::panic::take_hook();
@@ -105,7 +115,12 @@ fn run(trial: bool) {
         let _ = std::fs::write(util::data_dir().join("crash.txt"), text);
         before(p);
     }));
-    match std::panic::catch_unwind(|| app::start(how)) {
+    let end = std::panic::catch_unwind(|| app::start(how));
+    win::close_doors();
+    if !trial {
+        instead::ended();
+    }
+    match end {
         Ok(Ok(None)) => {}
         // GNOME Shell or the extension has started anew, and so do we: nothing of ours is left there.
         Ok(Ok(Some(short))) => {

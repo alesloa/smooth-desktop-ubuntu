@@ -11,6 +11,7 @@ Smooth Desktop comes to Ubuntu. It follows version 1.0.13 of [Smooth Desktop for
 
 - An explorer: tabs, two folders side by side, thumbnails, archives that open like folders, search, renaming of many files at once, undo, and a look into
   any file with Space. It opens with Super+E and wherever a folder is opened.
+- Files that are dragged from another program into the explorer are copied. Shift moves them, and Alt asks.
 - A task manager: processes, performance with graphs, app history, startup, users, services and rules. It opens with Ctrl+Shift+Esc.
 - Quick search with Alt+Space, in any program.
 - The bar can stand at the left and the right edge, too, and islands at its ends.
@@ -18,6 +19,7 @@ Smooth Desktop comes to Ubuntu. It follows version 1.0.13 of [Smooth Desktop for
 - Volume of each app by scrolling over it on the bar, and a list of them with Super+Ctrl+V.
 - Windows can flow into their button and out of it. It is called the genie effect, and you find it in the settings.
 - A graph for the network, a clock format of your own, the keyboard layout on the bar, and a pill that shows only while music plays.
+- "Show the bar" under Settings → General turns the bar off. Start, the search and the keys stay, next to the dock and the top bar.
 - Search for one kind only: `app:chrome`, `file:bill`, `folder:music` or `.pdf:bill`.
 
 ### Good to know

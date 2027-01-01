@@ -1,10 +1,11 @@
 //! Small helpers shared by the other modules.
-use crate::bridge;
 use crate::vk::VIRTUAL_KEY;
+use crate::{bridge, Error, Result};
 use gio::prelude::*;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A box by its edges, in pixels of the desktop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -94,7 +95,7 @@ pub fn typed_languages() -> Vec<String> {
     list.iter().map(|(_, id)| language_of(id).to_string()).collect()
 }
 /// What is written with `pl`, `us+dvorak`, or an input method such as `mozc-jp` and `libpinyin`.
-fn language_of(keyboard: &str) -> &str {
+pub(crate) fn language_of(keyboard: &str) -> &str {
     let (layout, variant) = keyboard.split_once('+').unwrap_or((keyboard, ""));
     match layout {
         "ca" if variant == "eng" => "en",
@@ -151,6 +152,12 @@ pub struct Monitor {
     pub scale: f32,
     pub primary: bool,
 }
+impl Monitor {
+    /// Its place among the others: what it is known by after the next start.
+    pub fn place(&self) -> String {
+        format!("{},{}", self.x, self.y)
+    }
+}
 pub fn number(v: &Value) -> i32 {
     v.as_f64().unwrap_or(0.0).round() as i32
 }
@@ -176,6 +183,10 @@ pub fn monitors() -> Vec<Monitor> {
 }
 pub fn cursor() -> (i32, i32) {
     bridge::call("desk.cursor", Value::Null).map_or((0, 0), |p| (number(&p[0]), number(&p[1])))
+}
+/// Whether a key is held down right now, whoever has the keyboard.
+pub fn down(k: VIRTUAL_KEY) -> bool {
+    pressed(k)
 }
 /// Whether a key or a button is down, whoever has the keyboard.
 pub fn pressed(k: VIRTUAL_KEY) -> bool {
@@ -221,16 +232,98 @@ pub fn open(target: &str) -> bool {
 }
 /// Start a program, as administrator if asked to. `args` is a line as a shell would take it.
 pub fn run(target: &str, args: &str, admin: bool) -> bool {
-    let Ok(args) = (if args.trim().is_empty() { Ok(vec![]) } else { glib::shell_parse_argv(args) }) else { return false };
-    let mut argv: Vec<std::ffi::OsString> = if admin { vec!["pkexec".into()] } else { vec![] };
-    argv.push(target.into());
-    argv.extend(args);
-    let words: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    start(target, args, admin).is_ok()
+}
+/// The same, and it says why it did not work.
+pub fn start(target: &str, args: &str, admin: bool) -> Result<()> {
+    let words = words(target, args, admin)?;
+    // GNOME does not tell what is wrong with a program, so that is looked at first.
+    found(target)?;
     if done(bridge::call("desk.spawn", json!(words))) {
-        return true;
+        return Ok(());
     }
-    let argv: Vec<&std::ffi::OsStr> = argv.iter().map(|a| a.as_os_str()).collect();
-    gio::Subprocess::newv(&argv, gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE).is_ok()
+    let argv: Vec<&std::ffi::OsStr> = words.iter().map(std::ffi::OsStr::new).collect();
+    gio::Subprocess::newv(&argv, gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE).map(|_| ()).map_err(wrong)
+}
+fn words(target: &str, args: &str, admin: bool) -> Result<Vec<String>> {
+    let args = if args.trim().is_empty() { vec![] } else { glib::shell_parse_argv(args).map_err(wrong)? };
+    let all = admin.then(|| "pkexec".to_string()).into_iter().chain([target.to_string()]);
+    Ok(all.chain(args.iter().map(|a| a.to_string_lossy().into_owned())).collect())
+}
+fn wrong(e: glib::Error) -> Error {
+    Error(e.message().to_string())
+}
+/// Whether there is such a program, in the words of the system if not.
+pub(crate) fn found(program: &str) -> Result<()> {
+    let why = |e: std::io::Error| {
+        let s = e.to_string();
+        // The number behind it says nothing to those who read it.
+        Error::new(s.rsplit_once(" (os error ").map_or(s.as_str(), |t| t.0))
+    };
+    if !program.contains('/') {
+        return glib::find_program_in_path(program).map(|_| ()).ok_or_else(|| why(std::io::Error::from_raw_os_error(libc::ENOENT)));
+    }
+    let path = std::ffi::CString::new(program).map_err(|e| Error(e.to_string()))?;
+    std::fs::metadata(program).map_err(why)?;
+    if unsafe { libc::access(path.as_ptr(), libc::X_OK) } != 0 {
+        return Err(why(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+/// With what stands for `$NAME`, `${NAME}`, `%NAME%` and `~` in it. What nobody knows stays as it is.
+pub fn expand(s: &str) -> String {
+    expand_with(s, |n| std::env::var(n).ok())
+}
+fn expand_with(s: &str, known: impl Fn(&str) -> Option<String>) -> String {
+    let name = |t: &str| t.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(t.len());
+    let mut out = String::new();
+    let mut rest = s;
+    if s == "~" || s.starts_with("~/") {
+        out = known("HOME").unwrap_or_else(|| "~".into());
+        rest = &s[1..];
+    }
+    while let Some(i) = rest.find(['$', '%']) {
+        out += &rest[..i];
+        let (sign, after) = (&rest[i..i + 1], &rest[i + 1..]);
+        let (n, end) = match (sign, after.strip_prefix('{')) {
+            ("$", Some(t)) => (name(t), name(t) + 2),
+            ("$", None) => (name(after), name(after)),
+            _ => (name(after), name(after) + 1),
+        };
+        let open = usize::from(sign == "$" && after.starts_with('{'));
+        let closed = sign == "$" && open == 0 || after[open + n..].starts_with(if open == 1 { '}' } else { '%' });
+        match known(&after[open..open + n]).filter(|_| n > 0 && closed) {
+            Some(v) => {
+                out += &v;
+                rest = &after[end..];
+            }
+            None => {
+                out += sign;
+                rest = after;
+            }
+        }
+    }
+    out + rest
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Folder {
+    /// Where the files of the user begin.
+    Explorer,
+    Downloads,
+    Documents,
+    Pictures,
+    Videos,
+}
+/// The folder itself, wherever the user keeps it and whatever it is called in their language.
+pub fn folder_target(f: Folder) -> String {
+    let kind = match f {
+        Folder::Explorer => None,
+        Folder::Downloads => Some(glib::UserDirectory::Downloads),
+        Folder::Documents => Some(glib::UserDirectory::Documents),
+        Folder::Pictures => Some(glib::UserDirectory::Pictures),
+        Folder::Videos => Some(glib::UserDirectory::Videos),
+    };
+    kind.and_then(glib::user_special_dir).filter(|d| d.is_dir()).unwrap_or_else(glib::home_dir).to_string_lossy().into_owned()
 }
 /// Open a file with the program that changes such files.
 pub fn edit(path: &str) -> bool {
@@ -271,6 +364,13 @@ pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
         eprintln!("cannot start a thread: {e}");
     }
 }
+/// Let everything else go first. For the thread that calls it, and for good.
+pub fn low_priority() {
+    unsafe {
+        // On Linux a thread has a number of its own here.
+        libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
+    }
+}
 
 pub fn process_path(pid: u32) -> Option<String> {
     let p = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
@@ -290,9 +390,24 @@ pub fn file_stem(path: &str) -> String {
     name.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Seconds since the last key press or mouse move.
-pub fn idle_seconds() -> u32 {
-    bridge::call("desk.idle", Value::Null).ok().and_then(|v| v.as_u64()).map_or(0, |ms| (ms / 1000) as u32)
+/// Was the last key press or mouse move longer ago than that?
+pub fn idle_for(time: Duration) -> bool {
+    /// How long it was ago at most, and when that was asked.
+    static LAST: Mutex<Option<(Duration, Instant)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((was, at)) = *last {
+        if !may_be_idle(was, at.elapsed(), time) {
+            return false;
+        }
+    }
+    let now = bridge::call("desk.idle", Value::Null).ok().and_then(|v| v.as_u64()).map_or(Duration::ZERO, Duration::from_millis);
+    *last = Some((now, Instant::now()));
+    now > time
+}
+/// GNOME has to be asked, and everything waits for the answer. Nobody is away for longer than since the last question
+/// and what was said then.
+fn may_be_idle(was: Duration, since: Duration, time: Duration) -> bool {
+    was + since > time
 }
 
 pub fn user_name() -> String {
@@ -349,6 +464,11 @@ pub fn give_back() {
 mod tests {
     use super::*;
     #[test]
+    fn asks_who_is_there_only_when_somebody_may_have_left() {
+        let may = |was, since| may_be_idle(Duration::from_secs(was), Duration::from_secs(since), Duration::from_secs(45));
+        assert_eq!([may(0, 2), may(0, 45), may(40, 4), may(0, 46), may(40, 6), may(90, 0)], [false, false, false, true, true, true]);
+    }
+    #[test]
     fn knows_the_language_of_the_desktop() {
         let name = ui_language();
         assert!(name.len() >= 2 && name.is_ascii(), "{name}");
@@ -361,6 +481,29 @@ mod tests {
     #[test]
     fn versions_are_no_endings() {
         assert_eq!(["/usr/bin/python3.14", "/x/2.1.55", "/x/tool.bin", "org.gnome.Nautilus.desktop"].map(file_stem), ["python3.14", "2.1.55", "tool", "org.gnome.Nautilus"]);
+    }
+    #[test]
+    fn names_in_a_path_are_filled_in() {
+        let of = |s: &str| expand_with(s, |n| [("HOME", "/home/me"), ("X_1", "x y")].iter().find(|k| k.0 == n).map(|k| k.1.to_string()));
+        assert_eq!(["~", "~/a", "$HOME/b", "${HOME}c", "%HOME%/d", "a$X_1-$X_1"].map(of), ["/home/me", "/home/me/a", "/home/me/b", "/home/mec", "/home/me/d", "ax y-x y"]);
+        for same in ["", "~me/a", "100%", "50% of %", "$", "$NO/a", "${HOME", "%HOME", "%NO%", "a~", "%%", "cena 5$ żółw"] {
+            assert_eq!(of(same), same);
+        }
+    }
+    #[test]
+    fn says_why_a_program_does_not_start() {
+        assert_eq!((found("sh").is_ok(), found("/bin/sh").is_ok()), (true, true));
+        for none in ["/does/not/exist", "no-such-program-here", "/etc/hostname"] {
+            let e = start(none, "", false).unwrap_err();
+            assert!(!e.to_string().is_empty(), "{none}");
+        }
+        assert!(start("sh", "'no end", false).is_err());
+    }
+    #[test]
+    fn folders_are_there() {
+        for f in [Folder::Explorer, Folder::Downloads, Folder::Documents, Folder::Pictures, Folder::Videos] {
+            assert!(Path::new(&folder_target(f)).is_dir(), "{f:?}");
+        }
     }
     #[test]
     fn sums() {

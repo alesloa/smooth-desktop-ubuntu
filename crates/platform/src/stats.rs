@@ -2,10 +2,11 @@
 use crate::util::process_path;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::fs::{canonicalize, read_dir, read_to_string};
+use std::fs::{canonicalize, read_dir, read_to_string, File};
+use std::io::Read;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Disk {
@@ -41,10 +42,17 @@ pub struct Sampler {
     net: Option<(u64, u64, Instant)>,
     /// Idle time and clock of each drive, by its name.
     drives: HashMap<String, (i64, i64)>,
-    /// `(start_time, kernel + user)` per PID for `top()`.
-    per_process: HashMap<u32, (u64, u64)>,
+    /// What `top()` has seen of each PID.
+    per_process: HashMap<u32, Seen>,
     process_total: u64,
-    top_at: Option<Instant>,
+}
+
+struct Seen {
+    started: u64,
+    /// Kernel and user time since then.
+    used: u64,
+    memory: u64,
+    exe: String,
 }
 
 /// Idle time and all time of all cores together, in the ticks of the kernel.
@@ -64,6 +72,9 @@ fn kilobytes(text: &str, name: &str) -> Option<u64> {
 
 impl Sampler {
     pub fn sample(&mut self, disks: bool, disk_activity: bool) -> Stats {
+        self.sample_requested(disks, disk_activity, true)
+    }
+    pub fn sample_requested(&mut self, disks: bool, disk_activity: bool, network: bool) -> Stats {
         let (idle, total) = cpu_times();
         let (di, dt) = (idle.saturating_sub(self.cpu.0), total.saturating_sub(self.cpu.1));
         let first = self.cpu.1 == 0;
@@ -71,14 +82,14 @@ impl Sampler {
         let m = read_to_string("/proc/meminfo").unwrap_or_default();
         // What the kernel would give back when asked counts as free.
         let (mem_total, mem_free) = kilobytes(&m, "MemTotal").zip(kilobytes(&m, "MemAvailable")).unwrap_or_default();
-        let (rx, tx) = traffic();
         let now = Instant::now();
+        let net = network.then(traffic).map(|(rx, tx)| (rx, tx, now));
         let (mut down, mut up) = (0.0, 0.0);
-        if let Some((r0, t0, at)) = self.net {
+        if let (Some((r0, t0, at)), Some((rx, tx, _))) = (self.net, net) {
             let s = (now - at).as_secs_f64().max(0.001);
             (down, up) = (rx.saturating_sub(r0) as f64 / s, tx.saturating_sub(t0) as f64 / s);
         }
-        self.net = Some((rx, tx, now));
+        self.net = net;
         let on = if disks { mounts() } else { vec![] };
         let mut list: Vec<Disk> = on.iter().filter_map(disk).collect();
         if disk_activity && !list.is_empty() {
@@ -101,49 +112,65 @@ impl Sampler {
         self.drives = seen;
     }
 
-    /// Drop cached per-process timings so reopening the widget starts fresh.
-    pub fn clear_top(&mut self) {
-        self.per_process.clear();
-        self.process_total = 0;
-        self.top_at = None;
-    }
-
-    /// The hungriest programs, processes of one program added together.
-    pub fn top(&mut self, n: usize, by_memory: bool) -> Vec<Process> {
-        let now = Instant::now();
-        // When the widget was closed (e.g. with no stats island on the bar), old deltas are stale.
-        if self.top_at.is_some_and(|t| now.saturating_duration_since(t) > Duration::from_secs(5)) {
-            self.clear_top();
-        }
+    /// The `n` programs that take the most memory and the `n` that work the hardest, processes of one
+    /// program added together. In no order.
+    pub fn top(&mut self, n: usize) -> Vec<Process> {
         let mut by_exe: HashMap<String, (f32, u64)> = HashMap::new();
         let mut seen = HashMap::with_capacity(self.per_process.len());
         let (_, total) = cpu_times();
         let dt = total.saturating_sub(self.process_total).max(1);
-        let all = read_dir("/proc").into_iter().flatten().flatten();
-        for pid in all.filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok()) {
+        let mut buf = Vec::with_capacity(4096);
+        let mut read = |pid: u32, what: &str| {
+            buf.clear();
+            File::open(format!("/proc/{pid}/{what}")).ok()?.read_to_end(&mut buf).ok()?;
+            Some(String::from_utf8_lossy(&buf).into_owned())
+        };
+        for pid in processes() {
+            let was = self.per_process.remove(&pid);
             // Threads of the kernel have no program, and those of other users do not tell.
-            let Some(exe) = process_path(pid) else { continue };
-            let Some((started, used)) = read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| process_times(&s)) else { continue };
-            let status = read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+            let new = if was.is_none() { process_path(pid) } else { None };
+            if was.is_none() && new.is_none() {
+                continue;
+            }
+            let Some((started, used)) = read(pid, "stat").and_then(|s| process_times(&s)) else { continue };
+            let cpu = process_cpu(was.as_ref().map(|w| (w.started, w.used)), started, used, dt);
+            // Most of them sleep, and then they have what they had.
+            if let Some(w) = was.as_ref().filter(|w| (w.started, w.used) == (started, used)) {
+                by_exe.entry(w.exe.clone()).or_insert((0.0, 0)).1 += w.memory;
+                seen.extend(was.map(|w| (pid, w)));
+                continue;
+            }
+            let Some(exe) = new.or_else(|| process_path(pid)) else { continue };
+            let status = read(pid, "status").unwrap_or_default();
             // What it has for itself, wherever that is kept. Files and libraries are shared with others.
             let own = ["RssAnon", "VmSwap"].iter().filter_map(|n| kilobytes(&status, n)).sum::<u64>();
-            let entry = by_exe.entry(exe).or_insert((0.0, 0));
-            entry.0 += process_cpu(self.per_process.get(&pid).copied(), started, used, dt);
+            let entry = by_exe.entry(exe.clone()).or_insert((0.0, 0));
+            entry.0 += cpu;
             entry.1 += own;
-            seen.insert(pid, (started, used));
+            seen.insert(pid, Seen { started, used, memory: own, exe });
         }
         self.per_process = seen;
         self.process_total = total;
-        self.top_at = Some(now);
-        let mut out: Vec<Process> = by_exe.into_iter().map(|(exe, (cpu, memory))| Process { exe, cpu, memory }).collect();
-        if by_memory {
-            out.sort_by_key(|p| std::cmp::Reverse(p.memory));
-        } else {
-            out.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));
-        }
-        out.truncate(n);
-        out
+        hungriest(by_exe.into_iter().map(|(exe, (cpu, memory))| Process { exe, cpu, memory }).collect(), n)
     }
+}
+fn hungriest(mut all: Vec<Process>, n: usize) -> Vec<Process> {
+    all.sort_by_key(|p| std::cmp::Reverse(p.memory));
+    let mut busy: Vec<f32> = all.iter().map(|p| p.cpu).collect();
+    busy.sort_by(|a, b| b.total_cmp(a));
+    let least = busy.get(n.saturating_sub(1)).copied().unwrap_or(0.0);
+    // Whoever is in both lists is already in the first.
+    let mut rest = all.split_off(n.min(all.len()));
+    rest.retain(|p| p.cpu > 0.0 && p.cpu >= least);
+    all.extend(rest);
+    all
+}
+fn processes() -> impl Iterator<Item = u32> {
+    read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok())
+}
+/// The file of a running program with this name, such as `player`.
+pub fn running(name: &str) -> Option<String> {
+    processes().filter_map(process_path).find(|p| Path::new(p).file_name().is_some_and(|n| n == name))
 }
 
 /// When a process started and how long it has worked, both in ticks.
@@ -320,22 +347,33 @@ mod tests {
         assert_eq!(busy((500, 900), (1, 2)), 0.0);
     }
     #[test]
-    fn process_cpu_ignores_reused_pids_and_clears_state() {
+    fn process_cpu_ignores_reused_pids() {
         assert_eq!(process_cpu(None, 10, 50, 100), 0.0);
         assert_eq!(process_cpu(Some((10, 20)), 10, 45, 100), 0.25);
         assert_eq!(process_cpu(Some((10, 20)), 99, 45, 100), 0.0);
-        let mut s = Sampler { process_total: 123, top_at: Some(Instant::now()), ..Default::default() };
-        s.per_process.insert(42, (10, 20));
-        s.clear_top();
-        assert!(s.per_process.is_empty());
-        assert_eq!(s.process_total, 0);
-        assert!(s.top_at.is_none());
+    }
+    #[test]
+    fn the_hungriest_by_both_measures() {
+        let p = |exe: &str, cpu, memory| Process { exe: exe.into(), cpu, memory };
+        let all = vec![p("a", 0.0, 1), p("b", 0.5, 2), p("c", 0.9, 30), p("d", 0.0, 20), p("e", 0.1, 3)];
+        let names = |n| hungriest(all.clone(), n).into_iter().map(|p| p.exe).collect::<String>();
+        assert_eq!((names(1), names(2), names(3), names(9)), ("c".into(), "cdb".into(), "cdeb".into(), "cdeba".into()));
+        // Nobody works: that is no reason to name them all.
+        assert_eq!(hungriest(vec![p("a", 0.0, 1), p("b", 0.0, 2)], 1).len(), 1);
+    }
+    #[test]
+    fn finds_a_program_that_runs() {
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(running(me.file_name().unwrap().to_str().unwrap()).as_deref(), me.to_str());
+        assert_eq!(running("no-such-program"), None);
     }
     #[test]
     fn sample_skips_disks_and_clears_drive_history_when_unused() {
         let mut s = Sampler::default();
         s.drives.insert("sda".into(), (10, 20));
-        let out = s.sample(false, false);
+        s.net = Some((0, 0, Instant::now()));
+        let out = s.sample_requested(false, false, false);
+        assert!(s.net.is_none() && (out.down, out.up) == (0.0, 0.0));
         assert!(out.disks.is_empty());
         assert!(s.drives.is_empty());
     }
@@ -375,10 +413,10 @@ nonsense";
     fn this_computer_has_a_processor_memory_and_a_disk() {
         let mut s = Sampler::default();
         assert_eq!(s.sample(false, false).cpu, 0.0, "one look says nothing yet");
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(std::time::Duration::from_millis(50));
         let now = s.sample(true, true);
         assert!((0.0..=1.0).contains(&now.cpu) && now.mem_used > 0 && now.mem_used < now.mem_total, "{now:?}");
         assert!(now.disks.first().is_some_and(|d| d.path == "/" && d.free <= d.total), "{:?}", now.disks);
-        assert!(s.top(3, true).first().is_some_and(|p| p.exe.starts_with('/') && p.memory > 0));
+        assert!(s.top(3).first().is_some_and(|p| p.exe.starts_with('/') && p.memory > 0));
     }
 }

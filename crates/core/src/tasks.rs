@@ -165,11 +165,53 @@ pub fn mend(pins: &[String], shortcuts: &[Shortcut], apps: &[(&str, &str)]) -> V
     out
 }
 
+/// The id under which a dropped program or entry is pinned: that of the app if it is in the list, or else its path.
+pub fn id_of(s: &Shortcut, apps: &[(&str, &str)]) -> String {
+    if let Some(a) = apps.iter().find(|a| same_id(a.0, &s.id)).or_else(|| apps.iter().find(|a| !s.program.is_empty() && a.1 == s.program)) {
+        return a.0.to_string();
+    }
+    [&s.program, &s.file, &s.id].into_iter().find(|p| !p.is_empty()).cloned().unwrap_or_default()
+}
+/// Put an app among the pins, or to another place: before `next`, or after all others.
+pub fn put_pin(list: &mut Vec<String>, id: &str, next: Option<&str>) {
+    if next == Some(id) {
+        return;
+    }
+    list.retain(|p| p != id);
+    let at = next.and_then(|n| list.iter().position(|p| p == n)).unwrap_or(list.len());
+    list.insert(at, id.to_string());
+}
+
 /// A window that names itself like something pinned belongs to that one, also when the list of apps leaves it out.
 /// Apps in the list keep their own names.
 pub fn own_shortcut<'a>(aumid: &str, shortcuts: &'a [Shortcut], apps: &[(&str, &str)]) -> Option<&'a str> {
     let s = shortcuts.iter().find(|s| same_id(&s.id, aumid))?;
     (!apps.iter().any(|a| same_id(a.0, aumid))).then_some(&s.id)
+}
+
+#[cfg(test)]
+mod dropped {
+    use super::*;
+    #[test]
+    fn a_dropped_program_is_the_app_that_is_known() {
+        let apps = [("org.some.App.desktop", "/usr/bin/some"), ("other.desktop", "")];
+        let s = |id: &str, program: &str, file: &str| Shortcut { id: id.into(), program: program.into(), file: file.into() };
+        assert_eq!(id_of(&s("/usr/bin/some", "/usr/bin/some", "x"), &apps), "org.some.App.desktop");
+        assert_eq!(id_of(&s("other", "", "/home/a/Desktop/other.desktop"), &apps), "other.desktop");
+        // Not in the list: the program, and an entry with arguments by its file.
+        assert_eq!(id_of(&s("/opt/p", "/opt/p", "/opt/p"), &apps), "/opt/p");
+        assert_eq!(id_of(&s("/opt/p", "", "/home/a/p.desktop"), &apps), "/home/a/p.desktop");
+        assert_eq!(id_of(&s("steam://rungameid/7", "", ""), &apps), "steam://rungameid/7");
+    }
+    #[test]
+    fn a_pin_goes_before_the_next() {
+        let mut v: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        put_pin(&mut v, "x", Some("b"));
+        put_pin(&mut v, "a", None);
+        put_pin(&mut v, "c", Some("c"));
+        put_pin(&mut v, "y", Some("not there"));
+        assert_eq!(v, ["x", "b", "c", "a", "y"]);
+    }
 }
 
 #[cfg(test)]

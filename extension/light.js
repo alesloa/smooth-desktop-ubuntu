@@ -4,8 +4,11 @@
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {screenById, screens} from './space.js';
 
-export function make() {
+export function make(host) {
     const manager = Main.brightnessManager;
+    // While the program sets one itself, it knows.
+    let own = false;
+    const signals = ['user-update', 'changed'].map(name => manager.connect(name, () => own || host.emit('light.changed')));
     const scaleAt = index => manager.scales.find(s => s.monitor.get_number() === index);
     return {
         methods: {
@@ -24,13 +27,18 @@ export function make() {
                     return false;
                 // Whoever drags a slider needs no bubble about it.
                 manager._showOSD = () => {};
+                own = true;
                 try {
                     scale.value = level;
                 } finally {
                     delete manager._showOSD;
+                    own = false;
                 }
                 return true;
             },
+        },
+        destroy() {
+            signals.forEach(id => manager.disconnect(id));
         },
     };
 }

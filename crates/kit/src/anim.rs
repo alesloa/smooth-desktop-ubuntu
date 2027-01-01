@@ -66,7 +66,11 @@ impl Glide {
                     std::mem::forget(me.tick.take());
                 }
                 (me.step)(v);
-                if t >= 1.0 { gtk::glib::ControlFlow::Break } else { gtk::glib::ControlFlow::Continue }
+                if t >= 1.0 {
+                    gtk::glib::ControlFlow::Break
+                } else {
+                    gtk::glib::ControlFlow::Continue
+                }
             });
             *me.tick.borrow_mut() = Some(id);
         }

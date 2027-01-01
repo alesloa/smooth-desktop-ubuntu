@@ -299,6 +299,7 @@ class Part {
         case 'nine':
             brush.texture(0, tex);
             brush.tell('look', [tex.get_width(), tex.get_height(), whole.w, whole.h]);
+            brush.tell('grow', [Math.max(b.n.InsetScale, 0.01)]);
             break;
         case 'glass':
             this._haze(brush, live, way.sx, way.sy, way.tx, way.ty);

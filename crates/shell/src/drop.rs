@@ -13,15 +13,15 @@ use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::c
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_toplevel::XdgToplevel, xdg_wm_base};
 use smooth_platform::util::{number, thread};
-use smooth_platform::{bridge, clipboard, Error, Result};
+use smooth_platform::{apps, bridge, clipboard, Error, Result};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use wayland_client::backend::WaylandError;
+use wayland_client::backend::{ObjectId, WaylandError};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
 use wayland_client::protocol::{
@@ -57,9 +57,12 @@ enum Job {
     Give(Link, Load),
     /// The pointer went on with something of ours.
     Moved,
+    /// What this offer holds is an app.
+    App(ObjectId),
     /// Never mind.
     Stop,
 }
+type Bell = Arc<dyn Fn(Job) + Send + Sync>;
 
 /// The way to the thread with the windows.
 struct Hand {
@@ -96,8 +99,13 @@ fn hand() -> Option<&'static Hand> {
                 h.send(job);
             }
         });
+        let back: Bell = Arc::new(|j| {
+            if let Some(Some(h)) = HAND.get() {
+                h.send(j);
+            }
+        });
         thread("drag", move || {
-            if let Err(e) = run(token, &rx, ear) {
+            if let Err(e) = run(token, &rx, ear, back) {
                 eprintln!("no dragging: {e}");
             }
             // Whoever still waits for an answer gets one.
@@ -168,6 +176,9 @@ struct Guest {
     offer: wl_data_offer::WlDataOffer,
     place: Place,
     kinds: Vec<&'static str>,
+    /// Where the pointer is over it, and whether it is an app. That is known only when its list has been read.
+    at: (i32, i32),
+    app: bool,
 }
 /// Something of ours on its way.
 struct Ours {
@@ -186,6 +197,8 @@ struct State {
     con: Connection,
     qh: QueueHandle<State>,
     token: String,
+    /// How another thread gets a word in.
+    bell: Bell,
     compositor: WlCompositor,
     wm: xdg_wm_base::XdgWmBase,
     views: WpViewporter,
@@ -204,7 +217,7 @@ struct State {
     past: Option<wl_data_source::WlDataSource>,
 }
 
-fn run(token: String, jobs: &Receiver<Job>, mut ear: UnixStream) -> Result<()> {
+fn run(token: String, jobs: &Receiver<Job>, mut ear: UnixStream, bell: Bell) -> Result<()> {
     let wrong = |e: &dyn std::fmt::Display| Error(e.to_string());
     let con = Connection::connect_to_env().map_err(|e| wrong(&e))?;
     let (all, mut queue): (_, EventQueue<State>) = registry_queue_init(&con).map_err(|e| wrong(&e))?;
@@ -225,6 +238,7 @@ fn run(token: String, jobs: &Receiver<Job>, mut ear: UnixStream) -> Result<()> {
         con,
         qh,
         token,
+        bell,
         covers: vec![],
         offered: None,
         guest: None,
@@ -276,6 +290,12 @@ impl State {
             Job::Moved => {
                 if let Some(o) = &self.ours {
                     o.link.send(Msg::Dragged);
+                }
+            }
+            Job::App(id) => {
+                if let Some(g) = self.guest.as_mut().filter(|g| g.offer.id() == id) {
+                    g.app = true;
+                    push(Ev::Drag(g.place.win, Some(g.at), true));
                 }
             }
             Job::Stop => self.done(false),
@@ -363,13 +383,31 @@ impl State {
         };
         offer.accept(serial, Some(first.to_string()));
         offer.set_actions(DndAction::Copy, DndAction::Copy);
-        push(Ev::Drag(place.win, Some(place.pixels(x, y))));
-        self.guest = Some(Guest { offer, place, kinds });
+        let at = place.pixels(x, y);
+        push(Ev::Drag(place.win, Some(at), false));
+        if kinds[0] == FILES {
+            self.look(&offer);
+        }
+        self.guest = Some(Guest { offer, place, kinds, at, app: false });
+    }
+    /// Apps can be pinned where they are dropped, which is shown before they are.
+    fn look(&self, offer: &wl_data_offer::WlDataOffer) {
+        let Ok((mut from, to)) = std::io::pipe() else { return };
+        offer.receive(FILES.into(), to.as_fd());
+        drop(to);
+        let (id, bell) = (offer.id(), self.bell.clone());
+        thread("look", move || {
+            let mut b = vec![];
+            let _ = from.by_ref().take(64 << 10).read_to_end(&mut b);
+            if clipboard::dropped(&b).iter().any(|f| apps::may_start(f)) {
+                bell(Job::App(id));
+            }
+        });
     }
     fn leave(&mut self) {
         if let Some(g) = self.guest.take() {
             g.offer.destroy();
-            push(Ev::Drag(g.place.win, None));
+            push(Ev::Drag(g.place.win, None, false));
         }
     }
     fn dropped(&mut self) {
@@ -450,8 +488,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
             Event::DataOffer { id } => me.offered = Some((id, vec![])),
             Event::Enter { serial, surface, x, y, id } => me.enter(serial, &surface, x, y, id),
             Event::Motion { x, y, .. } => {
-                if let Some(g) = &me.guest {
-                    push(Ev::Drag(g.place.win, Some(g.place.pixels(x, y))));
+                if let Some(g) = &mut me.guest {
+                    g.at = g.place.pixels(x, y);
+                    push(Ev::Drag(g.place.win, Some(g.at), g.app));
                 }
             }
             Event::Leave => me.leave(),

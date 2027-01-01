@@ -1,7 +1,8 @@
-//! Everything written outside the data folder: starting with the desktop, the installed copy, the extension of
-//! GNOME Shell, and the connection to Claude Code. All of it belongs to the current user and can be undone.
-use crate::guard;
+//! Everything written outside the data folder: starting with the desktop, the installed programs, the extension of
+//! GNOME Shell, and the connection to Claude Code. All of it belongs to the current user and can be undone. What
+//! Ubuntu is told about folders is in `instead.rs`.
 use crate::win::{call, Call};
+use crate::{guard, instead, parts, update};
 use gio::prelude::*;
 use serde_json::{Map, Value};
 use smooth_core::i18n::tr;
@@ -31,12 +32,27 @@ fn wrong(m: impl std::fmt::Display) -> Error {
     Error::new(m.to_string())
 }
 
+/// The file manager and the task manager are programs of their own, which lie beside this one.
+pub const FILES: &str = "smooth-files";
+pub const TASKS: &str = "smooth-tasks";
+
+/// The folder the programs are copied to.
+pub fn home() -> PathBuf {
+    glib::home_dir().join(".local/bin")
+}
 fn program() -> PathBuf {
-    glib::home_dir().join(".local/bin/smooth")
+    home().join("smooth")
+}
+/// Whether this is the copy that was installed.
+pub fn installed() -> bool {
+    exe() == program() && menu().exists()
 }
 /// The entry in the list of apps, and the one that starts with the desktop.
 fn menu() -> PathBuf {
-    glib::user_data_dir().join("applications/smooth.desktop")
+    entries().join("smooth.desktop")
+}
+fn entries() -> PathBuf {
+    glib::user_data_dir().join("applications")
 }
 fn startup() -> PathBuf {
     glib::user_config_dir().join("autostart/smooth.desktop")
@@ -47,12 +63,32 @@ fn icons() -> PathBuf {
 fn icon(size: u32) -> PathBuf {
     icons().join(format!("{size}x{size}/apps/smooth.png"))
 }
+/// The one of the file manager or the task manager.
+fn drawing(id: &str) -> PathBuf {
+    icons().join("scalable/apps").join(id.replace(".desktop", ".svg"))
+}
 fn extension() -> PathBuf {
     glib::user_data_dir().join("gnome-shell/extensions").join(UUID)
 }
 
 /// What a `.desktop` file says about a copy of the program.
 fn entry(exe: &Path) -> String {
+    include_str!("../res/smooth.desktop").replace("{comment}", tr("A shell for Ubuntu")).replace("{exec}", &in_entry(exe))
+}
+/// And about those beside it.
+fn entry_of(part: usize, exe: &Path) -> String {
+    let (text, about) = match part {
+        0 => (include_str!("../res/smooth-files.desktop"), tr("Look at your files and folders, and put them in order")),
+        _ => (include_str!("../res/smooth-tasks.desktop"), tr("See what runs on this computer, and end what hangs")),
+    };
+    text.replace("{name}", &parts::name(part)).replace("{comment}", about).replace("{new}", tr("New window")).replace("{exec}", &in_entry(exe))
+}
+/// A path as such a file has it, in quotes only where it needs them: `xdg-mime` looks for a program with the quotes in
+/// its name, finds none and takes the next app.
+fn in_entry(exe: &Path) -> String {
+    if plain(exe) {
+        return exe.to_string_lossy().into();
+    }
     // Within quotes four signs need a `\`, which itself has to be written twice in such a file. `%` begins a field.
     let mut path = String::new();
     for c in exe.to_string_lossy().chars() {
@@ -64,7 +100,7 @@ fn entry(exe: &Path) -> String {
         }
         path.push(c);
     }
-    include_str!("../res/smooth.desktop").replace("{comment}", tr("A shell for Ubuntu")).replace("{exec}", &format!("\"{path}\""))
+    format!("\"{path}\"")
 }
 
 pub fn autostart() -> bool {
@@ -184,6 +220,10 @@ fn known() -> Option<(f64, bool, String)> {
     let all = glib::VariantDict::new(Some(&shell("org.gnome.Shell.Extensions", "GetExtensionInfo", (UUID,).to_variant())?));
     Some((all.lookup("state").ok()??, all.lookup("enabled").ok()??, all.lookup("error").ok().flatten().unwrap_or_default()))
 }
+/// Which version of the extension GNOME Shell runs, as far as that one says it.
+fn running() -> Option<String> {
+    glib::VariantDict::new(Some(&shell("org.gnome.Shell.Extensions", "GetExtensionInfo", (UUID,).to_variant())?)).lookup("fingerprint").ok()?
+}
 /// Whether GNOME Shell runs the extension. It looks for new ones only when somebody logs in.
 fn loaded() -> bool {
     const ACTIVE: f64 = 1.0;
@@ -206,19 +246,33 @@ fn stop() -> Done {
     }
 }
 
-/// What belongs to the installed copy: the entry in the list of apps, its icon and the extension.
+/// What belongs to the installed copy: the entries in the list of apps, their icons and the extension.
 fn write_beside() -> Done {
     write(&menu(), entry(&program()).as_bytes())?;
+    for (part, id) in parts::IDS.iter().enumerate() {
+        let exe = program().with_file_name([FILES, TASKS][part]);
+        // Without the program it would be an app that does not open.
+        if exe.is_file() {
+            write(&drawing(id), parts::drawing(part))?;
+            write(&entries().join(id), entry_of(part, &exe).as_bytes())?;
+        }
+    }
     files::ICONS.iter().try_for_each(|(size, b)| write(&icon(*size), b))?;
     look_again();
     write_extension()
 }
-/// Whoever shows icons looks at the time of this folder to see whether there are new ones.
+/// Whoever shows icons looks at the time of this folder to see whether there are new ones. And "Open with" knows an app
+/// only from a list that somebody has to write anew.
 fn look_again() {
     let _ = std::fs::File::open(icons()).and_then(|d| d.set_modified(SystemTime::now()));
+    let _ = Command::new("update-desktop-database").arg("-q").arg(entries()).stderr(Stdio::null()).status();
+    let list = entries().join("mimeinfo.cache");
+    if std::fs::read_to_string(&list).is_ok_and(|t| t.trim() == "[MIME Cache]") {
+        erase(&list);
+    }
 }
 
-/// Copy this program to the user's programs, with an entry in the list of apps and the extension for GNOME Shell.
+/// Copy the programs to those of the user, with entries in the list of apps and the extension for GNOME Shell.
 pub fn install() -> Done {
     // Before anything is written that would be of no use. Where nobody is logged in there is only GNOME's schema to go by.
     if crate::app::gnome() || util::settings("org.gnome.shell", "enabled-extensions").is_none() {
@@ -227,11 +281,16 @@ pub fn install() -> Done {
     let (from, to) = (exe(), program());
     let first = !menu().exists();
     if from != to {
+        for f in update::all(&from) {
+            if !f.is_file() {
+                return Err(wrong(tr("This file belongs to Smooth and is missing: {}").replace("{}", &f.to_string_lossy())));
+            }
+        }
         stop()?;
-        // Next to it and then in its place: the file of a program that runs cannot be written to.
-        let new = crate::update::new(&to);
-        std::fs::create_dir_all(to.parent().unwrap_or(&to)).map_err(wrong)?;
-        std::fs::copy(&from, &new).and_then(|_| std::fs::rename(&new, &to)).map_err(|e| wrong(format!("{}: {e}", to.display())))?;
+        std::fs::create_dir_all(home()).map_err(wrong)?;
+        let copied = update::copy(&from, &to).map_err(|e| wrong(format!("{}: {e}", home().display())));
+        update::clean_beside(&to);
+        copied?;
     }
     write_beside()?;
     enable(true)?;
@@ -245,6 +304,9 @@ pub fn install() -> Done {
     } else if from != to {
         // Whoever reads what we say here waits until nobody can say anything more.
         guard::apart(&to).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(wrong)?;
+    }
+    if there && running().is_some_and(|v| v != fingerprint()) {
+        println!("{}", tr(FINISH));
     }
     Ok(())
 }
@@ -266,7 +328,7 @@ pub fn outdated(hello: &Value) -> Option<&'static str> {
         return None;
     }
     refresh();
-    Some(tr(if extension_is_ours() { "Log out and in again to finish the update" } else { INSTALL }))
+    Some(tr(if extension_is_ours() { FINISH } else { INSTALL }))
 }
 /// What to tell the user if the extension does not answer, and waiting for it would not help.
 pub fn obstacle() -> Option<Error> {
@@ -287,6 +349,7 @@ pub fn absent() -> Error {
     obstacle().unwrap_or_else(|| wrong(tr(if extension_is_ours() { AGAIN } else { INSTALL })))
 }
 const AGAIN: &str = "Smooth is installed. Log out and in again to start it.";
+const FINISH: &str = "Log out and in again to finish the update";
 const INSTALL: &str = "Run smooth --install first, then log out and in again";
 
 /// Undo all of it. Settings and lists are deleted only when the user says so.
@@ -296,6 +359,8 @@ pub fn uninstall() -> Done {
     }
     let to = program();
     stop()?;
+    // While the programs are still there, should anything go wrong.
+    instead::give_back();
     if claude_undo().is_ok() {
         // Both were only there to give the status line back.
         for f in [earlier_line(), before_us(&claude_settings())] {
@@ -308,11 +373,15 @@ pub fn uninstall() -> Done {
     erase_extension();
     erase(&menu());
     files::ICONS.iter().for_each(|(size, _)| erase(&icon(*size)));
+    for id in parts::IDS {
+        erase(&entries().join(id));
+        erase(&drawing(id));
+    }
     look_again();
-    crate::update::clean_beside(&to);
-    erase(&to);
+    update::clean_beside(&to);
+    update::all(&to).iter().for_each(|f| erase(f));
     // What copies find each other by. It would go with the session.
-    for f in [crate::win::door(), guard::latch()] {
+    for f in [crate::win::door(), crate::win::windows_door(), guard::latch(), instead::lock_file()] {
         let _ = std::fs::remove_file(&f);
         // Only goes if nothing is left in it.
         let _ = f.parent().map(std::fs::remove_dir);
@@ -415,14 +484,17 @@ fn copy(line: &str) -> Option<PathBuf> {
     Some(PathBuf::from(p)).filter(|p| p.is_absolute())
 }
 /// A path as a word for a shell, in quotes only where it needs them.
-fn word(path: &Path) -> String {
+pub fn word(path: &Path) -> String {
     let p = path.to_string_lossy();
-    let plain = p.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c));
-    if plain {
+    if plain(path) {
         p.into()
     } else {
         glib::shell_quote(&*p).to_string_lossy().into_owned()
     }
+}
+/// Whether nothing in a path means something else to whoever reads it.
+fn plain(path: &Path) -> bool {
+    path.to_string_lossy().chars().all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c))
 }
 /// Called only when the user asks for it.
 pub fn claude_setup() -> Result<(), String> {
@@ -525,6 +597,20 @@ mod tests {
             assert_eq!(glib::shell_parse_argv(f.string("Desktop Entry", "Exec").unwrap()).unwrap(), [p], "{p}");
         }
         assert!(entry(Path::new("/opt/100%/smooth")).contains("Exec=\"/opt/100%%/smooth\"\n"));
+        // `xdg-mime` takes quotes for a part of the name.
+        assert!(entry(Path::new("/home/me/.local/bin/smooth")).contains("Exec=/home/me/.local/bin/smooth\n"));
+        assert!(entry_of(0, Path::new("/opt/smooth-files")).contains("Exec=/opt/smooth-files "));
+    }
+    #[test]
+    fn both_apps_have_an_entry() {
+        for (part, kind) in ["FileManager", "Monitor"].into_iter().enumerate() {
+            let f = glib::KeyFile::new();
+            f.load_from_data(&entry_of(part, Path::new("/opt/My Apps/x")), glib::KeyFileFlags::NONE).unwrap();
+            let of = |k: &str| f.string("Desktop Entry", k).unwrap().to_string();
+            assert!(of("Exec").starts_with("\"/opt/My Apps/x\"") && of("Categories").contains(kind) && !f.to_data().contains('{'));
+            assert_eq!(of("Icon") + ".desktop", parts::IDS[part]);
+            assert_ne!(of("Name"), tr(["Files", "Task Manager"][part]));
+        }
     }
     #[test]
     fn the_whole_extension_is_in_the_program() {

@@ -29,13 +29,15 @@ pub struct Device {
     pub name: String,
     pub headphones: bool,
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Session {
     /// App id, or the path of a program that belongs to no app, or empty for system sounds.
     pub exe: String,
     pub volume: f32,
     pub muted: bool,
     pub playing: bool,
+    /// Id of the output it plays on. That of the system sounds is empty, they are heard wherever the sound goes.
+    pub device: String,
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Sound {
@@ -45,6 +47,8 @@ pub struct Sound {
     pub device: String,
     pub devices: Vec<Device>,
     pub sessions: Vec<Session>,
+    /// The program that `SessionStep` or `SessionToggleMute` was just for, how loud it is now, and whether it is muted.
+    pub stepped: Option<(String, f32, bool)>,
 }
 #[derive(Clone, Debug)]
 pub enum Cmd {
@@ -56,6 +60,12 @@ pub enum Cmd {
     Device(String),
     Session(String, f32),
     SessionMute(String, bool),
+    /// Change the volume of one app by hundredths.
+    SessionStep(String, i32),
+    /// Mute one app, or unmute it if it was muted.
+    SessionToggleMute(String),
+    /// Have one app play on the output with this id, or with an empty one on the usual output again.
+    SessionDevice(String, String),
     /// Keep the per-app list fresh; only while someone is looking at it.
     Watch(bool),
 }
@@ -350,11 +360,11 @@ impl Server {
         }
         self.order(|c, done| drop(c.introspect().set_sink_input_mute(index, muted, Some(done))));
     }
-    /// What plays on the output, by program.
-    fn sessions(&mut self, on: &Sink) -> Vec<Session> {
-        let mut all: Vec<Play> = self.plays().into_iter().filter(|p| p.sink == on.index).collect();
+    /// What plays, by program.
+    fn sessions(&mut self, sinks: &[Sink], cards: &[Card]) -> Vec<Session> {
+        let mut all = self.plays();
         all.push(self.system_sounds());
-        sessions(&all)
+        sessions(&all, |p| sinks.iter().find(|s| s.index == p.sink && !p.system).map(|s| device_id(s, cards)).unwrap_or_default())
     }
 }
 impl Drop for Server {
@@ -533,6 +543,68 @@ fn choose(server: &mut Server, id: &str) {
     });
     settled(server, |all| all.first().filter(|s| s.name == sink).map(|_| ()));
 }
+/// Plays through the wireless headphones with this address, in stereo and not as for calls. Right after they were
+/// connected their card can still be missing; `patience` is how long to wait for it.
+pub(crate) fn prefer(address: &str, patience: Duration) {
+    let until = std::time::Instant::now() + patience;
+    let Some(mut server) = Server::open(Arc::new(|| {}), About::NULL) else { return };
+    let name = address.replace(':', "_").to_lowercase();
+    loop {
+        if let Some(c) = server.cards().into_iter().find(|c| c.name.to_lowercase().ends_with(&name) && !c.ports.is_empty()) {
+            if let Some(p) = stereo(&c) {
+                server.order(|o, done| drop(o.introspect().set_card_profile_by_index(c.index, &p, Some(done))));
+                settled(&mut server, |all| all.iter().any(|s| s.card == Some(c.index)).then_some(()));
+            }
+            return choose(&mut server, &port_id(&c, &c.ports[0].name));
+        }
+        if std::time::Instant::now() >= until || !server.good() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+/// The way to set up wireless headphones in which music sounds best, unless they are in one of that kind already.
+fn stereo(c: &Card) -> Option<String> {
+    let music = |p: &str| p.starts_with("a2dp");
+    let all = c.ports.iter().flat_map(|p| &p.profiles).filter(|p| music(&p.0));
+    all.max_by_key(|p| p.1).map(|p| p.0.clone()).filter(|_| !music(&c.profile))
+}
+/// Has the program play there, and nothing else. An output that could only be had by taking away the usual one is not
+/// chosen for a single program.
+fn send(server: &mut Server, exe: &str, id: &str) {
+    let (sinks, cards) = (server.sinks(), server.cards());
+    let Some(usual) = sinks.first() else { return };
+    let mut to = usual.name.clone();
+    if !id.is_empty() && id != device_id(usual, &cards) {
+        let Some(o) = outputs(&sinks, &cards).into_iter().find(|o| o.device.id == id) else { return };
+        if !apart(&o, usual) {
+            return;
+        }
+        let there = match (o.sink, &o.profile) {
+            (Some(s), _) => Some(s),
+            (None, Some(p)) => {
+                server.order(|c, done| drop(c.introspect().set_card_profile_by_index(o.card, p, Some(done))));
+                settled(server, |all| all.iter().find(|s| s.card == Some(o.card) && s.ports.contains(&o.port)).map(|s| s.name.clone()))
+            }
+            _ => None,
+        };
+        let Some(there) = there else { return };
+        if !o.port.is_empty() {
+            server.order(|c, done| drop(c.introspect().set_sink_port_by_name(&there, &o.port, Some(done))));
+        }
+        to = there;
+    }
+    for p in server.plays().iter().filter(|p| !p.system && p.exe == exe) {
+        server.order(|c, done| drop(c.introspect().move_sink_input_by_name(p.index, &to, Some(done))));
+    }
+}
+/// Can it play while the usual output goes on as it is?
+fn apart(o: &Output, usual: &Sink) -> bool {
+    match &o.sink {
+        Some(s) => *s != usual.name,
+        None => usual.card != Some(o.card),
+    }
+}
 /// Some orders are carried out a little later than the server says.
 fn settled<T>(server: &mut Server, there: impl Fn(&[Sink]) -> Option<T>) -> Option<T> {
     for _ in 0..50 {
@@ -575,12 +647,14 @@ impl Play {
         }
     }
 }
-fn sessions(plays: &[Play]) -> Vec<Session> {
+fn sessions(plays: &[Play], at: impl Fn(&Play) -> String) -> Vec<Session> {
     let mut out: Vec<Session> = vec![];
     for p in plays.iter().filter(|p| p.system || !p.exe.is_empty()) {
-        let s = Session { exe: p.exe.clone(), volume: level(&p.volume), muted: p.muted, playing: p.playing };
+        let s = Session { exe: p.exe.clone(), volume: level(&p.volume), muted: p.muted, playing: p.playing, device: at(p) };
         match out.iter_mut().find(|o| o.exe == s.exe) {
-            Some(o) => o.playing |= s.playing,
+            // What is to be heard tells more about a program than what has stopped.
+            Some(o) if s.playing && !o.playing => *o = s,
+            Some(_) => {}
             None => out.push(s),
         }
     }
@@ -675,7 +749,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             }
             let mut now = Sound::default();
             if let Some(server) = &mut server {
-                obey(server, &next);
+                now.stepped = obey(server, &next);
                 let (sinks, cards) = (server.sinks(), server.cards());
                 now.devices = outputs(&sinks, &cards).into_iter().map(|o| o.device).collect();
                 if let Some(s) = sinks.first() {
@@ -683,7 +757,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     now.volume = level(&s.volume);
                     now.muted = s.muted;
                     if watch {
-                        now.sessions = server.sessions(s);
+                        now.sessions = server.sessions(&sinks, &cards);
                     }
                 }
             }
@@ -706,6 +780,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     (Cmd::Refresh, _) | (Cmd::Volume(_), Cmd::Volume(_)) => next = c,
                     (Cmd::Session(a, _), Cmd::Session(b, _)) if a == b => next = c,
                     (Cmd::Step(a), Cmd::Step(b)) => next = Cmd::Step(a + b),
+                    (Cmd::SessionStep(a, m), Cmd::SessionStep(b, n)) if a == b => next = Cmd::SessionStep(b.clone(), m + n),
                     _ => {
                         kept = Some(c);
                         break;
@@ -716,36 +791,58 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
     });
     tx
 }
-fn obey(server: &mut Server, cmd: &Cmd) {
-    if let Cmd::Device(id) = cmd {
-        return choose(server, id);
-    }
-    if matches!(cmd, Cmd::Refresh | Cmd::Watch(_)) {
-        return;
-    }
-    let Some(s) = server.sinks().into_iter().next() else { return };
+/// Answers how loud one app is now if it was turned up or down from where it was.
+fn obey(server: &mut Server, cmd: &Cmd) -> Option<(String, f32, bool)> {
     match cmd {
-        Cmd::Volume(x) => server.set_sink(&s, Some(volume(*x)), *x <= 0.001),
-        Cmd::Step(n) => {
-            let x = stepped(level(&s.volume), *n);
-            server.set_sink(&s, Some(volume(x)), x <= 0.001);
-        }
-        Cmd::ToggleMute => server.set_sink(&s, None, !s.muted),
-        Cmd::Session(exe, _) | Cmd::SessionMute(exe, _) => {
-            let (x, muted) = match cmd {
-                Cmd::Session(_, x) => (Some(volume(*x)), false),
-                Cmd::SessionMute(_, m) => (None, *m),
-                _ => return,
+        Cmd::Refresh | Cmd::Watch(_) => {}
+        Cmd::Device(id) => choose(server, id),
+        Cmd::SessionDevice(exe, id) => send(server, exe, id),
+        Cmd::Volume(_) | Cmd::Step(_) | Cmd::ToggleMute => {
+            let s = server.sinks().into_iter().next()?;
+            let x = match cmd {
+                Cmd::Volume(x) => Some(*x),
+                Cmd::Step(n) => Some(stepped(level(&s.volume), *n)),
+                _ => None,
             };
-            for p in server.plays().iter().filter(|p| p.sink == s.index && p.exe == *exe) {
-                server.set_play(p, x, muted);
-            }
-            if exe.is_empty() {
-                let old = server.system_sounds().volume.max();
-                server.set_system_sounds(x.unwrap_or(old), muted);
-            }
+            server.set_sink(&s, x.map(volume), x.map_or(!s.muted, |x| x <= 0.001));
         }
-        _ => {}
+        Cmd::Session(exe, x) => one(server, exe, |_, _| (Some(*x), false)),
+        Cmd::SessionMute(exe, m) => one(server, exe, |_, _| (None, *m)),
+        Cmd::SessionStep(exe, n) => {
+            let mut now = None;
+            one(server, exe, |v, _| {
+                let x = stepped(v, *n).clamp(0.0, 1.0);
+                now = Some((exe.clone(), x, x <= 0.001));
+                (Some(x), x <= 0.001)
+            });
+            return now;
+        }
+        Cmd::SessionToggleMute(exe) => {
+            let mut now = None;
+            one(server, exe, |v, muted| {
+                // All that it plays goes the way of the first.
+                let (_, _, m) = now.get_or_insert((exe.clone(), v, !muted));
+                (None, *m)
+            });
+            return now;
+        }
+    }
+    None
+}
+/// Changes all that one program plays. `to` is given how loud each is and whether it is muted, and gives what it shall be.
+fn one(server: &mut Server, exe: &str, mut to: impl FnMut(f32, bool) -> (Option<f32>, bool)) {
+    for p in server.plays().iter().filter(|p| !p.system && !exe.is_empty() && p.exe == exe) {
+        let (x, muted) = to(level(&p.volume), p.muted);
+        server.set_play(p, x.map(volume), muted);
+    }
+    if exe.is_empty() {
+        let old = server.system_sounds();
+        let (x, muted) = to(level(&old.volume), old.muted);
+        server.set_system_sounds(x.map_or(old.volume.max(), volume), muted);
+        // What is to be heard of them right now does not ask what was remembered.
+        for p in server.plays().iter().filter(|p| p.system) {
+            server.set_play(p, x.map(volume), muted);
+        }
     }
 }
 /// Whole hundredths, so that turning the wheel back and forth ends where it began.
@@ -755,10 +852,16 @@ fn stepped(level: f32, by: i32) -> f32 {
 pub const BANDS: usize = 5;
 static LISTENING: AtomicU32 = AtomicU32::new(0);
 
-/// Listen to what `app` plays and report how much each band moves, about 30 times a second. `app` is the name the
-/// player has in the media controls.
+/// How much each band moves, now and a thirtieth of a second later.
+pub type Levels = [[f32; BANDS]; 2];
+/// One of the two.
+const STEP: f32 = 1.0 / 30.0;
+
+/// Listen to what `app` plays and report how much each band moves, 30 times a second. Two of them come at once: whoever
+/// shows them hands them to the scene, and what costs there is not the movement but every time it is told.
+/// `app` is the name the player has in the media controls.
 /// Only the levels leave this function; the sound itself is thrown away.
-pub fn listen(app: String, post: Post<[f32; BANDS]>) {
+pub fn listen(app: String, post: Post<Levels>) {
     let me = LISTENING.fetch_add(1, Relaxed) + 1;
     crate::util::thread("levels", move || {
         let mut flat = true;
@@ -769,7 +872,7 @@ pub fn listen(app: String, post: Post<[f32; BANDS]>) {
                 break;
             }
             if !flat {
-                post([0.0; BANDS]);
+                post([[0.0; BANDS]; 2]);
                 flat = true;
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -791,7 +894,7 @@ fn output_of(server: &mut Server, app: &str) -> Option<Sink> {
     let mut best: Option<((bool, bool, f32), Sink)> = None;
     for (i, s) in sinks.into_iter().enumerate() {
         let on: Vec<Play> = plays.iter().filter(|p| p.sink == s.index).cloned().collect();
-        let r = rank(app, &sessions(&on), peak(server, &s), i == 0);
+        let r = rank(app, &sessions(&on, |_| String::new()), peak(server, &s), i == 0);
         if best.as_ref().is_none_or(|b| r > b.0) {
             best = Some((r, s));
         }
@@ -871,7 +974,7 @@ impl Drop for Tap<'_> {
 }
 
 const N: usize = 1024;
-fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Option<()> {
+fn capture(me: u32, app: &str, post: &Post<Levels>, flat: &mut bool) -> Option<()> {
     let changed = Arc::new(AtomicBool::new(false));
     let tell = changed.clone();
     let mut server = Server::open(Arc::new(move || tell.store(true, Relaxed)), About::SINK)?;
@@ -879,24 +982,44 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Op
     let rate = here.spec.rate as f32;
     let mut tap = Tap::new(&mut server, &here)?;
     let mut ring = vec![0f32; N];
-    let mut at = 0;
-    let mut waited = 2;
+    // As many samples are one step. What is left over counts for the next time.
+    let step = (rate * STEP) as usize;
+    let (mut at, mut since, mut waited) = (0, 0, 1);
     let mut dance = Dance::default();
+    // What the bars were last told.
+    let mut told = [0f32; BANDS];
+    let window = window();
+    let (mut re, mut im) = (vec![0f32; N], vec![0f32; N]);
+    let mut heard = false;
     while LISTENING.load(Relaxed) == me {
-        std::thread::sleep(Duration::from_millis(33));
+        std::thread::sleep(Duration::from_secs_f32(2.0 * STEP));
         if LISTENING.load(Relaxed) != me {
             break;
         }
+        let (before, mut steps) = (dance.quiet, Vec::with_capacity(4));
         waited += 1;
         tap.read(|s| {
             ring[at] = s;
             at = (at + 1) % N;
+            heard |= s != 0.0;
             waited = 0;
+            since += 1;
+            if since >= step {
+                since = 0;
+                steps.push(dance.step(if heard { bands(&ring, at, rate, &window, &mut re, &mut im) } else { [SILENCE; BANDS] }));
+                heard = false;
+            }
         })?;
-        // The sound comes in pieces about as long as the time between two looks, so one now and then finds nothing new.
-        if let Some(levels) = dance.step(if waited <= 2 { bands(&ring, at, rate) } else { [SILENCE; BANDS] }) {
-            if LISTENING.load(Relaxed) == me {
-                *flat = levels == [0.0; BANDS];
+        // The sound comes in pieces, so a look now and then finds nothing new. Nothing at all comes while nothing plays.
+        if waited > 1 {
+            steps.extend([dance.step([SILENCE; BANDS]), dance.step([SILENCE; BANDS])]);
+        }
+        if let Some(levels) = pair(&steps, told) {
+            // A bar is some 20 pixels tall: less than a hundredth is not to be seen, and every word costs a frame.
+            let news = levels[1] == [0.0; BANDS] || levels.iter().flat_map(|l| l.iter().zip(told)).any(|(o, t)| (o - t).abs() > 0.01);
+            if news && LISTENING.load(Relaxed) == me {
+                told = levels[1];
+                *flat = told == [0.0; BANDS];
                 post(levels);
             }
         }
@@ -905,11 +1028,19 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Op
             break;
         }
         // Nothing to hear for two seconds: is it playing somewhere else by now?
-        if dance.quiet > 0 && dance.quiet % 60 == 0 && output_of(tap.server, app)?.index != here.index {
+        if dance.quiet / 60 > before / 60 && output_of(tap.server, app)?.index != here.index {
             break;
         }
     }
     Some(())
+}
+
+/// What to show of the steps since the last time, which are mostly two. `told`: where the bars are.
+fn pair(steps: &[Option<[f32; BANDS]>], told: [f32; BANDS]) -> Option<Levels> {
+    let mut last = steps.iter().rev().flatten();
+    let b = *last.next()?;
+    // With only one there is half of the way to it.
+    Some([last.next().copied().unwrap_or_else(|| std::array::from_fn(|i| (told[i] + b[i]) / 2.0)), b])
 }
 
 const SILENCE: f32 = -120.0;
@@ -956,11 +1087,17 @@ impl Dance {
     }
 }
 
+/// Fades the samples in and out, so that where they are cut does not sound.
+fn window() -> Vec<f32> {
+    (0..N).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos()).collect()
+}
 /// Loudness of five bands in dB, from the last `N` samples.
-fn bands(ring: &[f32], at: usize, rate: f32) -> [f32; BANDS] {
-    let mut re: Vec<f32> = (0..N).map(|i| ring[(at + i) % N] * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos())).collect();
-    let mut im = vec![0f32; N];
-    fft(&mut re, &mut im);
+fn bands(ring: &[f32], at: usize, rate: f32, window: &[f32], re: &mut [f32], im: &mut [f32]) -> [f32; BANDS] {
+    for (i, r) in re.iter_mut().enumerate() {
+        *r = ring[(at + i) % N] * window[i];
+    }
+    im.fill(0.0);
+    fft(re, im);
     const EDGES: [f32; BANDS + 1] = [50.0, 160.0, 400.0, 1000.0, 3000.0, 10000.0];
     std::array::from_fn(|b| {
         let i = |hz: f32| ((hz * N as f32 / rate) as usize).clamp(1, N / 2 - 1);
@@ -1006,15 +1143,26 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn hear(ring: &[f32]) -> [f32; BANDS] {
+        bands(ring, 0, 48000.0, &window(), &mut vec![0.0; N], &mut vec![0.0; N])
+    }
+    #[test]
+    fn two_steps_go_together() {
+        let (a, b, c) = ([0.2; BANDS], [0.4; BANDS], [0.6; BANDS]);
+        assert_eq!(pair(&[Some(a), Some(b)], c), Some([a, b]));
+        assert_eq!(pair(&[Some(a), Some(b), Some(c)], a), Some([b, c]), "one more than usual");
+        assert_eq!(pair(&[Some(c)], a), Some([[0.4; BANDS], c]), "one less");
+        assert_eq!((pair(&[None, None], a), pair(&[], a)), (None, None));
+    }
     #[test]
     fn a_tone_lights_up_its_band() {
         for (hz, band) in [(90.0, 0), (250.0, 1), (700.0, 2), (2000.0, 3), (6000.0, 4)] {
             let ring: Vec<f32> = (0..N).map(|i| (std::f32::consts::TAU * hz * i as f32 / 48000.0).sin() * 0.5).collect();
-            let b = bands(&ring, 0, 48000.0);
+            let b = hear(&ring);
             let top = (0..BANDS).max_by(|x, y| b[*x].total_cmp(&b[*y])).unwrap();
             assert_eq!(top, band, "{hz} Hz: {b:?}");
         }
-        assert!(bands(&vec![0.0; N], 0, 48000.0).iter().all(|db| *db < SILENCE + 1.0));
+        assert!(hear(&[0.0; N]).iter().all(|db| *db < SILENCE + 1.0));
     }
     #[test]
     fn silence_settles_to_exact_zero_and_goes_idle() {
@@ -1040,7 +1188,7 @@ mod tests {
     }
     #[test]
     fn the_player_decides_which_output() {
-        let s = |exe: &str, playing| Session { exe: exe.into(), volume: 1.0, muted: false, playing };
+        let s = |exe: &str, playing| Session { exe: exe.into(), volume: 1.0, playing, ..Default::default() };
         let spotify = [s("spotify_spotify.desktop", true)];
         let game = [s("/home/me/games/game", true)];
         let app = "spotify_spotify.desktop";
@@ -1091,9 +1239,9 @@ mod tests {
             Play { exe: exe.into(), system, playing, volume: v, ..Default::default() }
         };
         let all = [p("", true, false, 0.3), p("b.desktop", false, false, 0.5), p("a.desktop", false, false, 0.9), p("b.desktop", false, true, 0.7), p("", false, true, 1.0)];
-        let s = sessions(&all);
+        let s = sessions(&all, |p| if p.playing { "here" } else { "there" }.into());
         assert_eq!(s.iter().map(|s| (s.exe.as_str(), s.playing)).collect::<Vec<_>>(), [("b.desktop", true), ("a.desktop", false), ("", false)]);
-        assert!((s[0].volume - 0.5).abs() < 0.001);
+        assert!((s[0].volume - 0.7).abs() < 0.001 && s[0].device == "here", "what is to be heard counts");
     }
     #[test]
     fn the_unit_tells_the_app() {
@@ -1117,6 +1265,20 @@ mod tests {
         assert_eq!(own_folder("/opt/google/chrome/chrome"), Some(Path::new("/opt/google/chrome")));
         assert_eq!(own_folder("/usr/bin/mpv"), None);
         assert_eq!(own_folder(""), None);
+    }
+    #[test]
+    fn headphones_play_music_in_stereo() {
+        let profiles = [("headset-head-unit", 7), ("a2dp-sink-sbc", 130), ("a2dp-sink", 131), ("off", 0)].map(|p| (p.0.to_string(), p.1)).to_vec();
+        let card = |now: &str, profiles: &[(String, u32)]| Card {
+            index: 1,
+            name: "bluez_card.AA_02".into(),
+            text: "Buds".into(),
+            profile: now.into(),
+            ports: vec![Port { name: "headset-output".into(), text: "Headset".into(), headphones: true, profiles: profiles.to_vec() }],
+        };
+        assert_eq!(stereo(&card("headset-head-unit", &profiles)).as_deref(), Some("a2dp-sink"));
+        assert_eq!(stereo(&card("a2dp-sink-sbc", &profiles)), None, "as the user has set it up");
+        assert_eq!(stereo(&card("headset-head-unit", &profiles[..1])), None, "only made for calls");
     }
     #[test]
     fn every_plugged_in_socket_is_an_output() {
@@ -1161,6 +1323,9 @@ mod tests {
                 ("network", "The network", false, Some("network")),
             ]
         );
+        // One program alone cannot have the other socket of the usual output, nor another way to set up its card.
+        assert_eq!(all.iter().map(|o| apart(o, &sinks[0])).collect::<Vec<_>>(), [false, false, false, true]);
+        assert_eq!(all.iter().map(|o| apart(o, &sinks[1])).collect::<Vec<_>>(), [true, true, true, false]);
         // The microphone stays, although another way has a higher priority.
         assert_eq!(all[0].profile.as_deref(), Some("output:hdmi+input:mic"));
         assert_eq!(device_id(&sinks[0], std::slice::from_ref(&card)), "card/speaker");

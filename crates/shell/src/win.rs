@@ -62,8 +62,8 @@ pub enum Ev {
     Ending,
     /// Another instance was started with this request.
     Call(Call),
-    /// Files or text dragged over a window; `None` when it leaves.
-    Drag(isize, Option<(i32, i32)>),
+    /// Files or text dragged over a window; `None` when it leaves. The last one says that it is an app.
+    Drag(isize, Option<(i32, i32)>, bool),
     Drop(isize, Vec<String>, Option<String>),
     /// A screen reader or another tool wants something from the place with this number.
     Ask(isize, usize, crate::uia::Ask),
@@ -390,14 +390,28 @@ pub fn door() -> PathBuf {
     let id = util::sha256(util::data_dir().as_os_str().as_encoded_bytes());
     glib::user_runtime_dir().join("smooth").join(format!("{}.sock", &id[..16]))
 }
+/// Where our task manager hears which windows there are. A door of its own: the one above takes all it does not know for
+/// a wish to see the settings.
+pub fn windows_door() -> PathBuf {
+    door().with_extension("windows.sock")
+}
+/// Nobody is here any more. Only for the copy that `guard::alone` has let in.
+pub fn close_doors() {
+    for at in [door(), windows_door()] {
+        let _ = std::fs::remove_file(at);
+    }
+}
 fn answer_calls() -> Result<()> {
     let at = door();
     if let Some(dir) = at.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // Left behind by a copy that is gone; `guard::alone` has made sure of that.
-    let _ = std::fs::remove_file(&at);
+    // Left behind by a copy that did not end properly.
+    close_doors();
     let l = UnixListener::bind(&at)?;
+    if let Err(e) = wins::serve(&windows_door()) {
+        eprintln!("the task manager will not know the windows: {e}");
+    }
     util::thread("calls", move || {
         for mut s in l.incoming().flatten() {
             let mut what = [0u8; 1];

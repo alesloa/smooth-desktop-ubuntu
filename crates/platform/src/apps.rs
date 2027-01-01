@@ -1,6 +1,6 @@
 //! Installed apps, their icons, and what is pinned to the dock.
 use crate::image::{self, Pixels};
-use crate::{bridge, theme, util, Post, Result};
+use crate::{bridge, theme, util, Error, Post, Result};
 use gio::prelude::*;
 use gio_unix::DesktopAppInfo;
 use serde_json::json;
@@ -8,6 +8,7 @@ use smooth_core::removal::{self, By, Entry, Remove};
 use smooth_core::tasks::Shortcut;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -409,18 +410,29 @@ pub fn sender_icon(id: &str) -> Option<Pixels> {
     image::load(&theme::find(id, 128, None)?.to_string_lossy(), 128).ok()
 }
 
-/// Start an app; if it is running, it opens another window.
-pub fn launch(id: &str, admin: bool) -> bool {
+/// Start an app; if it is running, it opens another window. What is wrong with it if it will not.
+pub fn launch(id: &str, admin: bool) -> Result<()> {
     if id.starts_with("steam:") {
-        return util::open(id);
+        return if util::open(id) { Ok(()) } else { Err(Error::new("Steam does not answer")) };
     }
     if admin {
-        return as_admin(id).is_some_and(|line| run(&line));
+        let line = as_admin(id).ok_or_else(|| Error::new("It cannot run as administrator"))?;
+        return run(&line);
     }
     if id.starts_with('/') && !id.ends_with(".desktop") {
-        return util::run(id, "", false);
+        return util::start(id, "", false);
     }
-    start(id, None, &[])
+    if start(id, None, &[]) {
+        return Ok(());
+    }
+    Err(why_not(id))
+}
+/// Why an app did not start.
+fn why_not(id: &str) -> Error {
+    let Some(a) = entry(id) else { return Error::new("It is not installed any more") };
+    // GNOME hides an entry whose program is gone, but one that was pinned before is still there.
+    let first = command(&a).into_iter().next();
+    first.and_then(|p| util::found(&p).err().map(|e| Error(format!("{p}: {e}")))).unwrap_or_else(|| Error::new("It did not start"))
 }
 /// Open files with an app.
 pub fn launch_with(id: &str, files: &[&str]) -> bool {
@@ -449,9 +461,9 @@ fn start(id: &str, action: Option<&str>, files: &[&str]) -> bool {
         None => a.launch_uris(&uris.iter().map(String::as_str).collect::<Vec<_>>(), gio::AppLaunchContext::NONE).is_ok(),
     }
 }
-fn run(line: &[String]) -> bool {
+fn run(line: &[String]) -> Result<()> {
     let quote = |w: &String| glib::shell_quote(w).to_string_lossy().into_owned();
-    util::run(&line[0], &line[1..].iter().map(quote).collect::<Vec<_>>().join(" "), false)
+    util::start(&line[0], &line[1..].iter().map(quote).collect::<Vec<_>>().join(" "), false)
 }
 /// How to start an app as administrator; `None` where that cannot be. Snaps and flatpaks are locked into their own
 /// surroundings, which do not let an administrator onto the screen of somebody else.
@@ -486,6 +498,74 @@ pub fn as_admin(id: &str) -> Option<Vec<String>> {
     v.push(exe);
     v.extend_from_slice(args);
     Some(v)
+}
+
+/// A file that starts this app and is called like it, to be copied to where the user wants it. The one before is gone then.
+pub fn write_shortcut(id: &str, name: &str) -> Option<String> {
+    let dir = std::env::temp_dir().join(format!("smooth-shortcut-{}", unsafe { libc::getuid() }));
+    let _ = std::fs::remove_dir_all(&dir);
+    // Made by us just now and for us alone: in this folder others could have put something in its place.
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
+    let to = dir.join(format!("{}.desktop", file_name(name)));
+    if id.starts_with("steam:") {
+        let k = glib::KeyFile::new();
+        let icon = format!("steam_icon_{}", id.rsplit('/').next().unwrap_or_default());
+        for (key, v) in [("Type", "Application"), ("Name", name), ("Exec", &format!("xdg-open {id}")), ("Icon", &icon)] {
+            k.set_string("Desktop Entry", key, v);
+        }
+        std::fs::write(&to, k.to_data()).ok()?;
+    } else if let Some(a) = entry(id) {
+        std::fs::copy(a.filename()?, &to).ok()?;
+    } else if id.starts_with('/') {
+        write_link(&to, id, "", "").ok()?;
+    } else {
+        return None;
+    }
+    // GNOME starts nothing from a folder that may not run.
+    std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)).ok()?;
+    Some(to.to_string_lossy().into_owned())
+}
+/// A name every disk takes for a file.
+fn file_name(name: &str) -> String {
+    let n: String = name.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { ' ' } else { c }).collect();
+    let n = n.split_whitespace().collect::<Vec<_>>().join(" ");
+    let n = n.trim_matches('.').trim();
+    if n.is_empty() {
+        "App".into()
+    } else {
+        n.chars().take(60).collect::<String>().trim_end().into()
+    }
+}
+
+/// The ending of a file, in small letters.
+fn ending(path: &str) -> String {
+    Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+/// May this file be a program or an entry for one? Tells by its name alone; programs mostly have no ending here.
+pub fn may_start(path: &str) -> bool {
+    matches!(ending(path).as_str(), "desktop" | "appimage" | "sh" | "run" | "x86_64" | "bin" | "")
+}
+/// What to pin for a file that somebody drops, if it is a program, an entry for one or a game. Entries for web pages and
+/// folders are not, and neither are folders and documents.
+pub fn to_pin(path: &str) -> Option<Shortcut> {
+    if !may_start(path) || !Path::new(path).is_file() {
+        return None;
+    }
+    if ending(path) != "desktop" {
+        // Something that starts and is no program has no business here.
+        let runs = util::found(path).is_ok();
+        return runs.then(|| Shortcut { id: path.into(), program: path.into(), file: path.into() });
+    }
+    let a = entry(path)?;
+    let command = command(&a);
+    if let Some(n) = game(&command) {
+        return Some(Shortcut { id: format!("{STEAM}{n}"), ..Default::default() });
+    }
+    // An entry in the menu goes by its name there, wherever it was dragged from.
+    let file = Path::new(path).file_name()?.to_string_lossy();
+    let id = DesktopAppInfo::new(&file).filter(|m| m.commandline() == a.commandline()).and_then(|m| m.id()).map_or_else(|| path.to_string(), Into::into);
+    let program = Some(program(command.first()?)).filter(|p| command.len() == 1 && !runs_others(p)).unwrap_or_default();
+    Some(Shortcut { id, program, file: path.into() })
 }
 
 /// What is pinned to the dock of GNOME, in its order.
@@ -672,6 +752,44 @@ mod tests {
         let v = glib::shell_parse_argv(&line).unwrap();
         assert_eq!(v[0].to_string_lossy(), exe.to_string_lossy());
         assert_eq!(v[1..], ["--at", "a b"]);
+    }
+    #[test]
+    fn an_app_becomes_a_shortcut() {
+        assert_eq!(file_name(r#" A/B: "the game"?. "#), "A B the game");
+        assert_eq!((file_name("???"), file_name("Żółw 2.0"), file_name("../x")), ("App".into(), "Żółw 2.0".into(), "x".into()));
+        let made = write_shortcut("/bin/sh", "My: shell").unwrap();
+        assert!(made.ends_with("/My shell.desktop"));
+        let line = entry(&made).unwrap().commandline().unwrap();
+        assert_eq!(words(&line.to_string_lossy()), ["/bin/sh"]);
+        let game = write_shortcut("steam://rungameid/70", "Game").unwrap();
+        assert!(!Path::new(&made).exists(), "only the last one stays");
+        assert_eq!(to_pin(&game), Some(Shortcut { id: "steam://rungameid/70".into(), ..Default::default() }));
+        assert_eq!(write_shortcut("window:12", "x"), None);
+        std::fs::remove_dir_all(Path::new(&game).parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn only_programs_can_be_pinned() {
+        assert!(["/a/b.desktop", "/a/Tool.AppImage", "/usr/bin/mpv", "/a/start.sh"].iter().all(|p| may_start(p)));
+        assert!(["/a/b.txt", "/a/c.pdf", "/a/d.mp4"].iter().all(|p| !may_start(p)));
+        let dir = std::env::temp_dir().join(format!("smooth-pin-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        let at = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        std::fs::write(at("plain"), "").unwrap();
+        std::fs::write(at("tool"), "").unwrap();
+        std::fs::set_permissions(at("tool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(at("page.desktop"), "[Desktop Entry]\nType=Link\nName=x\nURL=https://example.org\n").unwrap();
+        write_link(Path::new(&at("own.desktop")), &at("tool"), "", "").unwrap();
+        let ids = ["plain", "folder", "page.desktop", "none", "tool", "own.desktop"].map(|n| to_pin(&at(n)).map(|s| (s.id, s.program)));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(ids[..4], [None, None, None, None]);
+        assert_eq!(ids[4], Some((at("tool"), at("tool"))));
+        assert_eq!(ids[5], Some((at("own.desktop"), at("tool"))));
+    }
+    #[test]
+    fn says_why_an_app_does_not_start() {
+        assert!(launch("no-such-app.desktop", false).is_err() && launch("no-such-app.desktop", true).is_err());
+        let e = launch("/does/not/exist", false).unwrap_err().to_string();
+        assert!(!e.is_empty() && !e.starts_with("It did"), "{e}");
     }
     #[test]
     fn nobody_is_not_an_app() {

@@ -17,7 +17,7 @@ const REQUEST: &str = "org.freedesktop.portal.Request";
 const PICTURES: [&str; 5] = ["image/png", "image/vnd.microsoft.icon", "image/jpeg", "image/webp", "image/bmp"];
 
 /// Blocks, so call it on its own thread.
-pub fn file() -> Option<String> {
+pub fn picture() -> Option<String> {
     let own = glib::MainContext::new();
     own.with_thread_default(|| ask(&own).inspect_err(|e| eprintln!("no file can be chosen: {e}")).ok().flatten()).ok()?
 }

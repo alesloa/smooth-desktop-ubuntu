@@ -8,6 +8,8 @@ pub struct VIRTUAL_KEY(pub u16);
 macro_rules! keys {
     ($($name:ident $code:literal $($sym:literal)*;)*) => {
         $(pub const $name: VIRTUAL_KEY = VIRTUAL_KEY($code);)*
+        /// The keysyms of these, the usual one first.
+        const NAMED: &[(VIRTUAL_KEY, &[u32])] = &[$(($name, &[$($sym),*])),*];
         /// Keys that have a name of their own, not a letter.
         fn named(sym: u32) -> Option<VIRTUAL_KEY> {
             match sym {
@@ -53,12 +55,15 @@ keys! {
 pub const VK_SHIFT: VIRTUAL_KEY = VIRTUAL_KEY(0x10);
 pub const VK_CONTROL: VIRTUAL_KEY = VIRTUAL_KEY(0x11);
 pub const VK_MENU: VIRTUAL_KEY = VIRTUAL_KEY(0x12);
+pub const VK_F1: VIRTUAL_KEY = VIRTUAL_KEY(0x70);
 pub const VK_F10: VIRTUAL_KEY = VIRTUAL_KEY(0x79);
+pub const VK_F24: VIRTUAL_KEY = VIRTUAL_KEY(0x87);
 pub const VK_1: VIRTUAL_KEY = VIRTUAL_KEY(b'1' as u16);
 pub const VK_A: VIRTUAL_KEY = VIRTUAL_KEY(b'A' as u16);
 pub const VK_C: VIRTUAL_KEY = VIRTUAL_KEY(b'C' as u16);
 pub const VK_D: VIRTUAL_KEY = VIRTUAL_KEY(b'D' as u16);
 pub const VK_E: VIRTUAL_KEY = VIRTUAL_KEY(b'E' as u16);
+pub const VK_F: VIRTUAL_KEY = VIRTUAL_KEY(b'F' as u16);
 pub const VK_I: VIRTUAL_KEY = VIRTUAL_KEY(b'I' as u16);
 pub const VK_L: VIRTUAL_KEY = VIRTUAL_KEY(b'L' as u16);
 pub const VK_M: VIRTUAL_KEY = VIRTUAL_KEY(b'M' as u16);
@@ -81,6 +86,61 @@ pub fn from_keysym(sym: u32) -> Option<VIRTUAL_KEY> {
     })
 }
 
+/// The signs that have a key of their own on an American keyboard. Only for shortcuts: what is typed goes by its text.
+const SIGNS: [(u16, char); 11] = [(0xba, ';'), (0xbb, '='), (0xbc, ','), (0xbd, '-'), (0xbe, '.'), (0xbf, '/'), (0xc0, '`'), (0xdb, '['), (0xdc, '\\'), (0xdd, ']'), (0xde, '\'')];
+/// The same for a key that is to be a shortcut. Those held together with others are none.
+pub fn shortcut_key(sym: u32) -> Option<VIRTUAL_KEY> {
+    let sign = || SIGNS.iter().find(|s| s.1 as u32 == sym).map(|s| VIRTUAL_KEY(s.0));
+    from_keysym(sym).or_else(sign).filter(|k| !is_modifier(*k) && *k != VK_CAPITAL)
+}
+/// Shift and the like, which only go with other keys.
+pub fn is_modifier(k: VIRTUAL_KEY) -> bool {
+    matches!(k.0, 0xa0..=0xa5 | 0x5b | 0x5c)
+}
+/// The way back: the keysym to ask the extension for.
+pub fn to_keysym(k: VIRTUAL_KEY) -> Option<u32> {
+    Some(match k.0 {
+        0x30..=0x39 => k.0 as u32,
+        0x41..=0x5a => k.0 as u32 + 0x20,
+        0x60..=0x69 => k.0 as u32 - 0x60 + 0xffb0,
+        0x70..=0x87 => k.0 as u32 - 0x70 + 0xffbe,
+        _ => match NAMED.iter().find(|n| n.0 == k) {
+            Some(n) => *n.1.first()?,
+            None => SIGNS.iter().find(|s| s.0 == k.0)?.1 as u32,
+        },
+    })
+}
+/// What is written on a key. `None` for one without a name.
+pub fn key_name(k: VIRTUAL_KEY) -> Option<String> {
+    Some(match k {
+        VIRTUAL_KEY(0x30..=0x39 | 0x41..=0x5a) => char::from(k.0 as u8).to_string(),
+        VIRTUAL_KEY(0x60..=0x69) => format!("Num {}", k.0 - 0x60),
+        VIRTUAL_KEY(0x70..=0x87) => format!("F{}", k.0 - VK_F1.0 + 1),
+        VK_BACK => "Backspace".into(),
+        VK_TAB => "Tab".into(),
+        VK_RETURN => "Enter".into(),
+        VK_PAUSE => "Pause".into(),
+        VK_ESCAPE => "Esc".into(),
+        VK_SPACE => "Space".into(),
+        VK_PRIOR => "Page Up".into(),
+        VK_NEXT => "Page Down".into(),
+        VK_END => "End".into(),
+        VK_HOME => "Home".into(),
+        VK_LEFT => "←".into(),
+        VK_UP => "↑".into(),
+        VK_RIGHT => "→".into(),
+        VK_DOWN => "↓".into(),
+        VK_SNAPSHOT => "Print".into(),
+        VK_INSERT => "Insert".into(),
+        VK_DELETE => "Delete".into(),
+        VK_APPS => "Menu".into(),
+        VK_VOLUME_MUTE => "Mute".into(),
+        VK_VOLUME_DOWN => "Volume Down".into(),
+        VK_VOLUME_UP => "Volume Up".into(),
+        _ => SIGNS.iter().find(|s| s.0 == k.0)?.1.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,5 +152,17 @@ mod tests {
         assert_eq!(from_keysym(0xffc7), Some(VK_F10));
         assert_eq!(from_keysym(0xff8d), Some(VK_RETURN));
         assert_eq!(from_keysym(0x06c1), None);
+    }
+    #[test]
+    fn every_key_for_a_shortcut_finds_its_way_back_and_has_a_name() {
+        let syms = (0x20..0x7f).chain(0xff00..=0xffff).chain([0x1008ff11, 0x1008ff12, 0x1008ff13]);
+        let keys: std::collections::HashSet<VIRTUAL_KEY> = syms.filter_map(shortcut_key).collect();
+        assert!(keys.len() > 90, "{}", keys.len());
+        for k in keys {
+            assert_eq!(to_keysym(k).and_then(shortcut_key), Some(k));
+            assert!(key_name(k).is_some_and(|n| !n.is_empty()), "{k:?}");
+        }
+        assert_eq!((to_keysym(VK_S), to_keysym(VK_F10), to_keysym(VIRTUAL_KEY(0xba)), to_keysym(VIRTUAL_KEY(0xff))), (Some('s' as u32), Some(0xffc7), Some(';' as u32), None));
+        assert_eq!((shortcut_key(0xffe1), shortcut_key(0xffeb), from_keysym(';' as u32)), (None, None, None));
     }
 }

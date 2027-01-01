@@ -81,10 +81,13 @@ are placed in pixels from the corner of the window; the scene hangs its root in 
 
 ## Keys for the whole desktop (`keys.js`, `keys.rs`)
 
-`keys.take {on, alone, list, hold, spare}` says which keys are ours. A key is `[mods, keysym]`, the keysym as without
+`keys.take {on, alone, list, hold, spare, record}` says which keys are ours. A key is `[mods, keysym]`, the keysym as without
 Shift and in the Latin layout. `alone`: Super by itself. `list`: also those GNOME or the dock have. After one in `hold`
 the extension keeps the whole keyboard until Alt goes up. `spare`: only if nobody else has them. All others go where they
 always went. In the overview, and while GNOME has a menu or a dialog open, no key is taken.
+
+While `record` is true, every key comes as `keys.down`, those of GNOME included, and does nothing else: somebody presses a
+new shortcut. Only Shift and the like do not come on their own.
 
 | method | |
 |--------|-|
@@ -99,12 +102,21 @@ always went. In the overview, and while GNOME has a menu or a dialog open, no ke
 | `keys.let_go` | Alt is up, and the keyboard free again |
 | `keys.picture` | GNOME makes a picture of the screen, by whatever key |
 
+## Keyboard layouts (`layout.js`, `layout.rs`)
+
+| method | |
+|--------|-|
+| `layout.now` | `{at, all: [{id, code, name}]}`: those chosen in GNOME, and which one is on. `id`: `xkb:us+dvorak`, `ibus:mozc-jp`. `code`: the short one of the top bar; two of one language are `en₁` and `en₂` |
+| `layout.next back` | the next one, with `true` the one before. Answers like `layout.now`, after the change |
+
+The event `layout.changed` says the same, whoever has changed it.
+
 ## The place of the bars (`taskbar.js`, `taskbar.rs`)
 
 | method | |
 |--------|-|
 | `bar.hide`, `bar.show`, `bar.hidden` | the top bar, the dock and the dash of the overview; also docks that come later |
-| `bar.strip {id, screen, top, height}`, `bar.forget id` | keeps maximised windows off that much of an edge |
+| `bar.strip {id, screen, edge, deep, gap}`, `bar.forget id` | keeps maximised windows off: `deep` pixels at the `edge` of the bar (`bottom`, `top`, `left`, `right`), `gap` at the three others |
 | `bar.desktop` | puts all windows away, or brings them back |
 | `bar.run` | the dialog of Alt+F2 |
 | `bar.hide_bubble` | the bubble for volume and brightness, which the event `bar.bubble` has reported |
@@ -119,11 +131,11 @@ before a click or a choice in its menu, if it has `ProvideXdgActivationToken`.
 
 The extension sends the whole list, at most once per turn of the main loop, whenever something in it has changed. The
 program keeps it and answers from memory. While a window is dragged its place is only sent if `wins.follow` is on, every
-50 ms, and in any case at the end.
+30 ms, and in any case at the end.
 
 | event | |
 |-------|-|
-| `wins.changed {active, shell, menus, screens, all}` | `active`: the window with the keys, one of Smooth's own included; -1: GNOME itself has them. `shell`: who draws the desktop. `menus`: programs that show a menu. `all`: the windows, in the order of use, those put away last |
+| `wins.changed {active, shell, menus, drag, screens, all}` | `active`: the window with the keys, one of Smooth's own included; -1: GNOME itself has them. `shell`: who draws the desktop. `menus`: programs that show a menu. `drag`: the window somebody moves or sizes right now, or 0. `all`: the windows, in the order of use, those put away last |
 
 A window is `{id, title, app, pid, main, screen, at, task, here, desktop, min, max, full, sized, moves, up, down,
 attention, game, alive, x}`. `main`: the window it is a dialog of, or itself. `at`: `[screen, x, y, w, h]` for each screen
@@ -139,6 +151,14 @@ away. `x`: what X calls it, or 0.
 | `wins.homes [[id, screen, x, y, w, h], …]` | where windows shrink to when they are put away, and grow from again: their icons on the bar. Those that are not in the list lose theirs |
 | `wins.let_forward` | for five seconds a window that asks for attention comes to the front instead |
 | `wins.follow true` or `false` | |
+| `wins.genie true` or `false` | windows run into their home when they are put away or closed, and come back out of it, instead of what GNOME shows (`flight.js`) |
+| `wins.comes [x, y, w, h]` or `null` | the next new window, within twelve seconds, comes out of that box. Only with `wins.genie` |
+| `wins.peek {w, ms}` or `null` | shows that window whole, above all others and below what is Smooth's, where it is or would come back to. It fades in and out in that time and takes no clicks |
+
+**For our task manager** the program tells on what it knows. Beside the socket by which copies of it find each other,
+`$XDG_RUNTIME_DIR/smooth/<first 16 letters of the sha256 of the data folder>.sock`, there is one that ends in
+`.windows.sock`. Whoever connects says nothing and gets `[[pid, "title"], …]`, the windows on the bar, the one used last
+first; then the line closes. Without windows it is `[]`.
 
 ## What is copied (`clipboard.js`, `clipboard.rs`)
 
@@ -193,6 +213,19 @@ over the cable (DDC/CI).
 | `light.list` | `[{id, level, cables}]`: `level` from 0 to 1, or `null` where GNOME cannot do it; `cables`: the connectors, such as `DP-1` |
 | `light.set {id, level}` | without the bubble GNOME shows; `false` where it cannot |
 
+The event `light.changed` says that something else has changed one, the keys for brightness for example.
+
+## The desktop itself (`desktop.js`, `util.rs`)
+
+| method | |
+|--------|-|
+| `desk.monitors`, `desk.cursor`, `desk.pressed key`, `desk.idle` | the screens; where the pointer is; whether a button or modifier is down; how long nobody did anything, in milliseconds |
+| `desk.open address`, `desk.spawn [program, …]`, `desk.token` | starts something that may come to the front |
+| `desk.sound name`, `desk.screenshot` | a sound of the theme; what the Print key does |
+| `desk.menu [[name, text], …]` | entries at the top of the menu GNOME shows on the empty desktop. The one somebody picks comes as the event `desk.chosen name` |
+
+The event `desk.monitors` says that the screens are others now.
+
 ## Dragging to and from other programs, and picking a colour (`drag.js`, `drop.rs`, `take.rs`, `pick.rs`)
 
 Only a Wayland client can take part in a drag, and an actor of GNOME Shell is none. So the program has transparent
@@ -230,7 +263,13 @@ extension, at the rate of the screen, and the program sleeps.
 | `["take", kid]`, `["free", id]` | out of its parent; gone for good |
 | `["start", id, property, recipe]` | from now on it moves, from where it is and as fast as it goes. `Offset.X` is one side only |
 | `["stop", id, property]` | it stays where it is |
-| `["pictures", win, radius, [[window, x, y, w, h]…]]` | live pictures of other windows in that window of ours: these and no others |
+| `["pictures", win, radius, [[window, x, y, w, h]…], how?]` | live pictures of other windows in that window of ours: these and no others |
+
+`how` the new pictures come and those before them go, all times in seconds: `{"wait", "time", "out", "zoom", "size", "to",
+"steps"}`. They fade in over `time` after `wait`, the old ones out over `out`; without `out` those are gone at once.
+`zoom`: `[x, y, from, seconds]`, they grow from that part of their size out of that point, and with `size` the old ones
+shrink back to it. `to` is where the glass under them goes, and `steps`, `[[seconds, dx, dy, vx, vy]…]`, how far from there
+it is on its way: all pictures travel along with it.
 
 A recipe is one of
 

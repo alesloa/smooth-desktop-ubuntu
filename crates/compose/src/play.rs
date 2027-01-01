@@ -58,9 +58,9 @@ impl Carrier {
     }
 }
 
-/// Leave the ground and land again, `up` pixels high, squashed a little on both occasions.
+/// Leave the ground and land again, squashed a little on both occasions. `(x, y)` is how far it gets, one of them 0.
 /// The centre point of the visual is where it stands.
-pub fn hop(v: &Visual, up: f32, time: Duration) -> Result<()> {
+pub fn hop(v: &Visual, (x, y): (f32, f32), time: Duration) -> Result<()> {
     if time.is_zero() {
         return Ok(());
     }
@@ -75,19 +75,22 @@ pub fn hop(v: &Visual, up: f32, time: Duration) -> Result<()> {
         a.SetDuration(span(time))?;
         v.StartAnimation(name, &a)
     };
-    move_through(h!("Offset.Y"), &[(0.08, 0.0, &fall), (0.36, -up, &rise), (0.64, 0.0, &fall), (0.80, -up * 0.16, &rise), (1.0, 0.0, &fall)])?;
-    move_through(h!("Scale.X"), &[(0.08, 1.08, &fall), (0.24, 0.95, &rise), (0.60, 0.98, &fall), (0.70, 1.10, &rise), (1.0, 1.0, &rise)])?;
-    move_through(h!("Scale.Y"), &[(0.08, 0.88, &fall), (0.24, 1.07, &rise), (0.60, 1.02, &fall), (0.70, 0.88, &rise), (1.0, 1.0, &rise)])
+    // Away from the edge it stands on: up, or to the side.
+    let ((way, far), (flat, tall)) = if x == 0.0 { ((h!("Offset.Y"), y), (h!("Scale.X"), h!("Scale.Y"))) } else { ((h!("Offset.X"), x), (h!("Scale.Y"), h!("Scale.X"))) };
+    move_through(way, &[(0.08, 0.0, &fall), (0.36, far, &rise), (0.64, 0.0, &fall), (0.80, far * 0.16, &rise), (1.0, 0.0, &fall)])?;
+    move_through(flat, &[(0.08, 1.08, &fall), (0.24, 0.95, &rise), (0.60, 0.98, &fall), (0.70, 1.10, &rise), (1.0, 1.0, &rise)])?;
+    move_through(tall, &[(0.08, 0.88, &fall), (0.24, 1.07, &rise), (0.60, 1.02, &fall), (0.70, 0.88, &rise), (1.0, 1.0, &rise)])
 }
-/// Sink by about `down` pixels and come back up: what it stands for went away.
-pub fn dip(v: &Visual, down: f32, on: Option<Spring>) -> Result<()> {
+/// Sink by about that much and come back up: what it stands for went away.
+pub fn dip(v: &Visual, (x, y): (f32, f32), on: Option<Spring>) -> Result<()> {
     let Some(s) = on else { return Ok(()) };
     let a = v.Compositor()?.CreateSpringScalarAnimation()?;
     a.SetDampingRatio(s.zeta)?;
     a.SetPeriod(span(s.period()))?;
     a.SetFinalValue(0.0)?;
+    let (way, down) = if x == 0.0 { (h!("Offset.Y"), y) } else { (h!("Offset.X"), x) };
     a.SetInitialVelocity(down * s.omega * 1.7)?;
-    v.StartAnimation(h!("Offset.Y"), &a)?;
+    v.StartAnimation(way, &a)?;
     scale(v, None, 1.0, on, Duration::ZERO)
 }
 
@@ -193,7 +196,8 @@ pub fn fly(gfx: &Rc<Gfx>, b: &Bitmap, k: f32, from: Rect, to: Rect, radius: f32,
 }
 
 /// Light that spreads from the point of a click inside a rounded place. Stays for `time`.
-pub fn bloom(gfx: &Gfx, r: Rect, radius: f32, at: (f32, f32), col: Color, time: Duration) -> Result<ContainerVisual> {
+/// `by`: how far the place draws in under the finger, and on which spring.
+pub fn bloom(gfx: &Gfx, r: Rect, radius: f32, by: (f32, Option<Spring>), at: (f32, f32), col: Color, time: Duration) -> Result<ContainerVisual> {
     let c = &gfx.compositor;
     let spot = c.CreateContainerVisual()?;
     spot.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
@@ -203,6 +207,12 @@ pub fn bloom(gfx: &Gfx, r: Rect, radius: f32, at: (f32, f32), col: Color, time: 
     let q = radius.min(r.w / 2.0).min(r.h / 2.0);
     geo.SetCornerRadius(Vector2 { X: q, Y: q })?;
     spot.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
+    // It gives way together with the highlight, or it would stand out around it.
+    if let (true, Some(on)) = (by.0 > 0.0, by.1) {
+        for (n, v) in [(h!("Offset.X"), by.0), (h!("Offset.Y"), by.0), (h!("Size.X"), r.w - 2.0 * by.0), (h!("Size.Y"), r.h - 2.0 * by.0)] {
+            go(&geo, n, None, v, Some(on), Duration::ZERO)?;
+        }
+    }
     let (x, y) = (at.0 - r.x, at.1 - r.y);
     // As far as the furthest corner.
     let reach = x.max(r.w - x).hypot(y.max(r.h - y)) * 1.35;

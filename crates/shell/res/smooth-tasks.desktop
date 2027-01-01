@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name={name}
+Comment={comment}
+Exec={exec}
+Icon=io.github.alesloa.Smooth.Tasks
+Terminal=false
+StartupNotify=true
+Categories=GNOME;GTK;System;Monitor;

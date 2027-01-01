@@ -1,5 +1,5 @@
 //! Quick settings: what the status island grows into.
-use super::bar::{battery_glyph, net_glyph, percent, volume_glyph};
+use super::bar::{battery, net_glyph, percent, volume_glyph};
 use crate::search;
 use crate::state::*;
 use crate::ui::*;
@@ -13,7 +13,15 @@ const PAD: f32 = 16.0;
 const TRAY_COLS: usize = 8;
 
 fn tray(st: &State) -> Vec<usize> {
-    st.tray.iter().enumerate().filter(|(_, i)| i.available()).map(|(i, _)| i).collect()
+    st.tray.iter().enumerate().filter(|(_, i)| i.available() || st.cfg.bar.all_tray_icons && i.image.is_some()).map(|(i, _)| i).collect()
+}
+
+/// Those that are not on the bar already.
+pub(super) fn background(st: &State, ctx: Ctx) -> Vec<usize> {
+    let on_bar = super::bar::tray_on_bar(st, ctx);
+    let mut rest: Vec<usize> = tray(st).into_iter().filter(|i| !on_bar.contains(i)).collect();
+    st.sort_tray(&mut rest);
+    rest
 }
 
 fn tray_label(st: &State, i: usize) -> String {
@@ -31,10 +39,14 @@ pub(super) fn toggle_pin(key: String) -> Act {
 
 pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
     let tip = tray_label(ui.st, i);
+    let key = ui.st.tray_key(i);
     let s = ui.spot(q, &tip, 11.0, Act::Tray(i));
     s.alt = Act::TrayMenu(i);
-    s.tip = Some(tip);
-    ui.picture(&IconRef::File(format!("tray:{i}")), q.center(16.0, 16.0));
+    s.tip = Some(tip.clone());
+    s.drag = Some(key.clone());
+    let draw = ui.st.icon(&format!("tray:{i}")).map_or(Drawn::Letter(tip), |b| Drawn::Icon(b, 1.0));
+    // Not a part of the page, so that it can be dragged and the others can make room.
+    ui.out.sprites.push(Sprite { key: format!("tray@{key}"), r: q.center(16.0, 16.0), draw, magnify: false });
 }
 fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
     st.screens.iter().find(|s| s.monitor == ctx.monitor)
@@ -54,9 +66,9 @@ fn brightness_never_controls_a_different_screen() {
 pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
     let h = match q {
         Quick::Main => {
-            let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
-            let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
-            PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
+            let sliders = if brightness(st, ctx).is_some() { 96.0 } else { 120.0 };
+            let n = background(st, ctx).len().div_ceil(TRAY_COLS) as f32;
+            PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders + 2.0 * 66.0 + 8.0 + 12.0 + if !tray(st).is_empty() { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
         }
         Quick::Wifi | Quick::Bluetooth => 440.0,
         Quick::Tray => (PAD * 2.0 + 48.0 + tray(st).len().max(1) as f32 * 46.0).min(500.0),
@@ -118,7 +130,7 @@ fn wide(ui: &mut Ui, r: Rect, glyph: char, title: &str, sub: &str, on: bool, act
     if let Some(m) = more {
         let b = a.cut_right(22.0);
         ui.p.icon(g::RIGHT, b, 11.0, c.dim);
-        ui.spot(rect(b.x - 6.0, r.y, r.right() - b.x + 6.0, r.h), &format!("{title}: {}", tr("more")), 17.0, m);
+        ui.spot(rect(b.x - 6.0, r.y + 6.0, r.right() - b.x, r.h - 12.0), &format!("{title}: {}", tr("more")), 11.0, m);
     }
     ui.text(title, rect(a.x, a.cy() - 18.0, a.w, 18.0), 13.0, 600, c.text);
     ui.text(sub, rect(a.x, a.cy() + 1.0, a.w, 16.0), 11.5, 400, c.dim);
@@ -191,8 +203,10 @@ fn main(ui: &mut Ui, mut a: Rect) {
     a.cut_top(12.0);
     if let Some(s) = brightness(st, ui.ctx) {
         ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
-        a.cut_top(10.0);
+    } else {
+        wide(ui, a.cut_top(62.0), g::SUN, tr("Brightness"), tr("Open display settings"), false, Act::Url("settings:display".into()), None);
     }
+    a.cut_top(10.0);
     let mut volume = a.cut_top(38.0);
     let button = volume.cut_right(38.0);
     volume.cut_right(6.0);
@@ -213,8 +227,9 @@ fn main(ui: &mut Ui, mut a: Rect) {
     } else {
         shortcuts(ui, tiles);
     }
-    let icons = tray(st);
-    if !icons.is_empty() {
+    // The heading stays when all are pinned: its button is how to unpin them.
+    if !tray(st).is_empty() {
+        let icons = background(st, ui.ctx);
         let mut heading = a.cut_top(28.0).inset(4.0, 0.0);
         let label = tr("Pin icons");
         let width = ui.p.measure(label, 13.0, 600) + 40.0;
@@ -222,17 +237,17 @@ fn main(ui: &mut Ui, mut a: Rect) {
         ui.text(tr("In the background"), heading, 12.5, 600, c.dim);
         for row in icons.chunks(TRAY_COLS) {
             for (i, r) in row.iter().zip(a.cut_top(42.0).columns(TRAY_COLS, 0.0)) {
-                tray_icon(ui, *i, r.center(38.0, 38.0));
+                tray_icon(ui, *i, r.center(32.0, 32.0));
             }
         }
         a.cut_top(8.0);
     }
     let mut foot = a.cut_top(36.0);
-    ui.icon_button(foot.cut_right(36.0), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
-    ui.icon_button(foot.cut_right(36.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
-    ui.icon_button(foot.cut_right(36.0), g::LOCK, tr("Lock"), Act::Session(Session::Lock));
+    ui.icon_button(foot.cut_right(36.0).center(32.0, 32.0), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
+    ui.icon_button(foot.cut_right(36.0).center(32.0, 32.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
+    ui.icon_button(foot.cut_right(36.0).center(32.0, 32.0), g::LOCK, tr("Lock"), Act::Session(Session::Lock));
     if let Some(b) = &st.battery {
-        ui.p.icon(battery_glyph(b), foot.cut_left(24.0), 18.0, c.text);
+        battery(ui, foot.cut_left(26.0), b);
         foot.cut_left(6.0);
         let left = b.minutes.map(|m| format!(" · {}", smooth_core::i18n::span(m as i64 * 60))).unwrap_or_default();
         ui.text(&(smooth_core::i18n::percent(b.percent) + &left), foot, 12.5, 400, c.dim);
@@ -408,14 +423,27 @@ pub fn body(ui: &mut Ui, q: Quick) {
         }
         Quick::Bluetooth => {
             for d in &st.net.devices {
-                let mut r = a.cut_top(48.0).inset(12.0, 2.0);
+                let row = a.cut_top(48.0).inset(0.0, 2.0);
+                // Sound devices can be connected from here; for the rest there are the settings of Ubuntu.
+                let act = if d.audio { Act::Link(d.name.clone(), !d.connected) } else { Act::Url("settings:bluetooth".into()) };
+                let spot = ui.spot(row, &d.name, 12.0, act);
+                spot.role = Role::Toggle(d.connected);
+                spot.alt = Act::Open(What::Menu(Menu::Bluetooth(d.name.clone())));
+                let mut r = row.inset(12.0, 0.0);
                 ui.p.icon(g::BLUETOOTH, r.cut_left(20.0), 15.0, if d.connected { c.accent } else { c.dim });
                 r.cut_left(12.0);
                 if let Some(b) = d.battery {
                     ui.right(&smooth_core::i18n::percent(b), r.cut_right(44.0), 12.5, 600, c.dim);
                 }
                 ui.text(&d.name, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 600, c.text);
-                ui.text(if d.connected { tr("Connected") } else { tr("Paired") }, rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
+                let (state, color) = if st.net.linking.as_deref() == Some(&d.name) {
+                    (if d.connected { tr("Disconnecting…") } else { tr("Connecting…") }, c.dim)
+                } else if !d.connected && st.net.unlinked.as_deref() == Some(&d.name) {
+                    (tr("Could not connect"), c.warn)
+                } else {
+                    (if d.connected { tr("Connected") } else { tr("Paired") }, c.dim)
+                };
+                ui.text(state, rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, color);
             }
         }
         Quick::Sound => {
@@ -425,7 +453,13 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 choice(ui, r, &d.name, d.id == st.sound.device, Act::Output(d.id.clone()));
             }
             a.cut_top(12.0);
-            ui.text(tr("Apps"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+            let mut top = a.cut_top(28.0);
+            // The one of Ubuntu: which app plays on which output is chosen there.
+            let mixer = tr("Open volume mixer");
+            // It ends where the rows above end, also while it is lit.
+            let w = ui.p.measure(mixer, 13.0, 600) + 21.0;
+            ui.button(top.cut_right(w), None, mixer, Kind::Quiet, Act::Url("settings:sound".into()));
+            ui.text(tr("Apps"), top.inset(4.0, 0.0), 12.5, 600, c.dim);
             a.cut_top(4.0);
             sessions(ui, a);
         }
@@ -483,7 +517,7 @@ mod tests {
         st.mixer = true;
         assert_eq!(size(&st, ctx, Quick::Main), closed);
         assert_eq!(session_height(&st), 56.0);
-        st.sound.sessions = vec![smooth_platform::audio::Session { exe: String::new(), volume: 0.5, muted: false, playing: true }; 10];
+        st.sound.sessions = vec![smooth_platform::audio::Session { volume: 0.5, playing: true, ..Default::default() }; 10];
         assert_eq!(size(&st, ctx, Quick::Main), closed);
         assert_eq!(session_height(&st), 560.0);
     }

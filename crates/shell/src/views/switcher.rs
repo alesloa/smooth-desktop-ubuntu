@@ -66,15 +66,23 @@ pub fn draw(ui: &mut Ui) {
         let s = ui.spot(r, &win.title, 16.0, Act::Window(*hwnd));
         s.role = Role::Radio(on);
         s.glow = None;
-        let mut t = rect(r.x + 10.0, r.y + 5.0, r.w - 14.0, 22.0);
+        let mut t = rect(r.x + 10.0, (r.y + 5.0).round(), r.w - 14.0, 22.0);
         ui.picture(&IconRef::App(id.clone()), t.cut_left(18.0).center(17.0, 17.0));
         t.cut_left(7.0);
+        // On a small tile the name needs the room; Delete closes there too.
+        if r.w >= 120.0 {
+            // As tall as the number beside it, and on the same line: digits stand a little below the middle.
+            // On whole pixels, so that the highlight has the cross in its middle.
+            let x = t.cut_right(22.0);
+            let x = rect(x.x.round(), x.y + 1.0, 22.0, 22.0);
+            ui.p.cross(x.cx(), x.cy(), 3.6, 1.1, c.dim);
+            ui.spot(x, &format!("{} {}", tr("Close"), win.title), 11.0, Act::CloseWindow(*hwnd));
+        }
         if i < 9 {
-            ui.center(&(i + 1).to_string(), t.cut_right(18.0), 11.0, 600, c.faint);
+            ui.center(&(i + 1).to_string(), t.cut_right(14.0), 11.0, 600, c.faint);
         }
         ui.text(&win.title, t, 12.0, if on { 600 } else { 400 }, if on { c.text } else { c.dim });
         let shot = rect(r.x + 7.0, r.y + 30.0, r.w - 14.0, r.h - 37.0);
-        ui.p.fill(shot, 11.0, c.card);
         if win.minimized {
             // The window manager keeps the last picture of it, which covers this. One that was never open has none.
             ui.picture(&IconRef::App(id), shot.center(48.0, 48.0));
@@ -107,6 +115,12 @@ mod tests {
         })
         .unwrap();
         assert_eq!(shown, [1, 2]);
+    }
+
+    #[test]
+    fn every_window_can_be_closed() {
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        assert!((1..=20).all(|n| grid(n, ctx).1 - 8.0 >= 120.0));
     }
 
     #[test]

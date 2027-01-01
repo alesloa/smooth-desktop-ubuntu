@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name={name}
+Comment={comment}
+Exec={exec} %U
+Icon=io.github.alesloa.Smooth.Files
+Terminal=false
+StartupNotify=true
+MimeType=inode/directory;
+Categories=GNOME;GTK;Utility;Core;FileManager;
+Actions=new-window;
+
+[Desktop Action new-window]
+Name={new}
+Exec={exec} --new-window

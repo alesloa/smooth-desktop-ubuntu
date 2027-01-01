@@ -2,8 +2,8 @@
 # A GNOME desktop of its own, without a screen, with the extension from this tree in it. It has its own
 # settings, bus and home folder, so nothing that happens there reaches the desktop somebody is working on.
 #
-#   dev/headless.sh start <name> [WxH] [scale] [WxH]   start it (1920x1080, 1) and wait until it is ready;
-#                                                with a second size it has a second screen
+#   dev/headless.sh start <name> [WxH] [scale] [WxH] [scale]   start it (1920x1080, 1) and wait until it is ready;
+#                                                with a second size it has a second screen, on the right
 #   dev/headless.sh run <name> <command…>        run something inside and wait for it
 #   dev/headless.sh spawn <name> <log> <command…>  start something inside that stays; prints its number
 #   dev/headless.sh eval <name> '<javascript>'   run code in GNOME Shell and print what it returns
@@ -69,7 +69,9 @@ start)
     # 126 is what the real one says when its question is closed.
     printf '#!/bin/sh\necho "$@" >>"%s/pkexec.log"\nexit 126\n' "$S" >"$S/bin/pkexec"
     chmod +x "$S/bin/pkexec"
-    ln -sfn "$ROOT/extension" "$S/home/.local/share/gnome-shell/extensions/$UUID"
+    # Where the program has been installed, its own one stays.
+    own="$S/home/.local/share/gnome-shell/extensions/$UUID"
+    [ -d "$own" ] && [ ! -L "$own" ] || ln -sfn "$ROOT/extension" "$own"
     cd "$S/home"
     stay "$S/bus.log" dbus-daemon --session --address="unix:path=$S/run/bus" --nofork --nopidfile
     echo $! >"$S/bus.pid"
@@ -85,9 +87,11 @@ start)
     for _ in $(seq 100); do grep -q 'smooth: ready' "$S/shell.log" && break; sleep 0.2; done
     grep -q 'smooth: ready' "$S/shell.log" || { echo "the extension did not come up"; tail -30 "$S/shell.log"; exit 1; }
     "$ROOT/dev/headless.sh" eval "$name" 'Main.overview.hide()' >/dev/null
-    if [ "$scale" != 1 ]; then
+    if [ "$scale" != 1 ] || [ "${6:-1}" != 1 ]; then
+        screens=(--logical-monitor --primary --monitor Meta-0 --scale "$scale")
+        [ -n "$second" ] && screens+=(--logical-monitor --monitor Meta-1 --scale "${6:-1}" --right-of Meta-0)
         # With the Python of the system: another one that comes first in the path has no GLib.
-        inside timeout 10 /usr/bin/python3 "$(command -v gdctl)" set --logical-monitor --primary --monitor Meta-0 --scale "$scale" || echo "cannot set the scale to $scale"
+        inside timeout 10 /usr/bin/python3 "$(command -v gdctl)" set "${screens[@]}" || echo "cannot set the scale to $scale"
     fi
     echo "$name is ready: $S"
     ;;

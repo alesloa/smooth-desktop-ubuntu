@@ -4,16 +4,19 @@
 //! a window gets the answer from memory; only what is done to a window goes over the line.
 use crate::bridge;
 use crate::image::{self, Pixels};
-use crate::util::{file_stem, number, process_path, RECT};
+use crate::util::{file_stem, number, process_path, thread, RECT};
 use crate::Post;
 use gio::prelude::*;
 use serde_json::{json, Value};
 use smooth_core::layout::land;
 use smooth_core::tasks::Home;
 use smooth_core::{rect, Rect};
+use std::io::Write;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Once, RwLock};
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Win {
@@ -25,6 +28,13 @@ pub struct Win {
     pub pid: u32,
     pub minimized: bool,
     pub monitor: isize,
+}
+
+impl Win {
+    /// How much wider than tall it is; `None` while it has no place on a screen.
+    pub fn aspect(&self) -> Option<f32> {
+        desk().get(self.hwnd).and_then(Seen::aspect)
+    }
 }
 
 /// GNOME itself has the keyboard: its overview, one of its menus, a question of its own.
@@ -73,6 +83,8 @@ struct Desk {
     active: isize,
     /// Who draws the desktop. The first is GNOME Shell.
     shell: Vec<u32>,
+    /// The window somebody drags or sizes right now.
+    drag: isize,
     /// Programs that show a menu.
     menus: Vec<u32>,
     screens: Vec<Screen>,
@@ -127,6 +139,7 @@ fn read(v: &Value) -> Desk {
     Desk {
         active: id(&v["active"]),
         shell: numbers(&v["shell"]),
+        drag: id(&v["drag"]),
         menus: numbers(&v["menus"]),
         screens: list(&v["screens"]).iter().map(screen).collect(),
         wins: list(&v["all"]).iter().map(seen).collect(),
@@ -156,7 +169,7 @@ static DESK: RwLock<Option<Arc<Desk>>> = RwLock::new(None);
 /// The list as it is now. The first time it has to be asked for, so not from a `bridge::on`.
 fn desk() -> Arc<Desk> {
     listen();
-    let on = FOLLOW.load(SeqCst);
+    let on = FOLLOW.load(SeqCst) || DRAGS.load(SeqCst);
     if bridge::connected() && FOLLOWED.swap(on, SeqCst) != on {
         bridge::tell("wins.follow", json!(on));
     }
@@ -173,7 +186,7 @@ fn listen() {
         bridge::on("wins.changed", |_, p| {
             let new = Arc::new(read(p));
             let old = DESK.write().unwrap().replace(new.clone()).unwrap_or_default();
-            news(&old, &new, FOLLOW.load(SeqCst)).into_iter().for_each(tell);
+            news(&old, &new, FOLLOW.load(SeqCst), DRAGS.load(SeqCst)).into_iter().for_each(tell);
         });
         bridge::on("bar.bubble", |_, _| tell(News::Changed(Change::Bubble(0))));
         // Without the extension there are no windows to speak of, but the desktop must still not be ended.
@@ -195,6 +208,24 @@ impl Lister {
         let win = |w: &Seen| Win { hwnd: w.id, title: w.title.clone(), aumid: w.app.clone(), exe: process_path(w.pid).unwrap_or_default(), pid: w.pid, minimized: w.minimized, monitor: w.screen };
         desk().tasks().map(win).collect()
     }
+}
+
+/// Tell whoever connects here which windows a taskbar shows, the one used last first, as `[[pid, "title"], ...]`. GNOME
+/// says that only to its extensions, and our task manager wants to know.
+pub fn serve(at: &Path) -> std::io::Result<()> {
+    tell_windows(at, || DESK.read().unwrap().clone().unwrap_or_default())
+}
+fn tell_windows(at: &Path, known: impl Fn() -> Arc<Desk> + Send + 'static) -> std::io::Result<()> {
+    let l = UnixListener::bind(at)?;
+    thread("windows", move || {
+        for mut s in l.incoming().flatten() {
+            let list: Vec<Value> = known().tasks().map(|w| json!([w.pid, w.title])).collect();
+            // Who does not read must not keep the next one waiting.
+            let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+            let _ = s.write_all(Value::from(list).to_string().as_bytes());
+        }
+    });
+    Ok(())
 }
 
 pub fn title(h: isize) -> String {
@@ -273,6 +304,27 @@ pub fn pid(h: isize) -> u32 {
 pub fn exists(h: isize) -> bool {
     desk().get(h).is_some()
 }
+pub fn minimized(h: isize) -> bool {
+    desk().get(h).is_some_and(|w| w.minimized)
+}
+/// Open, but on another workspace.
+pub fn elsewhere(h: isize) -> bool {
+    desk().get(h).is_some_and(|w| w.task && !w.here)
+}
+/// Does this window belong to a tool for screenshots? Start and the settings stay open under one.
+pub fn is_screenshot_tool(h: isize) -> bool {
+    desk().get(h).is_some_and(|w| takes_screenshots(&w.app) || takes_screenshots(&process_path(w.pid).unwrap_or_default()))
+}
+/// By the id of an app or the path of a program.
+fn takes_screenshots(name: &str) -> bool {
+    const TOOLS: [&str; 9] = ["flameshot", "ksnip", "spectacle", "shutter", "gradia", "satty", "swappy", "gnome-screenshot", "xfce4-screenshooter"];
+    let name = name.strip_suffix(".desktop").unwrap_or(name).to_lowercase();
+    name.rsplit(['/', '.', '_']).next().is_some_and(|n| TOOLS.contains(&n))
+}
+/// Keys for a screenshot were pressed a moment ago, or a tool for that is in front.
+pub fn screenshot_in_progress() -> bool {
+    crate::keys::snip_coming() || is_screenshot_tool(foreground())
+}
 /// Bring it to the front, or its open dialog, if there is one. One that was put away comes back.
 pub fn activate(h: isize) {
     bridge::tell("wins.activate", json!(h));
@@ -337,6 +389,96 @@ pub fn homes(list: &[Home]) {
     let list: Vec<Value> = list.iter().map(|h| json!([h.window, h.screen, h.at[0], h.at[1], h.at[2], h.at[3]])).collect();
     bridge::tell("wins.homes", json!(list));
 }
+/// Let windows that are put away run into their home like out of a bottle, and come back the same way.
+pub fn genie(on: bool) {
+    bridge::tell("wins.genie", json!(on));
+}
+/// The next window that opens within some seconds grows out of this box of the desktop: left, top, width and height.
+pub fn comes_from(place: Option<[i32; 4]>) {
+    bridge::tell("wins.comes", json!(place));
+}
+/// Show a window whole, where it is or would come back to, above all the others. It comes and goes in that time.
+pub fn peek(h: Option<isize>, time: std::time::Duration) {
+    bridge::tell("wins.peek", h.map_or(Value::Null, |h| json!({ "w": h, "ms": time.as_millis() as u64 })));
+}
+
+/// The half (or quarter) of the screen a window fills: left or right, and all of its height, the upper or the lower part.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Place {
+    right: bool,
+    /// True: the lower one.
+    part: Option<bool>,
+}
+fn place_rect(w: RECT, p: Place) -> RECT {
+    let (x, y) = ((w.left + w.right) / 2, (w.top + w.bottom) / 2);
+    let (left, right) = if p.right { (x, w.right) } else { (w.left, x) };
+    let (top, bottom) = match p.part {
+        None => (w.top, w.bottom),
+        Some(false) => (w.top, y),
+        Some(true) => (y, w.bottom),
+    };
+    RECT { left, top, right, bottom }
+}
+fn place_of(w: RECT, r: RECT) -> Option<Place> {
+    let near = |a: RECT| [(a.left, r.left), (a.top, r.top), (a.right, r.right), (a.bottom, r.bottom)].iter().all(|(a, b)| (a - b).abs() <= 8);
+    [false, true].into_iter().flat_map(|right| [None, Some(false), Some(true)].map(|part| Place { right, part })).find(|p| near(place_rect(w, *p)))
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Move {
+    To(Place),
+    Back,
+    /// As without halves: larger, smaller, away.
+    Size(bool),
+}
+/// `dir`: -1 left, 1 right, 0 with `up` or down.
+fn arrow(now: Option<Place>, dir: i32, up: bool) -> Move {
+    match (now, dir) {
+        (Some(p), 0) => match (p.part, up) {
+            (None, _) => Move::To(Place { part: Some(!up), ..p }),
+            (Some(true), true) | (Some(false), false) => Move::To(Place { part: None, ..p }),
+            (Some(_), _) => Move::Size(up),
+        },
+        (Some(p), d) if p.right == (d < 0) && p.part.is_none() => Move::Back,
+        (Some(p), d) => Move::To(Place { right: d > 0, ..p }),
+        (None, 0) => Move::Size(up),
+        (None, d) => Move::To(Place { right: d > 0, part: None }),
+    }
+}
+/// Super and an arrow: halves and quarters of the screen, and back again.
+pub fn snap(h: isize, dir: i32, up: bool) {
+    /// Where windows were before they were put into a half; `None` for one that was maximised.
+    static BEFORE: Mutex<Vec<(isize, Option<RECT>)>> = Mutex::new(vec![]);
+    let d = desk();
+    let mut before = BEFORE.lock().unwrap();
+    before.retain(|b| d.get(b.0).is_some());
+    if let Some((method, what)) = d.snap(h, dir, up, &mut before) {
+        bridge::tell(method, what);
+    }
+}
+impl Desk {
+    /// What to tell the extension for that.
+    fn snap(&self, h: isize, dir: i32, up: bool, before: &mut Vec<(isize, Option<RECT>)>) -> Option<(&'static str, Value)> {
+        let w = self.get(h).filter(|w| w.resizable && w.moves && !w.full && !w.desktop)?;
+        let (s, r) = (self.screens.iter().find(|s| s.id == w.screen)?, w.at.first()?.1);
+        let now = if w.maximized { None } else { place_of(s.work, r) };
+        let put = |r: RECT| ("wins.move", json!({ "w": h, "screen": s.id, "box": [r.left, r.top, r.right - r.left, r.bottom - r.top] }));
+        match arrow(now, dir, up) {
+            Move::Size(up) => step(w, up).map(|m| (m, json!(h))),
+            Move::Back => match before.iter().position(|b| b.0 == h) {
+                Some(i) => Some(before.remove(i).1.map_or(("wins.maximize", json!(h)), put)),
+                // Somebody else has put it there, or it was before this start.
+                None => Some(put(place_rect(s.work, Place { right: dir > 0, part: None }))),
+            },
+            Move::To(p) => {
+                if now.is_none() {
+                    before.retain(|b| b.0 != h);
+                    before.push((h, (!w.maximized).then_some(r)));
+                }
+                Some(put(place_rect(s.work, p)))
+            }
+        }
+    }
+}
 /// Win+Up and Win+Down, for a window that has the buttons for it.
 pub fn resize(h: isize, up: bool) {
     if let Some(what) = desk().get(h).and_then(|w| step(w, up)) {
@@ -386,7 +528,8 @@ fn covers(w: &Seen, screen: RECT) -> bool {
 }
 /// The monitor a window covers completely, taskbar area included.
 pub fn fullscreen(h: isize) -> Option<isize> {
-    desk().fullscreen(h)
+    // A tool for screenshots covers everything, and is soon gone.
+    desk().fullscreen(h).filter(|_| !is_screenshot_tool(h))
 }
 impl Desk {
     fn fullscreen(&self, h: isize) -> Option<isize> {
@@ -396,10 +539,27 @@ impl Desk {
     }
 }
 /// Does what is visible of a window reach into this part of a monitor (`left, top, right, bottom`)?
-pub fn reaches(h: isize, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> bool {
-    let d = desk();
-    let place = d.get(h).and_then(|w| w.at.iter().find(|p| p.0 == monitor));
-    place.is_some_and(|(_, q)| q.left < r && q.right > l && q.top < b && q.bottom > t)
+pub fn reaches(h: isize, monitor: isize, part: (i32, i32, i32, i32)) -> bool {
+    reach(h, monitor, part).is_some()
+}
+/// The place of what is visible of a window, if it reaches into this part of a monitor.
+pub fn reach(h: isize, monitor: isize, part: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    desk().get(h)?.reach(monitor, part)
+}
+impl Seen {
+    fn aspect(&self) -> Option<f32> {
+        let r = self.at.iter().find(|p| p.0 == self.screen).or(self.at.first())?.1;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        (w > 0 && h > 0).then(|| w as f32 / h as f32)
+    }
+    fn reach(&self, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+        let q = self.at.iter().find(|p| p.0 == monitor)?.1;
+        (q.left < r && q.right > l && q.top < b && q.bottom > t).then_some((q.left, q.top, q.right, q.bottom))
+    }
+}
+/// How large a window is, in pixels.
+pub fn size(h: isize) -> Option<(i32, i32)> {
+    desk().get(h)?.at.first().map(|(_, r)| (r.right - r.left, r.bottom - r.top))
 }
 /// Whether `h` is GNOME's own: the overview, a menu, the search.
 pub fn shell_overlay(h: isize) -> bool {
@@ -444,7 +604,7 @@ pub enum Change {
     List,
     /// Another window took the foreground.
     Foreground,
-    /// The window in front moved or changed size; only with `FOLLOW`.
+    /// The window in front moved or changed size, or the one that is dragged; only with `FOLLOW` or `DRAGS`.
     Moved,
     /// GNOME shows the volume, or something like it.
     Bubble(isize),
@@ -466,7 +626,9 @@ pub const FLASH: u32 = 0x8006;
 
 /// Report `Change::Moved` as well.
 pub static FOLLOW: AtomicBool = AtomicBool::new(false);
-/// What the extension knows of `FOLLOW`.
+/// The same, but only while somebody drags a window.
+pub static DRAGS: AtomicBool = AtomicBool::new(false);
+/// Whether the extension was told to follow.
 static FOLLOWED: AtomicBool = AtomicBool::new(false);
 static WATCHER: Mutex<Option<Post<Change>>> = Mutex::new(None);
 static HOOKED: Mutex<Option<Post<Hook>>> = Mutex::new(None);
@@ -501,7 +663,7 @@ fn tell(n: News) {
     }
 }
 /// What has happened between two lists.
-fn news(old: &Desk, new: &Desk, follow: bool) -> Vec<News> {
+fn news(old: &Desk, new: &Desk, follow: bool, drags: bool) -> Vec<News> {
     let hook = |code, window| News::Hook(Hook { code, window });
     let (mut out, mut list, mut moved) = (vec![], false, false);
     let (was, is): (Vec<&Seen>, Vec<&Seen>) = (old.tasks().collect(), new.tasks().collect());
@@ -513,7 +675,7 @@ fn news(old: &Desk, new: &Desk, follow: bool) -> Vec<News> {
                 }
                 list |= (o.minimized, o.screen) != (w.minimized, w.screen);
                 if o.at != w.at {
-                    if follow && w.id == new.active {
+                    if follow && w.id == new.active || drags && w.id == new.drag {
                         moved = true
                     } else {
                         list = true
@@ -532,6 +694,8 @@ fn news(old: &Desk, new: &Desk, follow: bool) -> Vec<News> {
             list = true
         }
     }
+    // Whoever followed it has to look once more where it is now.
+    list |= drags && old.drag != 0 && new.drag != old.drag;
     if new.active != old.active {
         out.push(hook(ACTIVATED, new.active));
         out.push(News::Changed(Change::Foreground));
@@ -589,12 +753,47 @@ mod tests {
     fn with(wins: Vec<Seen>) -> Desk {
         let second = RECT { left: 2560, top: 0, right: 6400, bottom: 2160 };
         let screens = vec![Screen { id: 1, scale: 1.0, all: SCREEN, work: RECT { top: 40, ..SCREEN } }, Screen { id: 2, scale: 2.0, all: second, work: RECT { top: 80, ..second } }];
-        Desk { active: 0, shell: vec![5], menus: vec![], screens, wins }
+        Desk { shell: vec![5], screens, wins, ..Default::default() }
     }
     fn hook(code: u32, window: isize) -> News {
         News::Hook(Hook { code, window })
     }
 
+    #[test]
+    fn tells_who_asks_which_windows_there_are() {
+        use std::{io::Read, os::unix::net::UnixStream, time::Instant};
+        let at = std::env::temp_dir().join(format!("smooth-windows-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&at);
+        let known = Arc::new(Mutex::new(Arc::new(Desk::default())));
+        let now = known.clone();
+        tell_windows(&at, move || now.lock().unwrap().clone()).unwrap();
+        let ask = || {
+            let mut text = String::new();
+            UnixStream::connect(&at).unwrap().read_to_string(&mut text).unwrap();
+            text
+        };
+        assert_eq!(ask(), "[]");
+        let named = |id, pid, title: &str| Seen { pid, title: title.into(), ..window(id) };
+        let hidden = Seen { task: false, ..named(3, 9, "a menu") };
+        *known.lock().unwrap() = Arc::new(with(vec![named(1, 7, "Żółw \"a\"\n"), hidden, named(2, 8, "b")]));
+        assert_eq!(serde_json::from_str::<Value>(&ask()).unwrap(), json!([[7, "Żółw \"a\"\n"], [8, "b"]]));
+        // More than fits on the line, and nobody who reads it.
+        *known.lock().unwrap() = Arc::new(with(vec![named(1, 7, &"x".repeat(4_000_000))]));
+        let (slow, since) = (UnixStream::connect(&at).unwrap(), Instant::now());
+        std::thread::sleep(Duration::from_millis(50));
+        *known.lock().unwrap() = Default::default();
+        assert_eq!(ask(), "[]");
+        assert!(since.elapsed() < Duration::from_secs(5));
+        drop(slow);
+        std::fs::remove_file(&at).unwrap();
+    }
+    #[test]
+    fn a_window_has_the_shape_of_its_own_screen() {
+        let at = |id, w, h| (id, RECT { left: 10, top: 10, right: 10 + w, bottom: 10 + h });
+        let of = |at: Vec<(isize, RECT)>| Seen { screen: 2, at, ..Default::default() }.aspect();
+        assert_eq!((of(vec![at(1, 100, 100), at(2, 300, 200)]), of(vec![at(1, 400, 100)])), (Some(1.5), Some(4.0)));
+        assert_eq!((of(vec![]), of(vec![at(2, 0, 50)])), (None, None));
+    }
     #[test]
     fn reads_what_the_extension_says() {
         let d = read(&json!({
@@ -676,11 +875,11 @@ mod tests {
     #[test]
     fn tells_what_has_changed() {
         let old = with(vec![window(1), window(2)]);
-        assert_eq!(news(&old, &old, true), []);
+        assert_eq!(news(&old, &old, true, true), []);
         let to = |f: &dyn Fn(&mut Desk)| {
             let mut d = old.clone();
             f(&mut d);
-            news(&old, &d, false)
+            news(&old, &d, false, false)
         };
         let (list, front) = (News::Changed(Change::List), News::Changed(Change::Foreground));
         assert_eq!(to(&|d| d.wins.push(window(3))), [hook(CREATED, 3)]);
@@ -702,11 +901,69 @@ mod tests {
         let step = |n: usize, follow| {
             let mut d = old.clone();
             d.wins[n].at[0].1.left += 5;
-            news(&old, &d, follow)
+            news(&old, &d, follow, false)
         };
         assert_eq!(step(0, true), [News::Changed(Change::Moved)]);
         assert_eq!(step(0, false), [News::Changed(Change::List)]);
         assert_eq!(step(1, true), [News::Changed(Change::List)]);
+    }
+    #[test]
+    fn follows_the_window_that_is_dragged_and_looks_once_more_at_the_end() {
+        let old = Desk { active: 1, drag: 2, ..with(vec![window(1), window(2)]) };
+        let mut new = old.clone();
+        new.wins[1].at[0].1.left += 5;
+        let list = [News::Changed(Change::List)];
+        assert_eq!(news(&old, &new, false, true), [News::Changed(Change::Moved)]);
+        assert_eq!(news(&old, &new, false, false), list);
+        assert_eq!(news(&old, &Desk { drag: 0, ..old.clone() }, false, true), list);
+        assert_eq!(news(&old, &Desk { drag: 0, ..old.clone() }, false, false), []);
+    }
+    #[test]
+    fn arrows_put_windows_into_halves_and_back() {
+        let w = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let (left, right) = (Place { right: false, part: None }, Place { right: true, part: None });
+        assert_eq!(arrow(None, -1, false), Move::To(left));
+        assert_eq!(arrow(Some(left), 1, false), Move::Back);
+        assert_eq!(arrow(Some(left), -1, false), Move::To(left));
+        assert_eq!(arrow(Some(right), 0, true), Move::To(Place { right: true, part: Some(false) }));
+        assert_eq!(arrow(Some(Place { right: true, part: Some(false) }), 0, false), Move::To(right));
+        assert_eq!(arrow(Some(Place { right: true, part: Some(false) }), 0, true), Move::Size(true));
+        assert_eq!(arrow(None, 0, false), Move::Size(false));
+        for p in [left, right, Place { right: true, part: Some(true) }] {
+            assert_eq!(place_of(w, place_rect(w, p)), Some(p));
+        }
+        assert_eq!((place_of(w, w), place_of(w, RECT { left: 100, ..w })), (None, None));
+    }
+    #[test]
+    fn a_half_remembers_where_the_window_was() {
+        let mut before = vec![];
+        let mut d = with(vec![window(1), Seen { maximized: true, ..window(2) }, Seen { resizable: false, ..window(3) }]);
+        let half = json!({ "w": 1, "screen": 1, "box": [0, 40, 1280, 1560] });
+        assert_eq!(d.snap(1, -1, false, &mut before), Some(("wins.move", half)));
+        d.wins[0].at[0].1 = RECT { left: 0, top: 40, right: 1280, bottom: 1600 };
+        assert_eq!(d.snap(1, 1, false, &mut before), Some(("wins.move", json!({ "w": 1, "screen": 1, "box": [100, 100, 800, 600] }))));
+        let other = json!({ "w": 1, "screen": 1, "box": [1280, 40, 1280, 1560] });
+        assert_eq!((d.snap(1, 1, false, &mut before), before.len()), (Some(("wins.move", other)), 0), "nobody knows where it was");
+        assert!(d.snap(2, 1, false, &mut before).is_some());
+        (d.wins[1].maximized, d.wins[1].at[0].1) = (false, RECT { left: 1280, top: 40, right: 2560, bottom: 1600 });
+        assert_eq!(d.snap(2, -1, false, &mut before), Some(("wins.maximize", json!(2))));
+        assert_eq!((d.snap(3, 1, false, &mut before), d.snap(9, 1, false, &mut before)), (None, None));
+        assert_eq!(d.snap(1, 0, true, &mut before).unwrap().1["box"], json!([0, 40, 1280, 780]));
+    }
+    #[test]
+    fn says_how_far_a_window_reaches() {
+        let w = window(1);
+        assert_eq!(w.reach(1, (0, 650, 2560, 1600)), Some((100, 100, 900, 700)));
+        assert_eq!((w.reach(1, (0, 700, 2560, 1600)), w.reach(2, (0, 0, 9999, 9999))), (None, None));
+    }
+    #[test]
+    fn knows_the_tools_for_screenshots() {
+        for name in ["org.flameshot.Flameshot.desktop", "/usr/bin/flameshot", "be.alexandervanhee.gradia.desktop", "ksnip_ksnip.desktop", "org.kde.spectacle.desktop"] {
+            assert!(takes_screenshots(name), "{name}");
+        }
+        for name in ["", "org.gnome.Nautilus.desktop", "/home/me/flameshot/editor", ".desktop"] {
+            assert!(!takes_screenshots(name), "{name}");
+        }
     }
     #[test]
     fn a_program_the_desktop_does_not_know_as_a_game_is_not_listed() {

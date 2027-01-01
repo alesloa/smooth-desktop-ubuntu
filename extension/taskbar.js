@@ -7,10 +7,11 @@ import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import {Dash} from 'resource:///org/gnome/shell/ui/dash.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {screenById, toStage} from './space.js';
+import {screenById} from './space.js';
 
 // What both Ubuntu's dock and Dash to Dock, which it is made from, call theirs.
 const DOCK = 'dashtodockContainer';
+const SIDES = ['bottom', 'top', 'left', 'right'];
 
 export function make(host) {
     const layout = Main.layoutManager;
@@ -103,30 +104,48 @@ export function make(host) {
             Promise.resolve().then(() => hidden && docks().includes(actor) && (putAway(actor), layout._queueUpdateRegions()));
     });
 
-    // Room for the bar of Smooth: an actor nobody sees, which GNOME keeps maximised windows off.
+    // Room for the bar of Smooth, and around windows that fill the rest: actors nobody sees, which GNOME keeps maximised
+    // windows off. One at each edge that is to stay free. Window of the bar → `{screen, edge, sides}`.
     const strips = new Map();
-    function strip({id, screen, top, height}) {
+    function strip({id, screen, edge, deep, gap}) {
         const s = screenById(screen);
-        if (trial || !s)
+        if (trial || !s || !SIDES.includes(edge))
             return;
-        let actor = strips.get(id);
-        if (!actor) {
-            actor = new Clutter.Actor({name: 'smooth-strip'});
-            strips.set(id, actor);
-            layout.addChrome(actor, {affectsStruts: true});
+        const held = strips.get(id) ?? {sides: new Map()};
+        strips.set(id, Object.assign(held, {screen, edge}));
+        const {x, y, w, h} = s.l;
+        for (const side of SIDES) {
+            const upright = side === 'left' || side === 'right';
+            // Rather a point too much than a bar that covers a line of a window. Something has to be left in the middle.
+            const most = Math.floor((upright ? w : h) / (side === edge ? 2 : 8));
+            const d = Math.min(Math.max(Math.ceil((side === edge ? deep : gap) / s.scale - 0.01) || 0, 0), most);
+            let actor = held.sides.get(side);
+            if (d === 0) {
+                held.sides.delete(side);
+                take(actor);
+                continue;
+            }
+            if (!actor) {
+                actor = new Clutter.Actor({name: 'smooth-strip'});
+                held.sides.set(side, actor);
+                layout.addChrome(actor, {affectsStruts: true});
+            }
+            actor.set_position(side === 'right' ? x + w - d : x, side === 'bottom' ? y + h - d : y);
+            actor.set_size(upright ? d : w, upright ? h : d);
         }
-        // Rather a point too much than a bar that covers a line of a window.
-        const h = Math.min(Math.max(Math.ceil(height / s.scale - 0.01) || 0, 0), Math.floor(s.l.h / 2));
-        actor.set_position(s.l.x, top ? s.l.y : s.l.y + s.l.h - h);
-        actor.set_size(s.l.w, h);
     }
-    function forget(id) {
-        const actor = strips.get(id);
-        if (!strips.delete(id))
+    function take(actor) {
+        if (!actor)
             return;
         layout.removeChrome(actor);
         actor.destroy();
     }
+    function forget(id) {
+        strips.get(id)?.sides.forEach(take);
+        strips.delete(id);
+    }
+    // At which edge of a screen the bar is.
+    host.edgeOf = screen => [...strips.values()].find(s => s.screen === screen)?.edge;
 
     // Windows put away for the desktop, the one in front last.
     let put = [];

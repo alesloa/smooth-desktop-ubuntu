@@ -26,6 +26,8 @@ pub struct Bluetooth {
     pub name: String,
     pub connected: bool,
     pub battery: Option<u8>,
+    /// Plays sound for us: it can be connected and let go from here.
+    pub audio: bool,
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Net {
@@ -43,6 +45,10 @@ pub struct Net {
     /// The network that could not be joined last time.
     pub failed: Option<String>,
     pub devices: Vec<Bluetooth>,
+    /// The device being connected or let go right now.
+    pub linking: Option<String>,
+    /// The device that did not do as asked last time.
+    pub unlinked: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub enum Cmd {
@@ -53,6 +59,12 @@ pub enum Cmd {
     Devices,
     WifiPower(bool),
     BluetoothPower(bool),
+    /// Connect the audio device of this name, or let it go.
+    Link(String, bool),
+    /// BlueZ has answered the request of this number: whether it did as asked.
+    Linked(u32, bool),
+    /// Play through the stereo side of this device.
+    Prefer(String),
     Connect(String, Option<String>),
     Disconnect,
 }
@@ -342,6 +354,10 @@ fn join(bus: &DBusConnection, name: &str, password: Option<&str>) -> Option<Join
     Some(Join { ssid: name.into(), active, until: Instant::now() + Duration::from_millis(16_500), typed: password.is_some(), forget })
 }
 
+/// What BlueZ knows.
+fn things(bus: &DBusConnection) -> Objects {
+    At { bus, name: BLUEZ, path: "/" }.objects().unwrap_or_default()
+}
 /// The adapter for Bluetooth, and whether it is on.
 fn radio(all: &Objects) -> Option<(&str, bool)> {
     let on = |a: &Props| prop::<bool>(a, "Powered").unwrap_or(false);
@@ -359,7 +375,7 @@ fn bluetooth_power(bus: &DBusConnection, on: bool) {
     if switch(Some(on)) && !on {
         return;
     }
-    let all = At { bus, name: BLUEZ, path: "/" }.objects().unwrap_or_default();
+    let all = things(bus);
     if let Some((path, _)) = radio(&all).filter(|r| r.1 != on) {
         // Right after the radio woke up this can come too early; BlueZ then switches it on by itself.
         let _ = At { bus, name: BLUEZ, path }.set(ADAPTER, "Powered", on);
@@ -373,7 +389,7 @@ fn paired(all: &Objects, levels: impl FnOnce() -> Vec<(String, u8)>) -> Vec<Blue
             let d = o.get(DEVICE1).filter(|d| prop(d, "Paired") == Some(true))?;
             let connected = prop(d, "Connected").unwrap_or(false);
             let battery = o.get(BATTERY).filter(|_| connected).and_then(|b| prop::<u8>(b, "Percentage"));
-            Some((Bluetooth { name: prop(d, "Alias")?, connected, battery }, prop(d, "Address").unwrap_or_default()))
+            Some((Bluetooth { name: prop(d, "Alias")?, connected, battery, audio: plays(d) }, prop(d, "Address").unwrap_or_default()))
         })
         .collect();
     let bare = |(d, _): &(Bluetooth, String)| d.connected && d.battery.is_none();
@@ -387,6 +403,46 @@ fn paired(all: &Objects, levels: impl FnOnce() -> Vec<(String, u8)>) -> Vec<Blue
     out.iter_mut().for_each(|d| d.battery = d.battery.map(|b| b.min(100)));
     out.sort_by_key(|d| (!d.connected, d.name.to_lowercase()));
     out
+}
+/// Whether sound can come out of it. A phone also has to do with sound, but that is one that sends it.
+fn plays(d: &Props) -> bool {
+    /// What a device can be: headset, music, hands-free, and the sound of Bluetooth LE.
+    const SOUND: [&str; 4] = ["00001108-", "0000110b-", "0000111e-", "0000184e-"];
+    prop::<Vec<String>>(d, "UUIDs").unwrap_or_default().iter().any(|u| SOUND.iter().any(|s| u.to_ascii_lowercase().starts_with(s)))
+}
+/// Where BlueZ keeps the paired device of this name, and its address. Of two with one name, the one that is connected.
+fn device<'a>(all: &'a Objects, name: &str) -> Option<(&'a str, String)> {
+    let fits = |d: &Props| prop(d, "Paired") == Some(true) && prop::<String>(d, "Alias").as_deref() == Some(name);
+    let mine = all.iter().filter_map(|(p, o)| Some((p.as_str(), o.get(DEVICE1).filter(|d| fits(d))?)));
+    let (path, d) = mine.min_by_key(|(p, d)| (prop(d, "Connected") != Some(true), *p))?;
+    Some((path, prop(d, "Address")?))
+}
+/// A device that is being connected or let go, which can take longer than anybody likes to wait.
+struct Link {
+    number: u32,
+    name: String,
+    address: String,
+    on: bool,
+    until: Instant,
+}
+/// Whether it did as asked; `None` while nobody can tell. An answer to a request before this one says nothing.
+fn linked(l: &Link, said: Option<(u32, bool)>, now: Instant) -> Option<bool> {
+    said.filter(|s| s.0 == l.number).map(|s| s.1).or((now >= l.until).then_some(false))
+}
+/// Asks BlueZ on a thread of its own, for the answer comes when it is done.
+fn link(all: &Objects, name: &str, on: bool, number: u32, tx: &Sender<Cmd>) -> Option<Link> {
+    let (path, address) = device(all, name)?;
+    let (path, tx) = (path.to_string(), tx.clone());
+    crate::util::thread("bluetooth", move || {
+        let method = if on { "Connect" } else { "Disconnect" };
+        let done = bus::get(BusType::System).is_some_and(|bus| At { bus: &bus, name: BLUEZ, path: &path }.act(DEVICE1, method, None).inspect_err(|e| eprintln!("{method}: {e}")).is_ok());
+        let _ = tx.send(Cmd::Linked(number, done));
+    });
+    Some(Link { number, name: name.into(), address, on, until: Instant::now() + Duration::from_secs(12) })
+}
+/// Plays through it. Its output can still be missing when it has only just been connected.
+fn prefer(address: String) {
+    crate::util::thread("headphones", move || crate::audio::prefer(&address, Duration::from_secs(5)));
 }
 /// Mice and keyboards tell the kernel how full they are, and UPower has it from there.
 fn levels(bus: &DBusConnection) -> Vec<(String, u8)> {
@@ -428,7 +484,7 @@ const WISHES: &[bus::Wish] = &[
 
 pub fn start(post: Post<Net>) -> Sender<Cmd> {
     let (tx, rx) = channel();
-    let send = tx.clone();
+    let (send, own) = (tx.clone(), tx.clone());
     crate::util::thread("network", move || {
         let Some(bus) = bus::get(BusType::System) else { return };
         // One look is enough for any number of changes.
@@ -445,12 +501,14 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
         let mut net = Net::default();
         let mut pending: Option<Scan> = None;
         let mut joining: Option<Join> = None;
+        let (mut linking, mut asked): (Option<Link>, u32) = (None, 0);
         // What the list of networks was made from, once somebody has asked for it.
         let mut listed = None;
         let mut last = None;
         let mut cmd = Cmd::Refresh;
         loop {
             let scan = matches!(cmd, Cmd::Scan);
+            let said = if let Cmd::Linked(n, done) = cmd { Some((n, done)) } else { None };
             match cmd {
                 // A switch has turned already when it was clicked. If this is refused it has to hear that nothing changed.
                 Cmd::WifiPower(on) => {
@@ -460,6 +518,19 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                 Cmd::BluetoothPower(on) => {
                     bluetooth_power(&bus, on);
                     last = None;
+                }
+                Cmd::Link(name, on) => {
+                    asked += 1;
+                    linking = link(&things(&bus), &name, on, asked, &own);
+                    net.linking = linking.as_ref().map(|l| l.name.clone());
+                    net.unlinked = linking.is_none().then_some(name);
+                    // Whoever asked shows it already.
+                    last = None;
+                }
+                Cmd::Prefer(name) => {
+                    if let Some((_, address)) = device(&things(&bus), &name) {
+                        prefer(address);
+                    }
                 }
                 Cmd::Connect(ssid, pw) => {
                     // The last one never came to an end, so nobody knows whether its password was right.
@@ -490,8 +561,16 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                 }
                 joining = None;
             }
+            if let Some((l, worked)) = linking.as_ref().and_then(|l| Some((l, linked(l, said, Instant::now())?))) {
+                if worked && l.on {
+                    prefer(l.address.clone());
+                }
+                net.linking = None;
+                net.unlinked = (!worked).then(|| l.name.clone());
+                linking = None;
+            }
             status(&mut net, &all);
-            let air = At { bus: &bus, name: BLUEZ, path: "/" }.objects().unwrap_or_default();
+            let air = things(&bus);
             net.bluetooth = radio(&air).map(|r| r.1).or_else(|| switch(None).then_some(false));
             net.devices = if net.bluetooth == Some(true) { paired(&air, || levels(&bus)) } else { vec![] };
 
@@ -519,7 +598,7 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                 last = Some(net.clone());
                 post(net.clone());
             }
-            let until = pending.map(|s| s.until).into_iter().chain(joining.as_ref().map(|j| j.until)).min();
+            let until = pending.map(|s| s.until).into_iter().chain(joining.as_ref().map(|j| j.until)).chain(linking.as_ref().map(|l| l.until)).min();
             let Some(c) = next(&rx, until) else { break };
             cmd = c;
         }
@@ -672,7 +751,39 @@ mod tests {
             ("/3".into(), thing("Away", "AA:03", true, false, Some(10))),
             ("/4".into(), thing("Stranger", "AA:04", false, false, None)),
         ]);
-        let b = |name: &str, connected, battery| Bluetooth { name: name.into(), connected, battery };
+        let b = |name: &str, connected, battery| Bluetooth { name: name.into(), connected, battery, audio: false };
         assert_eq!(paired(&all, || vec![("aa:01".into(), 55)]), [b("Buds", true, Some(80)), b("keys", true, Some(55)), b("Away", false, None)]);
+    }
+    #[test]
+    fn what_plays_can_be_connected() {
+        let of = |uuids: &[&str]| plays(&Props::from([("UUIDs".into(), uuids.to_variant())]));
+        assert!(of(&["00001800-0000-1000-8000-00805f9b34fb", "0000110B-0000-1000-8000-00805f9b34fb"]), "headphones");
+        assert!(!of(&["0000110a-0000-1000-8000-00805f9b34fb", "0000111f-0000-1000-8000-00805f9b34fb"]), "a phone");
+        assert!(!of(&["00001812-0000-1000-8000-00805f9b34fb"]) && !plays(&Props::new()), "a mouse, and one that says nothing");
+    }
+    #[test]
+    fn a_device_is_found_by_its_name() {
+        let thing = |name: &str, address: &str, paired: bool, on: bool| {
+            HashMap::from([(
+                DEVICE1.to_string(),
+                Props::from([("Alias".into(), name.to_variant()), ("Address".into(), address.to_variant()), ("Paired".into(), paired.to_variant()), ("Connected".into(), on.to_variant())]),
+            )])
+        };
+        let all = Objects::from([
+            ("/1".into(), thing("Buds", "AA:01", true, false)),
+            ("/2".into(), thing("Buds", "AA:02", true, true)),
+            ("/3".into(), thing("Stranger", "AA:03", false, false)),
+            ("/".into(), HashMap::new()),
+        ]);
+        assert_eq!(device(&all, "Buds"), Some(("/2", "AA:02".into())));
+        assert_eq!((device(&all, "Stranger"), device(&all, "buds")), (None, None));
+    }
+    #[test]
+    fn a_device_has_its_time_to_answer() {
+        let now = Instant::now();
+        let l = Link { number: 2, name: "Buds".into(), address: "AA:02".into(), on: true, until: now + Duration::from_secs(12) };
+        assert_eq!((linked(&l, None, now), linked(&l, Some((1, true)), now)), (None, None), "the one before is no answer");
+        assert_eq!((linked(&l, Some((2, true)), now), linked(&l, Some((2, false)), now)), (Some(true), Some(false)));
+        assert_eq!(linked(&l, None, now + Duration::from_secs(12)), Some(false));
     }
 }

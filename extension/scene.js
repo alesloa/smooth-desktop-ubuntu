@@ -87,7 +87,7 @@ export function make(host) {
     const looks = new Looks(glass, hang);
     const things = new Things(looks);
     const clock = new Clock(now => {
-        const next = things.step(now);
+        const next = Math.min(things.step(now), pictures.step(now));
         show();
         return next;
     });
@@ -115,7 +115,7 @@ export function make(host) {
     }
     function leave(page, win) {
         watched.delete(page);
-        pictures.show(win, null, 0, []);
+        pictures.show(win, null, 0, [], {}, seconds());
     }
     function show() {
         things.settle();
@@ -143,7 +143,7 @@ export function make(host) {
         for (const op of ops) {
             try {
                 if (op[0] === 'pictures')
-                    pictures.show(op[1], pageOf(op[1]), op[2], op[3]);
+                    pictures.show(op[1], pageOf(op[1]), op[2], op[3], op[4], now);
                 else
                     things.apply(op, now);
                 if (op[0] === 'free')
@@ -154,7 +154,7 @@ export function make(host) {
         }
         upload();
         show();
-        if (things.moving.size > 0)
+        if (things.moving.size > 0 || pictures.moving)
             clock.run();
     }
     function clear() {

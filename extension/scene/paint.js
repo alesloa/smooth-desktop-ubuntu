@@ -28,10 +28,10 @@ const PAINTS = {
     picture: ['uniform vec4 look;', `
         vec2 uv = at * look.xy + look.zw;
         c = texture2D(cogl_sampler0, uv) * step(0.0, uv.x) * step(uv.x, 1.0) * step(0.0, uv.y) * step(uv.y, 1.0);`],
-    // The corners keep their size, what is between them is the middle of the picture.
-    nine: ['uniform vec4 look;', `
-        vec2 far = look.xy - (look.zw - at);
-        vec2 uv = mix(min(at, look.xy * 0.5), max(far, look.xy * 0.5), step(look.zw * 0.5, at));
+    // The corners keep their size, or are `grow` times as large; what is between them is the middle of the picture.
+    nine: ['uniform vec4 look; uniform float grow;', `
+        vec2 far = look.xy - (look.zw - at) / grow;
+        vec2 uv = mix(min(at / grow, look.xy * 0.5), max(far, look.xy * 0.5), step(look.zw * 0.5, at));
         c = texture2D(cogl_sampler0, uv / look.xy);`],
     linear: [BLEND, `c = ${LINEAR};`],
     radial: [BLEND, 'c = blend(length((at - way.xy) * way.zw));'],

@@ -8,7 +8,29 @@ fn main() -> gtk::glib::ExitCode {
         let w = Window::new(app, "gallery", "Gallery", "apps", 900, 560);
         let col = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(14).margin_top(14).margin_start(14).margin_end(14).build();
         let tools = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        for s in ["arrow_left", "arrow_right", "arrow_up", "arrow_clockwise", "add", "cut", "copy", "clipboard_paste", "rename", "delete", "window_console", "search", "grid", "info", "more_horizontal", "folder", "hard_drive", "image", "document", "pulse_square", "gauge"] {
+        for s in [
+            "arrow_left",
+            "arrow_right",
+            "arrow_up",
+            "arrow_clockwise",
+            "add",
+            "cut",
+            "copy",
+            "clipboard_paste",
+            "rename",
+            "delete",
+            "window_console",
+            "search",
+            "grid",
+            "info",
+            "more_horizontal",
+            "folder",
+            "hard_drive",
+            "image",
+            "document",
+            "pulse_square",
+            "gauge",
+        ] {
             tools.append(&icon::button(s, s));
         }
         col.append(&tools);
@@ -40,7 +62,8 @@ fn main() -> gtk::glib::ExitCode {
         if args.iter().any(|a| a == "ask") {
             let win = w.win.clone();
             task::spawn(async move {
-                let n = dialog::ask(&win, "Delete 3 items for good?", "They do not go to the trash. This cannot be undone.", &[("Cancel", dialog::Kind::Plain), ("Delete", dialog::Kind::Danger)]).await;
+                let n =
+                    dialog::ask(&win, "Delete 3 items for good?", "They do not go to the trash. This cannot be undone.", &[("Cancel", dialog::Kind::Plain), ("Delete", dialog::Kind::Danger)]).await;
                 println!("{n:?}");
             });
         }

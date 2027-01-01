@@ -265,7 +265,7 @@ pub fn timer(text: &str) -> Option<i64> {
         length(&[words(), vec![w]].concat(), long)
     })
 }
-/// `25`, `10m`, `1h 30m`, `90s`, `1:30` → seconds.
+/// `25`, `10m`, `1h 30m`, `1h 30`, `90s`, `1:30` → seconds.
 pub fn duration(text: &str) -> Option<i64> {
     length(&words(), &narrow(text))
 }
@@ -278,13 +278,15 @@ fn length(say: Say, text: &str) -> Option<i64> {
         let v = m.trim().parse::<i64>().ok()?.checked_mul(60)?.checked_add(s.trim().parse().ok()?)?;
         return (v > 0 && v <= DAY_MAX).then_some(v);
     }
-    let (mut total, mut num) = (0i64, String::new());
+    let (mut total, mut num, mut above) = (0i64, String::new(), 0i64);
     let mut unit = String::new();
     let mut flush = |num: &mut String, unit: &mut String| -> Option<()> {
         if num.is_empty() && unit.is_empty() {
             return Some(());
         }
         let k = match unit.as_str() {
+            // "1h 30": a bare number is of the next smaller unit.
+            "" if above > 1 => above / 60,
             u if has(say, |w| &w.hours, u) => 3600,
             u if has(say, |w| &w.minutes, u) => 60,
             u if has(say, |w| &w.seconds, u) => 1,
@@ -295,6 +297,7 @@ fn length(say: Say, text: &str) -> Option<i64> {
             return None;
         }
         total = total.checked_add(secs as i64)?;
+        above = k;
         num.clear();
         unit.clear();
         Some(())
@@ -469,12 +472,15 @@ mod tests {
             ("25", 1500),
             ("10m", 600),
             ("1h 30m", 5400),
+            ("1h 30", 5400),
+            ("2m 30", 150),
+            ("10s 5", 0),
             ("1ч 30м", 5400),
             ("2 часа 5 минут", 7500),
             ("1,5 ч", 5400),
             ("90 сек", 90),
             ("1 минута 30 секунд", 90),
-            ("1h30", 0),
+            ("1h30", 5400),
             ("90s", 90),
             ("1:30", 90),
             ("5 min", 300),

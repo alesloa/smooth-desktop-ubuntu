@@ -144,9 +144,9 @@ pub fn flush() {
     bridge::tell("scene.batch", Value::Array(ops));
 }
 
-/// Live pictures of windows, in the order of everything else.
-pub(crate) fn pictures(win: isize, radius: f32, list: Vec<Value>) {
-    note(|| json!(["pictures", win, radius, list]));
+/// Live pictures of windows, in the order of everything else. `how`: how new ones come and old ones go.
+pub(crate) fn pictures(win: isize, radius: f32, list: Vec<Value>, how: Value) {
+    note(|| json!(["pictures", win, radius, list, how]));
 }
 
 // The objects.
@@ -670,9 +670,18 @@ impl CompositionDrawingSurface {
         Ok(())
     }
 }
+impl CompositionColorGradientStop {
+    pub fn SetColor(&self, c: Color) -> Result<()> {
+        self.set("Color", color(c))
+    }
+}
 impl CompositionNineGridBrush {
     pub fn SetInsets(&self, v: f32) -> Result<()> {
         self.set("Inset", v)
+    }
+    /// How many times as large its corners are shown.
+    pub fn SetInsetScales(&self, v: f32) -> Result<()> {
+        self.set("InsetScale", v)
     }
     pub fn SetSource(&self, b: &impl Interface) -> Result<()> {
         self.give("Source", &b.cast::<CompositionBrush>()?)

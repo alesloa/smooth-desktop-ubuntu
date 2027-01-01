@@ -5,7 +5,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Host} from './host.js';
 
 // In this order they come; they go the other way round.
-const PARTS = ['scene', 'wins', 'input', 'keys', 'taskbar', 'clipboard', 'notify', 'apps', 'light', 'drag', 'desktop'];
+const PARTS = ['scene', 'wins', 'input', 'keys', 'layout', 'taskbar', 'flight', 'clipboard', 'notify', 'apps', 'light', 'drag', 'desktop'];
 
 export default class Smooth extends Extension {
     async enable() {

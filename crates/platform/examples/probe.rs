@@ -12,13 +12,14 @@ fn main() {
     match part.as_str() {
         "" | "util" => {
             println!("{:#?}", util::monitors());
-            println!("cursor {:?}, idle {} s, user {}", util::cursor(), util::idle_seconds(), util::user_name());
+            println!("cursor {:?}, away {}, user {}", util::cursor(), util::idle_for(std::time::Duration::from_secs(45)), util::user_name());
             println!("{:?}, keyboards {:?}, comma {}", util::system_look(), util::typed_languages(), util::decimal_comma());
         }
         "stats" => stats(),
         "agents" => agents(),
         "keys" => keys(),
         "taskbar" => taskbar(),
+        "layout" => layout(),
         // What to do comes after it: `tray wait:2 left list menu choose:Sound menu choose:Quit`. Without that it lists.
         "tray" => tray(std::env::args().skip(2).collect()),
         "wins" => windows(&std::env::args().skip(2).collect::<Vec<_>>()),
@@ -58,14 +59,18 @@ fn main() {
         }
         "apps-launch" => {
             let (id, how) = (std::env::args().nth(2).expect("an id"), std::env::args().nth(3).unwrap_or_default());
-            let done = if how.is_empty() {
-                apps::launch(&id, false)
-            } else if how.starts_with('/') {
-                apps::launch_with(&id, &[&how])
+            if how.is_empty() {
+                println!("{:?}", apps::launch(&id, false));
             } else {
-                apps::launch_action(&id, &how)
-            };
-            println!("{done}");
+                println!("{}", if how.starts_with('/') { apps::launch_with(&id, &[&how]) } else { apps::launch_action(&id, &how) });
+            }
+        }
+        // `apps-pin <path>…`: what would be pinned for it, and the shortcut that could be dragged out again.
+        "apps-pin" => {
+            for path in std::env::args().skip(2) {
+                let s = apps::to_pin(&path);
+                println!("{path}: may start {}, {s:?}, {:?}", apps::may_start(&path), s.as_ref().and_then(|s| apps::write_shortcut(&s.id, "Smooth probe")));
+            }
         }
         // `apps-preview <picture to write> <file>`, and `apps-open <file>`: what a double click on it does.
         "apps-preview" => {
@@ -102,13 +107,29 @@ fn main() {
                 println!("{name}: {:?} in {:?}", theme::find(&name, 48, None), t.elapsed());
             }
         }
+        // `files <all|folders|files|ending> <words>…`: how many there are and how long it takes.
         "files" => {
-            for q in std::env::args().skip(2) {
-                let t = Instant::now();
-                let r = files::search(&q, 8);
-                println!("{q}: {r:?} in {:?}", t.elapsed());
-                let t = Instant::now();
-                println!("  elsewhere: {} in {:?}", files::elsewhere(&q, 8).len(), t.elapsed());
+            use smooth_core::search::Only;
+            let only = match std::env::args().nth(2).as_deref() {
+                None | Some("all") => Only::All,
+                Some("folders") => Only::Folders,
+                Some("files") => Only::Files,
+                Some(e) => Only::Ending(e.into()),
+            };
+            files::warm();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            for q in std::env::args().skip(3) {
+                let time = |what: &str, f: &dyn Fn() -> Vec<files::Hit>| {
+                    let t = Instant::now();
+                    let n = f();
+                    println!("{q}: {what} {} in {:?}, endings {:?}", n.len(), t.elapsed(), n.iter().filter_map(|h| h.name.rsplit_once('.')).map(|n| n.1).collect::<Vec<_>>());
+                };
+                time("by name", &|| files::quick(&only, &q, 8));
+                time("indexed", &|| files::search(&only, &q, 8).unwrap_or_default());
+                time("elsewhere", &|| files::elsewhere(&only, &q, 8));
+                if let Some(p) = files::typed_path(&q) {
+                    time("at the path", &|| files::at(&p, 8));
+                }
             }
         }
         // `wallpaper <file.png> [a picture to set]`; hears changes for a while.
@@ -157,13 +178,13 @@ fn stats() {
     let turns = std::env::args().nth(2).and_then(|n| n.parse().ok()).unwrap_or(5);
     let mut s = smooth_platform::stats::Sampler::default();
     s.sample(true, true);
-    s.top(6, false);
+    s.top(6);
     for _ in 0..turns {
         std::thread::sleep(std::time::Duration::from_secs(1));
         let a = spent();
         let now = s.sample(true, true);
         let b = spent();
-        let top = s.top(6, false);
+        let top = s.top(6);
         let c = spent();
         print!("cpu {:.1} %, memory {} of {}, down {:.0} B/s, up {:.0} B/s; ", now.cpu * 100.0, now.mem_used, now.mem_total, now.down, now.up);
         println!("cost {:.2} ms, with programs {:.2} ms more", b - a, c - b);
@@ -176,15 +197,20 @@ fn stats() {
     }
 }
 
-/// `keys [seconds] [top]`: takes every key there is and the place of the bars, and says what was pressed. Super+V pastes
+/// `keys [seconds] [top|bottom] [record]`: takes every key there is and the place of the bars, and says what was pressed;
+/// with `record` the first ones are a new shortcut. Super+V pastes
 /// what is on the clipboard once the keys are up. Try it in `dev/headless.sh` only.
 fn keys() {
     use smooth_platform::{keys::*, taskbar, wins};
     use std::sync::{atomic::Ordering::Relaxed, Arc};
     use std::time::Duration;
     let seconds = std::env::args().nth(2).and_then(|n| n.parse().ok()).unwrap_or(60);
-    let top = std::env::args().nth(3).is_some_and(|a| a == "top");
-    [&WIN, &ALT_TAB, &VOLUME, &CLIPS, &NOTES].iter().for_each(|k| k.store(true, Relaxed));
+    let edge = if std::env::args().nth(3).is_some_and(|a| a == "top") { smooth_core::config::Edge::Top } else { smooth_core::config::Edge::Bottom };
+    [&WIN, &ALT_TAB, &VOLUME, &CLIPS, &NOTES, &FILES, &TASKS, &FIND, &LAYOUT_SHOWN].iter().for_each(|k| k.store(true, Relaxed));
+    SETTINGS_KEY.store(1, Relaxed);
+    // Ctrl+Alt+K, for the search.
+    CHORDS[0].store((CTRL | ALT | b'K' as u16) as u32, Relaxed);
+    RECORD.store(std::env::args().nth(4).is_some(), Relaxed);
     let at = Instant::now();
     bridge::on("bar.bubble", move |_, _| {
         println!("{:6} ms the bubble of GNOME", at.elapsed().as_millis());
@@ -192,6 +218,10 @@ fn keys() {
     });
     start(Arc::new(move |k| {
         println!("{:6} ms {k:?}, switching {}", at.elapsed().as_millis(), SWITCHING.load(Relaxed));
+        if let Key::Chord(c) = k {
+            println!("          that is {}", chord_name(c));
+            RECORD.store(false, Relaxed);
+        }
         // Escape closes the switcher of the shell.
         if k == Key::SwitchKey(0x1b) {
             SWITCHING.store(false, Relaxed);
@@ -211,14 +241,27 @@ fn keys() {
     let strips: Vec<_> = util::monitors().into_iter().map(|m| (taskbar::Strip::new(m.id), m)).collect();
     for (s, m) in &strips {
         let height = (60.0 * m.scale) as i32;
-        s.set(m, top, height);
-        println!("{} {}x{} at {} {}, {}: {:?}", m.name, m.w, m.h, m.x, m.y, m.scale, taskbar::strip_rect(m, top, height));
+        s.set(m, edge, height, 0);
+        println!("{} {}x{} at {} {}, {}: {:?}", m.name, m.w, m.h, m.x, m.y, m.scale, taskbar::strip_rect(m, edge, height));
     }
     println!("done {}, hidden {}", taskbar::finish(Duration::from_secs(1)), taskbar::hidden());
     std::thread::sleep(Duration::from_secs(seconds));
     stop();
     taskbar::give_back(Duration::from_secs(1));
     println!("hidden {}, a screenshot {:?} s ago", taskbar::hidden(), since_snip());
+}
+
+/// The layout that is on, and what each step of the shortcut makes of it.
+fn layout() {
+    use smooth_platform::{keys, layout};
+    keys::LAYOUT_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+    keys::start(std::sync::Arc::new(|k| println!("    {k:?}")));
+    println!("{:?}", layout::of(0));
+    for back in [false, false, false, true] {
+        println!("back {back}: {:?}", layout::next(0, back));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    keys::stop();
 }
 
 /// Shows the desktop and brings the windows back, then opens the window that runs a command.
@@ -357,7 +400,7 @@ fn orders(mut order: impl FnMut(&str, &str)) {
     }
 }
 
-/// `volume=0.5 step=-3 mute device=<id> app=<id>:0.4 appmute=<id>:true look=true listen=<app> deaf ears`: this changes what
+/// `volume=0.5 step=-3 mute device=<id> app=<id>:0.4 appmute=<id>:true appstep=<id>:-5 appflip=<id> appdevice=<id>:<device> look=true listen=<app> deaf ears`: this changes what
 /// you hear, except for the last four.
 fn audio() {
     use smooth_platform::audio::*;
@@ -372,6 +415,9 @@ fn audio() {
             "device" => Cmd::Device(value.into()),
             "app" => Cmd::Session(app.into(), x.parse().unwrap()),
             "appmute" => Cmd::SessionMute(app.into(), x.parse().unwrap()),
+            "appstep" => Cmd::SessionStep(app.into(), x.parse().unwrap()),
+            "appflip" => Cmd::SessionToggleMute(value.into()),
+            "appdevice" => Cmd::SessionDevice(app.into(), x.into()),
             "look" => Cmd::Watch(value.parse().unwrap()),
             "listen" => return listen(value.into(), show("levels")),
             "deaf" => return stop_listening(),
@@ -385,7 +431,7 @@ fn audio() {
     });
 }
 
-/// `toggle next prev seek=<seconds> other press=<key>:<Play|Pause|Next|Previous>`
+/// `toggle next prev seek=<seconds> other step=<n> first=<app> press=<key>:<Play|Pause|Next|Previous>`
 fn media() {
     use smooth_platform::media::*;
     let tx = start(show("track"), show("players"));
@@ -396,6 +442,11 @@ fn media() {
             "prev" => Cmd::Prev,
             "seek" => Cmd::Seek(value.parse().unwrap()),
             "other" => Cmd::Other,
+            "step" => Cmd::Step(value.parse().unwrap()),
+            "first" => {
+                *FIRST.lock().unwrap() = value.into();
+                Cmd::First
+            }
             "press" => {
                 let (key, button) = value.split_once(':').unwrap();
                 let button = match button {
@@ -482,6 +533,7 @@ fn windows(steps: &[String]) {
     }
     wins::watch(std::sync::Arc::new(|c| println!("    {c:?}")));
     wins::hook(std::sync::Arc::new(|h| println!("    {h:?}")));
+    let mut strips = vec![];
     for step in steps {
         println!("{step}");
         let mut words: Vec<&str> = step.split(' ').collect();
@@ -492,11 +544,25 @@ fn windows(steps: &[String]) {
         let h = win.as_ref().map_or(0, |w| w.hwnd);
         match (what, &at[..]) {
             ("wait", _) => std::thread::sleep(Duration::from_secs(1)),
+            ("drags", _) => wins::DRAGS.store(true, std::sync::atomic::Ordering::Relaxed),
             ("follow", _) => wins::FOLLOW.store(true, std::sync::atomic::Ordering::Relaxed),
             ("forward", _) => wins::let_forward(),
             ("activate", _) => wins::activate(h),
             ("minimize", _) => wins::minimize(h),
             ("up" | "down", _) => wins::resize(h, what == "up"),
+            ("left" | "right", _) => wins::snap(h, if what == "left" { -1 } else { 1 }, false),
+            ("north" | "south", _) => wins::snap(h, 0, what == "north"),
+            ("strip", &[deep, gap]) => {
+                let m = &util::monitors()[0];
+                let s = smooth_platform::taskbar::Strip::new(7);
+                s.set(m, smooth_core::config::Edge::Bottom, deep, gap);
+                strips.push(s);
+            }
+            ("genie", _) => wins::genie(name == "on"),
+            ("homes", &[x, y, w, hh]) => wins::homes(&[smooth_core::tasks::Home { window: h, screen: win.as_ref().map_or(0, |w| w.monitor), at: [x, y, w, hh].map(|n| n as _) }]),
+            ("comes", &[x, y, w, hh]) => wins::comes_from(Some([x, y, w, hh])),
+            ("peek", _) => wins::peek(win.as_ref().map(|w| w.hwnd), Duration::from_millis(150)),
+            ("shape", _) => println!("  {:?} {:?}", win.as_ref().and_then(|w| w.aspect()), wins::size(h)),
             ("close", _) => wins::close(h),
             ("end", _) => println!("  {}", win.is_some_and(|w| wins::end_task(w.pid))),
             ("drop", &[x, y]) => match wins::landing(h, x, y) {

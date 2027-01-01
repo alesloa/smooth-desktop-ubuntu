@@ -81,6 +81,52 @@ fn word_score(q: &[char], low: &[char], start: &dyn Fn(usize) -> bool) -> Option
         .max()
 }
 
+/// What a search is limited to, by what is written before a colon: `app:chrome`, `folder:music`, `.pdf:bill`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Only {
+    All,
+    Apps,
+    Files,
+    Folders,
+    /// Files whose name ends in this, in small letters and without the first dot.
+    Ending(String),
+}
+/// That, and what is looked for in it. The words are understood in English and in the language in use.
+pub fn only(query: &str) -> (Only, &str) {
+    use crate::i18n::tr;
+    let q = query.trim();
+    let Some((key, rest)) = q.split_once(':') else { return (Only::All, q) };
+    if let Some(end) = key.strip_prefix('.') {
+        let whole = !end.is_empty() && end.chars().count() <= 12 && end.chars().all(|c| c.is_alphanumeric() || "._-+".contains(c));
+        return if whole { (Only::Ending(end.to_lowercase()), rest.trim()) } else { (Only::All, q) };
+    }
+    // `file:///C:/a.txt` is an address.
+    if rest.starts_with("//") {
+        return (Only::All, q);
+    }
+    let plain = |t: &str| t.chars().map(fold).collect::<String>();
+    let key = plain(key);
+    let is = |words: &[&'static str]| words.iter().any(|w| key == plain(w) || key == plain(tr(w)));
+    match () {
+        _ if is(&["App", "Apps"]) => (Only::Apps, rest.trim()),
+        _ if is(&["File", "Files"]) => (Only::Files, rest.trim()),
+        _ if is(&["Folder"]) || key == "folders" => (Only::Folders, rest.trim()),
+        _ => (Only::All, q),
+    }
+}
+impl Only {
+    /// Whether something on a disk may be shown. `name` in small letters.
+    pub fn fits(&self, name: &str, folder: bool) -> bool {
+        match self {
+            Only::All => true,
+            Only::Apps => false,
+            Only::Files => !folder,
+            Only::Folders => folder,
+            Only::Ending(e) => !folder && name.strip_suffix(e.as_str()).is_some_and(|n| n.ends_with('.')),
+        }
+    }
+}
+
 /// `yt lofi` and friends. Returns the label and the address.
 pub fn shortcut(query: &str) -> Option<(&'static str, String)> {
     let (key, rest) = query.trim().split_once(' ')?;
@@ -120,9 +166,40 @@ pub fn as_url(q: &str) -> Option<String> {
     (host.contains('.') && !host.starts_with('.') && !host.contains('@') && port.parse::<u16>().is_ok() && known.contains(&tld.as_str())).then(|| format!("https://{q}"))
 }
 
+/// Whether each word of `query` is somewhere in one of the texts. Letters count as in `score`: "ł" is found with "l".
+pub fn mentions(query: &str, texts: &[&str]) -> bool {
+    let plain = |t: &str| t.chars().map(fold).collect::<String>();
+    let texts: Vec<String> = texts.iter().map(|t| plain(t)).collect();
+    query.split_whitespace().map(plain).all(|w| texts.iter().any(|t| t.contains(&w)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_word_before_a_colon_limits_the_search() {
+        assert_eq!(only("app:chrome"), (Only::Apps, "chrome"));
+        assert_eq!(only(" Apps: visual code "), (Only::Apps, "visual code"));
+        assert_eq!(only(".EXE:chrome"), (Only::Ending("exe".into()), "chrome"));
+        assert_eq!(only(".tar.gz:"), (Only::Ending("tar.gz".into()), ""));
+        assert_eq!((only("file:a b").0, only("folders:x").0), (Only::Files, Only::Folders));
+        for q in ["chrome", "10:30", "file:///C:/a.txt", "https://a.b", r"c:\x", ". :x", "note: this", ":x", ".:x"] {
+            assert_eq!(only(q), (Only::All, q), "{q}");
+        }
+        let exe = Only::Ending("exe".into());
+        assert!(exe.fits("chrome.exe", false) && !exe.fits("chrome.exe", true) && !exe.fits("exe", false) && !exe.fits("a.notexe", false));
+        assert!(Only::Folders.fits("a", true) && !Only::Files.fits("a", true) && !Only::Apps.fits("a", false));
+    }
+    #[test]
+    fn words_in_any_order_and_from_any_of_the_texts() {
+        let row = ["Pokaż ostatnie pliki", "Start"];
+        for q in ["pokaz", "PLIKI start", "ostat", "  ", "start poka"] {
+            assert!(mentions(q, &row), "{q}");
+        }
+        for q in ["pliku", "start okno"] {
+            assert!(!mentions(q, &row), "{q}");
+        }
+    }
     fn best<'a>(q: &str, names: &[&'a str]) -> Option<&'a str> {
         names.iter().filter_map(|n| score(q, n).map(|s| (s, *n))).max_by_key(|x| x.0).map(|x| x.1)
     }

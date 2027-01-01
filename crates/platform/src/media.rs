@@ -55,6 +55,9 @@ impl PartialEq for Track {
     }
 }
 
+/// The app that is followed whenever it has something to play, before any other. Empty: the one that was started last.
+pub static FIRST: Mutex<String> = Mutex::new(String::new());
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
     /// Players came or went; look again.
@@ -67,8 +70,12 @@ pub enum Cmd {
     Next,
     Prev,
     Seek(f64),
-    /// Follow the next app that has something to play.
+    /// Follow the app this many places further that has something to play.
+    Step(i32),
+    /// The same, but nobody asked for it: the one that comes first takes over again when it plays.
     Other,
+    /// Another one is `FIRST`.
+    First,
     Preview(u64, Button),
 }
 
@@ -260,6 +267,31 @@ fn current(all: &[(bool, u64)]) -> Option<usize> {
     (0..all.len()).max_by_key(|i| all[*i])
 }
 
+/// The player that was gone to, by its name on the bus.
+struct Picked {
+    name: String,
+    by_hand: bool,
+}
+/// Which one to follow: the one that was gone to, the one that comes first, or the one that is most likely meant.
+fn follow(all: &[&Session], picked: &mut Option<Picked>, first: &str, cmd: Cmd) -> Option<usize> {
+    let first = all.iter().position(|s| !first.is_empty() && s.app == first);
+    if cmd == Cmd::First || picked.as_ref().is_some_and(|p| !p.by_hand) && first.is_some_and(|i| all[i].says.playing) {
+        *picked = None;
+    }
+    let mine = picked.as_ref().and_then(|p| all.iter().position(|s| s.name == p.name));
+    let at = mine.or(first).or_else(|| current(&all.iter().map(|s| (s.says.playing, s.used)).collect::<Vec<_>>()))?;
+    let step = match cmd {
+        Cmd::Other => 1,
+        Cmd::Step(n) => n,
+        _ => 0,
+    };
+    let to = (at as i64 + step as i64).rem_euclid(all.len() as i64) as usize;
+    if to != at {
+        *picked = Some(Picked { name: all[to].name.clone(), by_hand: cmd != Cmd::Other });
+    }
+    Some(to)
+}
+
 /// Brings the list up to date with who is on the bus. Those that stayed keep their keys, so a stale preview click
 /// never controls a replacement.
 fn sync(bus: &Bus, sessions: &mut Vec<Session>, sequence: &mut u64) {
@@ -406,7 +438,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         hear(own.clone(), news.clone());
         let mut sessions: Vec<Session> = vec![];
         let (mut sequence, mut started) = (0, 0);
-        let mut picked: Option<String> = None;
+        let mut picked: Option<Picked> = None;
         let mut art = Cover { url: String::new(), picture: None, come: Default::default() };
         let mut song = (0, String::new());
         let mut last: Option<Track> = None;
@@ -441,15 +473,8 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 players = next;
                 post_players(players.clone());
             }
-            let choose = |picked: &Option<String>| {
-                let mine = picked.as_ref().and_then(|p| all.iter().position(|s| s.name == *p));
-                mine.or_else(|| current(&all.iter().map(|s| (s.says.playing, s.used)).collect::<Vec<_>>()))
-            };
-            let mut at = choose(&picked);
-            if cmd == Cmd::Other && all.len() > 1 {
-                picked = at.map(|i| all[(i + 1) % all.len()].name.clone());
-                at = choose(&picked);
-            }
+            let first = FIRST.lock().map(|f| f.clone()).unwrap_or_default();
+            let at = follow(&all, &mut picked, &first, cmd);
             let now = at.map(|i| all[i]);
             match (cmd, now) {
                 (Cmd::Toggle, Some(s)) => s.tell(&bus, "PlayPause", None),
@@ -511,6 +536,31 @@ mod tests {
         assert_eq!(current(&[(true, 1), (false, 2), (false, 0)]), Some(0));
         // None plays: the one that played last stays, so that the button starts the same song again.
         assert_eq!(current(&[(false, 1), (false, 2), (false, 0)]), Some(1));
+    }
+    #[test]
+    fn the_one_that_comes_first_and_the_ones_gone_to() {
+        let session = |app: &str, playing: bool, used| {
+            let status = if playing { "Playing" } else { "Paused" };
+            Session { key: used, name: format!("bus.{app}"), owner: String::new(), app: app.into(), says: says(&[("PlaybackStatus", status.to_variant())]), used }
+        };
+        let (a, b, c, c_plays) = (session("a", false, 1), session("b", true, 3), session("c", false, 2), session("c", true, 4));
+        let all = [&a, &b, &c];
+        let mut picked = None;
+        assert_eq!(follow(&all, &mut picked, "", Cmd::Changed), Some(1));
+        assert_eq!(follow(&all, &mut picked, "c", Cmd::Changed), Some(2), "before the one that plays");
+        assert_eq!(follow(&all, &mut picked, "gone", Cmd::Changed), Some(1));
+        // By hand, round the end and back, and it stays whatever the first one does.
+        assert_eq!(follow(&all, &mut picked, "c", Cmd::Step(1)), Some(0));
+        assert_eq!(follow(&all, &mut picked, "c", Cmd::Step(-2)), Some(1));
+        assert_eq!(follow(&[&a, &b, &c_plays], &mut picked, "c", Cmd::Changed), Some(1));
+        assert_eq!(follow(&all, &mut picked, "c", Cmd::First), Some(2));
+        // Not by hand: until the first one plays again.
+        assert_eq!(follow(&all, &mut picked, "c", Cmd::Other), Some(0));
+        assert_eq!(follow(&all, &mut picked, "c", Cmd::Changed), Some(0));
+        assert_eq!(follow(&[&a, &b, &c_plays], &mut picked, "c", Cmd::Changed), Some(2));
+        // Alone there is nowhere to go, and with nobody neither.
+        assert_eq!((follow(&[&a], &mut picked, "", Cmd::Step(1)), follow(&[], &mut picked, "a", Cmd::Other)), (Some(0), None));
+        assert!(picked.is_none());
     }
     #[test]
     fn position_goes_on_by_itself() {

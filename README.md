@@ -31,6 +31,8 @@ and it becomes the home panel, with a player, a timer, the last things you copie
 **The explorer** opens with <kbd>Super</kbd>+<kbd>E</kbd>, and wherever a folder is opened, also by "show in folder" in a browser. It has tabs, two
 folders side by side, thumbnails, folder sizes, search, renaming of many files at once, and undo. <kbd>Space</kbd> shows a look into the selected
 file: pictures, Photoshop files, PDF, text, music and videos that play. Copies can be paused, and ask before they replace something.
+Archives open like folders, and files can be dragged out of them. Dragged files move on the same disk and are copied to another one; what comes from
+another program is copied. <kbd>Ctrl</kbd> copies, <kbd>Shift</kbd> moves, and the right button asks.
 
 **The task manager** opens with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd>: processes by app, performance with graphs, app history, startup, users,
 services of systemd, and rules that a program keeps after a restart.
@@ -40,6 +42,7 @@ services of systemd, and rules that a program keeps after a restart.
 
 Colours follow the wallpaper. There is a dark and a light theme, keyboard control everywhere, and no movement when Ubuntu is told to show no animations.
 **16 languages:** English, Čeština, Deutsch, Español, Français, Italiano, Magyar, Polski, Português, Tiếng Việt, Türkçe, Русский, 日本語, 简体中文, 繁體中文, 한국어.
+The explorer is complete in English, Deutsch, Español, Français, Polski and Русский. In the other languages a part of it is still in English.
 
 <details>
 <summary><b>All keys</b></summary>
@@ -63,6 +66,25 @@ Each of these can be handed back to GNOME in the settings.
 
 </details>
 
+<details>
+<summary><b>Keys in the explorer</b></summary>
+
+| Keys | |
+|---|---|
+| <kbd>Ctrl</kbd>+<kbd>T</kbd>, <kbd>Ctrl</kbd>+<kbd>W</kbd>, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> | new tab, close it, open it again |
+| <kbd>Ctrl</kbd>+<kbd>N</kbd>, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd> | new window, new folder |
+| <kbd>Ctrl</kbd>+<kbd>\</kbd>, <kbd>F6</kbd> | two folders side by side, go to the other one |
+| <kbd>Space</kbd> | a look into the file |
+| <kbd>Ctrl</kbd>+<kbd>F</kbd>, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> | search, show only names that fit |
+| <kbd>Ctrl</kbd>+<kbd>L</kbd> | the address as text |
+| <kbd>F2</kbd> | rename one or many |
+| <kbd>Ctrl</kbd>+<kbd>Z</kbd>, <kbd>Ctrl</kbd>+<kbd>Y</kbd> | undo, redo |
+| <kbd>Ctrl</kbd>+<kbd>H</kbd> | hidden files |
+| <kbd>F9</kbd>, <kbd>Alt</kbd>+<kbd>P</kbd> | side pane, details |
+| <kbd>Ctrl</kbd>+<kbd>,</kbd> | settings |
+
+</details>
+
 ## Getting it
 
 You need **Ubuntu 26.04 with GNOME 50** on x64, and [Rust](https://rustup.rs) 1.92 or newer. Build it with this:
@@ -83,7 +105,7 @@ smooth --try            beside the dock and the top bar, no keys taken
 smooth --quit           end it
 smooth --restore        bring the dock, the top bar and your file manager back, whatever happened
 smooth --uninstall      remove it, with everything it added elsewhere
-smooth-files [FOLDER]   the explorer alone
+smooth-files [FOLDER]   the explorer alone; --select FILE shows that file, --new-window takes no open one
 smooth-tasks            the task manager alone
 ```
 

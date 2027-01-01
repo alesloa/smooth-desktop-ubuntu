@@ -6,6 +6,7 @@ use crate::ui::*;
 use smooth_compose::painter::{Bitmap, Shared};
 use smooth_core::i18n::tr;
 use smooth_core::removal::{self, Remove};
+use smooth_core::start::{Pin, Tile};
 use smooth_core::stash::StashKind;
 use smooth_core::{rect, Rect};
 use smooth_platform::image::Pixels;
@@ -36,6 +37,25 @@ pub fn question(st: &State, id: &str) -> String {
         _ => st.app_name(id),
     };
     tr("Uninstall {}?").replace("{}", &name)
+}
+/// What opens folders (0) or as task manager (1): ours (""), another app, or what Ubuntu has for it.
+pub fn part_chosen(st: &State, part: usize) -> Option<&str> {
+    let g = &st.cfg.general;
+    let (own, exe) = if part == 0 { (g.own_files, &g.files_exe) } else { (g.own_tasks, &g.tasks_exe) };
+    own.then_some(exe.as_str())
+}
+fn choose_part(c: &mut smooth_core::config::Config, part: usize, to: Option<String>) {
+    let g = &mut c.general;
+    let (own, exe) = if part == 0 { (&mut g.own_files, &mut g.files_exe) } else { (&mut g.own_tasks, &mut g.tasks_exe) };
+    (*own, *exe) = (to.is_some(), to.unwrap_or_default());
+}
+/// The name of the one that is chosen now.
+pub fn part_name(st: &State, part: usize) -> String {
+    match part_chosen(st, part) {
+        None => tr("As in Ubuntu").into(),
+        Some("") => crate::parts::name(part),
+        Some(id) => st.app_name(id),
+    }
 }
 fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
     let i = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: false, off: false, picture: None });
@@ -71,11 +91,24 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             }
             v
         }
+        Menu::StartFolder(id) => {
+            vec![i(g::FOLDER, tr("Open folder"), Act::StartTile(Tile::Folder(*id))), i(g::EDIT, tr("Rename"), Act::EditFolder(*id)), i(g::APPS, tr("Ungroup"), Act::Ungroup(*id))]
+        }
         Menu::StartApp(id) => {
             let [run, pins, gone] = search::with_app(st, id);
             let mut v = vec![i(g::WINDOW, tr("Open"), Act::Launch(id.clone()))];
             v.extend(run.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
             v.push(None);
+            let start = st.start_pins();
+            if let Some(f) = st.start_folder().filter(|f| f.apps.contains(id)) {
+                v.push(i(g::BACK, tr("Move out of folder"), Act::MoveOut(f.id, id.clone())));
+            } else if start.0.iter().any(|p| matches!(p, Pin::App(a) if a == id)) {
+                // What dragging does, for the keyboard.
+                v.extend(start.folders().take(4).map(|f| i(g::FOLDER, &tr("Move to {}").replacen("{}", &f.name, 1), Act::Group(id.clone(), Tile::Folder(f.id)))));
+                if let Some(next) = start.neighbour(id) {
+                    v.push(i(g::ADD, &tr("New folder with {}").replacen("{}", &st.app_name(next), 1), Act::Group(id.clone(), Tile::App(next.into()))));
+                }
+            }
             v.extend(pins.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
             if !gone.is_empty() {
                 v.push(None);
@@ -97,7 +130,8 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 v = vec![i(g::DOWNLOAD, tr("Update Smooth"), Act::Open(What::Update)), None];
             }
             v.extend([i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))), i(g::APPS, tr("What is on the bar"), Act::Open(What::Settings(Page::Bar))), None]);
-            v.extend(search::installed(st, &search::MONITORS).map(|id| i(g::SPEED, tr("System Monitor"), Act::Launch(id))));
+            v.extend(crate::tools::TOOLS[..crate::tools::IN_MENU].iter().map(|t| i(t.glyph, tr(t.name), Act::Run(t.line.into(), false))));
+            v.extend([None, i(g::FOLDER, tr("Files"), Act::Files), i(g::SPEED, tr("Task Manager"), Act::Tasks)]);
             v.extend([i(g::RESTART, tr("Restart Files"), Act::RestartFiles), None, i(g::CLOSE, tr("Quit"), Act::Quit)]);
             v
         }
@@ -110,6 +144,18 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             };
             let mut v = vec![line(smooth_core::i18n::AUTO, tr("Auto"))];
             v.extend(smooth_core::i18n::locales().iter().map(|l| line(l.code, l.name())));
+            v
+        }
+        Menu::Part(part) => {
+            let part = *part;
+            let now = part_chosen(st, part);
+            let line = |to: Option<String>, label: &str| {
+                let on = to.as_deref() == now;
+                i(if on { g::CHECK } else { NONE }, label, Act::Set(std::rc::Rc::new(move |c: &mut smooth_core::config::Config| choose_part(c, part, to.clone()))))
+            };
+            // Ours comes first.
+            let mut v: Vec<_> = crate::parts::others(part).into_iter().map(|(id, name)| line(Some(id), &name)).collect();
+            v.insert(1, line(None, tr("As in Ubuntu")));
             v
         }
         Menu::Power => vec![
@@ -142,6 +188,20 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 Item { glyph, label: m.label.clone(), act, bad: false, off: !m.enabled, picture: m.image.clone().filter(|_| glyph == NONE) }
             };
             all.iter().map(|m| (!m.separator).then(|| row(m))).collect()
+        }
+        Menu::Bluetooth(name) => {
+            let mut v = vec![];
+            if let Some(d) = st.net.devices.iter().find(|d| d.name == *name && d.audio) {
+                if d.connected {
+                    v.push(i(g::CLOSE, tr("Disconnect"), Act::Link(name.clone(), false)));
+                    v.push(i(g::SPEAKER, tr("Play through this device"), Act::Prefer(name.clone())));
+                } else {
+                    v.push(i(g::BLUETOOTH, tr("Connect"), Act::Link(name.clone(), true)));
+                }
+                v.push(None);
+            }
+            v.push(i(g::SETTINGS, tr("Open settings"), Act::Url("settings:bluetooth".into())));
+            v
         }
         Menu::Stash(id) => {
             let Some(x) = st.stash.items.iter().find(|i| i.id == *id) else { return vec![] };
@@ -178,7 +238,8 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> (f32, f32) {
     let w = v.iter().flatten().map(|i| sh.measure(&i.label, 13.0, if i.glyph == QUESTION { 600 } else { 400 }, None).0 - if i.glyph == QUESTION { 28.0 } else { 0.0 });
     let w = w.fold(120.0, f32::max).min(320.0);
     // Next to the bar there is this much room, and nowhere more.
-    let room = ctx.h - layout::STRIP - 4.0 - layout::MARGIN;
+    let bar = if st.cfg.bar.edge.upright() { layout::MARGIN } else { layout::reserved_depth(st) + 4.0 };
+    let room = ctx.h - bar - layout::MARGIN;
     (w.ceil() + 68.0, (height(&v) + 14.0).min(room))
 }
 fn height(v: &[Option<Item>]) -> f32 {
@@ -256,5 +317,5 @@ fn the_menu_of_a_tray_icon() {
     // More than fits above the bar of a small screen.
     let ctx = Ctx { apps: 0, monitor: 1, w: 1280.0, h: 720.0 };
     let long = Menu::TrayItems(Default::default(), (0..60).map(|n| line(n, "Server")).collect());
-    assert_eq!(size(&st, &smooth_compose::Gfx::fonts().unwrap(), ctx, &long).1, 720.0 - layout::STRIP - 4.0 - layout::MARGIN);
+    assert_eq!(size(&st, &smooth_compose::Gfx::fonts().unwrap(), ctx, &long).1, 720.0 - layout::reserved_depth(&st) - 4.0 - layout::MARGIN);
 }

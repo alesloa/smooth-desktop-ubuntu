@@ -19,7 +19,7 @@ const TOLD = [
     'on-all-workspaces', 'wm-class', 'gtk-application-id', 'window-type', 'resizeable', 'is-alive',
 ].map(p => `notify::${p}`);
 // While a window is dragged this often is enough, in milliseconds.
-const MOVES = 50;
+const MOVES = 30;
 // How long whoever wants to come to the front may do so, in milliseconds.
 const FORWARD = 5000;
 // No window goes further, in units of GNOME.
@@ -55,7 +55,8 @@ export function make(host) {
     let source = 0;
     let last = '';
     let follow = false;
-    let dragging = false;
+    // The one somebody moves or sizes right now.
+    let dragging = null;
     let forward = 0;
 
     const describe = (w, all) => {
@@ -99,6 +100,7 @@ export function make(host) {
             // Who draws the desktop: GNOME Shell, and whoever puts the icons on it.
             shell: [self, ...list.filter(w => w.desktop).map(w => w.pid)],
             menus: [...new Set(open)].sort((a, b) => a - b),
+            drag: idOf(dragging),
             screens: all.map(s => {
                 const {x, y, width, height} = Main.layoutManager.getWorkAreaForMonitor(s.index);
                 return {id: s.id, scale: s.scale, box: [s.x, s.y, s.w, s.h], work: boxToPixels({x, y, width, height}, s.index)};
@@ -155,9 +157,12 @@ export function make(host) {
         'window-created', (_d, w) => watch(w),
         'notify::focus-window', changed, 'restacked', changed, 'in-fullscreen-changed', changed, 'workareas-changed', changed,
         'window-entered-monitor', changed, 'window-left-monitor', changed,
-        'grab-op-begin', () => (dragging = true),
+        'grab-op-begin', (_d, w) => {
+            dragging = w;
+            changed();
+        },
         'grab-op-end', () => {
-            dragging = false;
+            dragging = null;
             changed();
         },
         'window-demands-attention', (_d, w) => {
@@ -191,6 +196,7 @@ export function make(host) {
     // Where windows shrink to when they are put away, and grow from again. Without it GNOME takes the corner of the
     // screen. Window → its place `at`, what GNOME was told last `set`, and what somebody else had told it `before`.
     const told = new Map();
+    host.homeOf = w => told.get(w)?.at ?? null;
     const homes = list => {
         const all = screens();
         const places = new Map((list ?? []).map(([id, ...rest]) => [id, rest]));

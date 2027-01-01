@@ -1,0 +1,121 @@
+[general]
+language = "pl"
+name = "Ada"
+size = "larger"
+replace_taskbar = false
+win_key = false
+alt_tab = false
+media_keys = false
+clips_key = false
+clock = "h12"
+week_starts_monday = false
+welcomed = true
+updates = false
+
+[look]
+theme = "light"
+glass = "wallpaper"
+tint = 0.45
+accent = "#7aa2f7"
+font = "Inter"
+style = "calm"
+speed = "snappy"
+marquee = false
+album_colour = false
+
+[bar]
+edge = "top"
+order = [
+    "ai",
+    "network",
+    "show-desktop",
+    "tray",
+    "github",
+    "screen-time",
+    "wallpaper",
+    "apps",
+    "pill",
+    "cpu",
+    "disk",
+    "memory",
+    "status",
+]
+all_screens = false
+apps_on = "main-and-own"
+floating_panels = true
+hide = "covered"
+reserve_space = false
+icon_size = 30.0
+magnify = false
+middle_click_closes = true
+labels = false
+disk = "activity"
+pins = [
+    "firefox.desktop",
+    "org.gnome.Nautilus.desktop",
+]
+hidden_apps = ["org.example.Hidden.desktop"]
+start_pins = [
+    "a.desktop",
+    "b.desktop",
+]
+tray_pins = ["app:chat:1"]
+
+[bar.icons]
+"firefox.desktop" = "/home/user/fox.png"
+
+[home]
+media = false
+timer = false
+stash = false
+todo = false
+notifications = false
+calendar = false
+focus_minutes = 45
+
+[weather]
+units = "fahrenheit"
+
+[weather.town]
+name = "Łódź"
+region = "PL"
+lat = 51.7
+lon = 19.4
+
+[search]
+engine = "brave"
+files = false
+recent = false
+all_apps = false
+
+[alerts]
+do_not_disturb = true
+in_pill = false
+codes = false
+seconds = 20
+agents = "all"
+shots = false
+muted = ["org.example.Loud.desktop"]
+
+[games]
+step_aside = false
+exes = ["/home/user/game"]
+
+[feeds]
+github = "ada"
+calendars = ["https://example.org/a.ics"]
+clipboard = false
+
+[ai]
+t3 = false
+claude = false
+codex = false
+sources = ["/home/user/limits.json"]
+number = "week"
+count = "used"
+detail = "names"
+warn = false
+
+[ai.accounts]
+one = "hidden"
+two = "panel"

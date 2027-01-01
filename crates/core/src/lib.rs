@@ -1,5 +1,6 @@
 //! Everything the shell decides without asking the desktop. All of it is unit-tested.
 pub mod agents;
+pub mod bar_clock;
 pub mod bubble;
 pub mod calc;
 pub mod codes;
@@ -15,6 +16,7 @@ pub mod quickadd;
 pub mod release;
 pub mod removal;
 pub mod search;
+pub mod start;
 pub mod stash;
 pub mod store;
 pub mod tasks;

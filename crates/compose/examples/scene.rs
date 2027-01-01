@@ -3,15 +3,16 @@
 //!
 //! First `dark` or `light`; then what to do: `still`, `move` (the panel springs between two sizes, the islands along
 //! with it), `menu` (glass on glass), `parts` (everything that moves on top of glass), `wall` (glass from a picture of
-//! the wallpaper), `aside` (on another screen), or `thumbs` with the numbers of windows at the end; then for how many
+//! the wallpaper), `aside` (on another screen), `grow` (a panel out of an island and back, its text in place), or `thumbs` with the numbers of windows at the end; then for how many
 //! seconds.
 use serde_json::json;
 use smooth_bridge as bridge;
 use smooth_compose::comp::{self, *};
+use smooth_compose::glass::Cast;
 use smooth_compose::parts::{Caret, Frame, Lens, Marquee, Wave};
 use smooth_compose::play::{self, Away, Carrier};
 use smooth_compose::*;
-use smooth_motion::Motion;
+use smooth_motion::{Motion, Spring};
 use smooth_shapes::color::{rgb, Palette};
 use smooth_shapes::{rect, Rect};
 use std::error::Error;
@@ -24,6 +25,7 @@ const FRAME: Duration = Duration::from_millis(16);
 struct Piece {
     glass: Glass,
     carrier: Carrier,
+    holder: ContainerVisual,
     page: Layer,
 }
 
@@ -38,9 +40,10 @@ struct Stage {
 }
 
 impl Stage {
-    fn piece(&self, w: f32, h: f32, anchor: (f32, f32), draw: impl FnOnce(&mut Painter)) -> comp::Result<Piece> {
+    fn piece(&self, cast: Cast, w: f32, h: f32, anchor: (f32, f32), draw: impl FnOnce(&mut Painter)) -> comp::Result<Piece> {
         let glass = Glass::new(&self.gfx, self.size)?;
-        glass.style(&self.style, &self.pal)?;
+        glass.cast(cast, 1.0);
+        glass.style(&self.style, &self.pal, Duration::ZERO)?;
         glass.set_anchor(anchor.0, anchor.1)?;
         let page = self.gfx.layer()?;
         page.paint(w, h, self.k, draw)?;
@@ -50,7 +53,7 @@ impl Stage {
         glass.content.Children()?.InsertAtTop(&holder)?;
         let carrier = Carrier::new(&self.gfx, &glass)?;
         self.root.Children()?.InsertAtTop(&carrier.visual)?;
-        Ok(Piece { glass, carrier, page })
+        Ok(Piece { glass, carrier, holder, page })
     }
     fn shape(&self, x: f32, y: f32, w: f32, h: f32, radius: f32) -> Shape {
         let k = self.k;
@@ -107,7 +110,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     wall.paint(192.0, 108.0, 1.0, |p| p.fill_gradient(p.area(), 0.0, &[(0.0, rgb(0xd04060)), (0.5, rgb(0x40c080)), (1.0, rgb(0x3050d0))], true))?;
     wall.stretch()?;
     let backdrop = if what == "wall" { Backdrop::Wallpaper(wall.brush().cast()?) } else { Backdrop::Live };
-    let style = GlassStyle::new(&gfx, backdrop, k, if dark { 1.0 } else { 0.55 })?;
+    let style = GlassStyle::new(&gfx, backdrop, k, if dark { 1.0 } else { 0.55 }, Under::default())?;
     let s = Stage { gfx: gfx.clone(), root, size: (w, h), k, pal: Palette::new(dark, rgb(0x8b7cf6), 0.62), style, motion: Motion::default() };
     let (mid, low) = (w / k / 2.0, h / k);
 
@@ -117,7 +120,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         .into_iter()
         .zip(at)
         .map(|((icon, text), (x, w))| {
-            let p = s.piece(w, 40.0, (0.5, 1.0), |p| island(p, &s, icon, text))?;
+            let p = s.piece(Cast::Island, w, 40.0, (0.5, 1.0), |p| island(p, &s, icon, text))?;
             p.glass.move_to(s.shape(x, low - 50.0, w, 40.0, 20.0), None)?;
             p.glass.show()?;
             p.carrier.stow()?;
@@ -128,7 +131,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
         p.carrier.enter(Away { x: 0.0, y: 60.0 * k, scale: 0.8 }, s.motion.emerge(0.5), FRAME * 3 * i as u32, Duration::from_millis(160))?;
     }
     // The panel, open.
-    let big = s.piece(456.0, 520.0, (0.5, 1.0), |p| panel(p, &s))?;
+    let big = s.piece(Cast::Panel, 456.0, 520.0, (0.5, 1.0), |p| panel(p, &s))?;
     let (open, small) = (s.shape(mid - 228.0, low - 590.0, 456.0, 520.0, 26.0), s.shape(mid - 130.0, low - 290.0, 260.0, 220.0, 26.0));
     big.glass.move_to(open, None)?;
     big.glass.pop_in((w / 2.0, h), s.motion.popover())?;
@@ -149,13 +152,27 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
             }
         }
         "menu" => {
-            let m = s.piece(220.0, 180.0, (0.0, 0.0), |p| (0..4).for_each(|i| p.text("Open the folder", rect(18.0, 12.0 + i as f32 * 40.0, 180.0, 36.0), s.text(13.0, 400))))?;
+            let m = s.piece(Cast::Menu, 220.0, 180.0, (0.0, 0.0), |p| (0..4).for_each(|i| p.text("Open the folder", rect(18.0, 12.0 + i as f32 * 40.0, 180.0, 36.0), s.text(13.0, 400))))?;
             m.glass.over()?;
-            m.glass.style(&s.style, &s.pal)?;
+            m.glass.style(&s.style, &s.pal, Duration::ZERO)?;
             // Half on the panel, half beside it.
             m.glass.move_to(s.shape(mid + 120.0, low - 480.0, 220.0, 180.0, 14.0), None)?;
             m.glass.pop_in(((mid + 120.0) * k, (low - 480.0) * k), s.motion.popover())?;
             wait(end.saturating_duration_since(Instant::now()));
+        }
+        "grow" => {
+            big.glass.hide()?;
+            big.glass.fix(&big.holder, open.rect)?;
+            let from = s.shape(at[1].0, low - 50.0, at[1].1, 40.0, 20.0);
+            while Instant::now() < end {
+                big.glass.move_to(from, None)?;
+                big.glass.grow_in(s.motion.tile_time())?;
+                big.glass.move_to(open, s.motion.panel().map(|p| Spring::new(p.omega * 1.45, 0.86)))?;
+                wait(Duration::from_millis(900));
+                big.glass.move_to(from, s.motion.retreat())?;
+                big.glass.fade_out(s.motion.popover(), s.motion.popover())?;
+                wait(Duration::from_millis(600));
+            }
         }
         "parts" => parts(&s, &big, open.rect, end)?,
         "thumbs" => {
@@ -169,7 +186,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
             };
             let mut dx = 0.0;
             while Instant::now() < end {
-                t.show(&list(dx)?, 9.0 * k);
+                t.show(&list(dx)?, 9.0 * k, Coming { time: FRAME * 12, zoom: Some(((w / 2.0, 0.0), 0.8, FRAME * 12)), ..Default::default() }, &Path::default());
                 dx = (dx + 4.0) % 200.0;
                 wait(FRAME * 4);
             }
@@ -199,7 +216,7 @@ fn parts(s: &Stage, big: &Piece, at: Rect, end: Instant) -> comp::Result<()> {
     let line = Marquee::new(gfx, rect(at.x + 62.0 * k, row(2.0).y + 10.0 * k, 160.0 * k, 20.0 * k), k, text, s.text(13.0, 600))?;
     inside.InsertAtTop(&line.visual)?;
     let caret = Caret::new(gfx, pal.text)?;
-    caret.place(rect(row(3.0).x + 300.0 * k, row(3.0).y + 10.0 * k, 1.5 * k, 20.0 * k))?;
+    caret.place(rect(row(3.0).x + 300.0 * k, row(3.0).y + 10.0 * k, 1.5 * k, 20.0 * k), None)?;
     inside.InsertAtTop(&caret.visual)?;
     // A hop starts and ends at 0.
     let ground = gfx.compositor.CreateContainerVisual()?;
@@ -211,7 +228,7 @@ fn parts(s: &Stage, big: &Piece, at: Rect, end: Instant) -> comp::Result<()> {
         l.paint(28.0, 28.0, k, |p| p.fill(p.area(), 8.0, pal.accent))?;
         l.visual.SetOffset(Vector3 { X: at.x + (40.0 + i as f32 * 40.0) * k, Y: 0.0, Z: 0.0 })?;
         l.visual.SetCenterPoint(Vector3 { X: 14.0 * k, Y: 28.0 * k, Z: 0.0 })?;
-        lens.attach(&l.visual, 90.0 * k, 1.5)?;
+        lens.attach(&l.visual, 90.0 * k, 1.5, false)?;
         ground.Children()?.InsertAtTop(&l.visual)?;
         Ok(l)
     });
@@ -221,10 +238,11 @@ fn parts(s: &Stage, big: &Piece, at: Rect, end: Instant) -> comp::Result<()> {
     while Instant::now() < end {
         let r = row((i % 5) as f32);
         frame.go(r, 12.0 * k, s.motion.follow(), Duration::from_millis(120))?;
-        wave.set(&[0.2, 0.9, 0.5, 0.7, 0.3].map(|v: f32| (v + i as f32 * 0.37).fract()), Duration::from_millis(300))?;
+        let loud = |n: f32| [0.2, 0.9, 0.5, 0.7, 0.3].map(|v: f32| (v + n * 0.37).fract());
+        wave.set(&[loud(i as f32), loud(i as f32 + 0.5)], Duration::from_millis(300))?;
         lens.follow(at.x + (40.0 + (i * 23 % 200) as f32) * k)?;
-        play::hop(&icons[i % 5].visual, 14.0 * k, s.motion.hop())?;
-        let light = play::bloom(gfx, r, 12.0 * k, (r.x + 40.0 * k, r.cy()), pal.accent.alpha(0.5), s.motion.bloom())?;
+        play::hop(&icons[i % 5].visual, (0.0, -14.0 * k), s.motion.hop())?;
+        let light = play::bloom(gfx, r, 12.0 * k, (2.0 * k, s.motion.feedback()), (r.x + 40.0 * k, r.cy()), pal.accent.alpha(0.5), s.motion.bloom())?;
         inside.InsertAtTop(&light)?;
         wait(Duration::from_millis(400));
         inside.Remove(&light)?;

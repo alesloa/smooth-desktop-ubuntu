@@ -1,6 +1,7 @@
 //! A second, tiny process that waits for the first one to end. The extension puts GNOME back as it was, however
-//! that happens; this one brings Smooth back after a crash.
-use crate::install::exe;
+//! that happens; this one gives back the settings that were ours (`instead.rs`), and brings Smooth back after a crash.
+use crate::install::{self, exe};
+use crate::instead;
 use smooth_platform::util;
 use std::fs::File;
 use std::io::IsTerminal;
@@ -47,11 +48,17 @@ pub fn detach(pid: u32) {
 /// The guard itself.
 pub fn watch(pid: u32) {
     // An update gives the file another name while we wait.
-    let exe = exe();
-    let Some(p) = open(pid) else { return };
+    let (exe, installed) = (exe(), install::installed());
+    let give_back = || {
+        if installed {
+            instead::give_back_if(|| !running());
+        }
+    };
+    let Some(p) = open(pid) else { return give_back() };
     let started = util::now();
     wait(&p, None);
     let (status, lived) = (status(&p, pid), util::now() - started);
+    give_back();
     // Come back after a crash, but not in circles, and not when somebody ended it on purpose.
     if !status.is_some_and(crashed) || lived <= 60 {
         return;

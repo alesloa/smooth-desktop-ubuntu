@@ -4,9 +4,9 @@ use serde_json::Value;
 use std::fmt;
 
 /// Where releases come from.
-pub const REPO: &str = "fursonek/smooth";
-/// The file of a release that is the program.
-const FILE: &str = "smooth-x86_64-linux";
+pub const REPO: &str = "alesloa/smooth-desktop-ubuntu";
+/// The files of a release that are the programs: the bar, the file manager and the task manager.
+pub const FILES: [&str; 3] = ["smooth-x86_64-linux", "smooth-files-x86_64-linux", "smooth-tasks-x86_64-linux"];
 /// Nothing this program has a reason to be bigger than.
 pub const LARGEST: u64 = 64 << 20;
 
@@ -41,38 +41,40 @@ pub enum Note {
 pub struct Release {
     pub version: Version,
     pub notes: Vec<Note>,
+    pub page: String,
+    /// One for each of `FILES`, in that order.
+    pub files: Vec<Asset>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asset {
     /// Where the program can be fetched, and the same for somebody who has signed in.
     pub url: String,
     pub api: String,
     pub size: u64,
     /// SHA-256 in small hexadecimal letters.
     pub sum: String,
-    pub page: String,
 }
 
-/// The answer of `/repos/…/releases/latest`. A release that lacks anything needed to check the file is none.
+fn text(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+}
+/// The answer of `/repos/…/releases/latest`. A release that lacks a program, or anything needed to check one, is none.
 pub fn read(json: &str) -> Option<Release> {
     let v: Value = serde_json::from_str(json).ok()?;
-    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     if ["draft", "prerelease"].iter().any(|k| v.get(k).and_then(Value::as_bool).unwrap_or(false)) {
         return None;
     }
-    let file = v.get("assets")?.as_array()?.iter().find(|a| text(a, "name") == FILE)?;
-    let digest = text(file, "digest").to_lowercase();
-    let r = Release {
-        version: Version::parse(&text(&v, "tag_name"))?,
-        notes: notes(&text(&v, "body")),
-        url: text(file, "browser_download_url"),
-        api: text(file, "url"),
-        size: file.get("size")?.as_u64()?,
-        sum: digest.strip_prefix("sha256:")?.into(),
-        page: text(&v, "html_url"),
-    };
-    let ours = r.url.starts_with(&format!("https://github.com/{REPO}/releases/download/"))
-        && r.api.starts_with(&format!("https://api.github.com/repos/{REPO}/releases/assets/"))
-        && r.page.starts_with(&format!("https://github.com/{REPO}/releases/"));
-    let whole = r.sum.len() == 64 && r.sum.bytes().all(|b| b.is_ascii_hexdigit()) && (1..=LARGEST).contains(&r.size);
-    (ours && whole).then_some(r)
+    let all = v.get("assets")?.as_array()?;
+    let files = FILES.iter().map(|f| asset(all.iter().find(|a| text(a, "name") == *f)?)).collect::<Option<_>>()?;
+    let r = Release { version: Version::parse(&text(&v, "tag_name"))?, notes: notes(&text(&v, "body")), page: text(&v, "html_url"), files };
+    r.page.starts_with(&format!("https://github.com/{REPO}/releases/")).then_some(r)
+}
+fn asset(v: &Value) -> Option<Asset> {
+    let digest = text(v, "digest").to_lowercase();
+    let a = Asset { url: text(v, "browser_download_url"), api: text(v, "url"), size: v.get("size")?.as_u64()?, sum: digest.strip_prefix("sha256:")?.into() };
+    let ours = a.url.starts_with(&format!("https://github.com/{REPO}/releases/download/")) && a.api.starts_with(&format!("https://api.github.com/repos/{REPO}/releases/assets/"));
+    let whole = a.sum.len() == 64 && a.sum.bytes().all(|b| b.is_ascii_hexdigit()) && (1..=LARGEST).contains(&a.size);
+    (ours && whole).then_some(a)
 }
 
 /// The Markdown of a release as plain lines.
@@ -154,14 +156,17 @@ mod tests {
     use super::*;
 
     fn answer(change: impl Fn(&mut Value)) -> Option<Release> {
+        let file = |(i, name): (usize, &&str)| {
+            serde_json::json!({
+                "name": name, "size": 3000000 + i, "digest": "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+                "url": format!("https://api.github.com/repos/{REPO}/releases/assets/{i}"),
+                "browser_download_url": format!("https://github.com/{REPO}/releases/download/v0.3.0/{name}"),
+            })
+        };
         let mut v = serde_json::json!({
-            "tag_name": "v0.3.0", "draft": false, "prerelease": false, "html_url": "https://github.com/fursonek/smooth/releases/tag/v0.3.0",
+            "tag_name": "v0.3.0", "draft": false, "prerelease": false, "html_url": format!("https://github.com/{REPO}/releases/tag/v0.3.0"),
             "body": "## New\r\n\r\n- **Updates** from the [program](https://x.y/z) itself,\r\n  with `notes`\r\n* Second\r\n\r\nThanks!\r\n",
-            "assets": [{
-                "name": "smooth-x86_64-linux", "size": 3000000, "digest": "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
-                "url": "https://api.github.com/repos/fursonek/smooth/releases/assets/1",
-                "browser_download_url": "https://github.com/fursonek/smooth/releases/download/v0.3.0/smooth-x86_64-linux",
-            }],
+            "assets": FILES.iter().enumerate().rev().map(file).collect::<Vec<_>>(),
         });
         change(&mut v);
         read(&v.to_string())
@@ -180,22 +185,27 @@ mod tests {
     #[test]
     fn a_release() {
         let r = answer(|_| {}).unwrap();
-        assert_eq!((r.version, r.size), (Version(0, 3, 0), 3_000_000));
-        assert!(r.sum.starts_with("ba7816bf"));
+        assert_eq!(r.version, Version(0, 3, 0));
+        // In the order of the names, however they come.
+        assert_eq!(r.files.iter().map(|f| f.size).collect::<Vec<_>>(), [3_000_000, 3_000_001, 3_000_002]);
+        assert!(r.files.iter().zip(FILES).all(|(f, name)| f.url.ends_with(name) && f.sum.starts_with("ba7816bf")));
         assert_eq!(r.notes, [Note::Head("New".into()), Note::Item("Updates from the program itself, with notes".into()), Note::Item("Second".into()), Note::Text("Thanks!".into())]);
     }
     /// Whatever cannot be checked, or comes from somewhere else, is not offered.
     #[test]
     fn not_a_release() {
         assert_eq!(answer(|v| v["prerelease"] = true.into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["name"] = "smooth-aarch64-linux".into()), None);
-        // The program for Windows, which has the same version.
-        assert_eq!(answer(|v| v["assets"][0]["name"] = "smooth.exe".into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["digest"] = Value::Null), None);
-        assert_eq!(answer(|v| v["assets"][0]["digest"] = "sha256:12".into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["size"] = (1u64 << 40).into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/fursonek/smooth-shell/releases/download/v0.3.0/smooth-x86_64-linux".into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "http://github.com/fursonek/smooth/releases/download/v0.3.0/smooth-x86_64-linux".into()), None);
+        for i in 0..FILES.len() {
+            assert_eq!(answer(|v| v["assets"][i]["name"] = "smooth-aarch64-linux".into()), None);
+            // The program for Windows, which has the same version.
+            assert_eq!(answer(|v| v["assets"][i]["name"] = "smooth.exe".into()), None);
+            assert_eq!(answer(|v| v["assets"][i]["digest"] = Value::Null), None);
+            assert_eq!(answer(|v| v["assets"][i]["digest"] = "sha256:12".into()), None);
+            assert_eq!(answer(|v| v["assets"][i]["size"] = (1u64 << 40).into()), None);
+            let from = |s: &str| Value::from(format!("{s}/releases/download/v0.3.0/smooth-x86_64-linux"));
+            assert_eq!(answer(|v| v["assets"][i]["browser_download_url"] = from(&format!("https://github.com/{REPO}-shell"))), None);
+            assert_eq!(answer(|v| v["assets"][i]["browser_download_url"] = from(&format!("http://github.com/{REPO}"))), None);
+        }
         assert_eq!(read(r#"{"message": "Not Found"}"#), None);
     }
     #[test]

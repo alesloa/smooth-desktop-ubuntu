@@ -7,9 +7,10 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Battery {
@@ -135,6 +136,8 @@ pub struct Screen {
 pub enum Cmd {
     Refresh,
     Set(isize, f32),
+    /// GNOME has made a screen brighter or darker.
+    Changed,
 }
 
 /// A screen as the extension tells it.
@@ -232,30 +235,87 @@ fn level(p: &Place, set: Option<f32>) -> Option<f32> {
     own.or_else(|| external(&p.cables, set))
 }
 
+/// Does anything show that a screen was turned up or down with its own buttons? If not, nobody asks for it.
+pub static WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// When to ask the screens on a cable again. They say nothing by themselves, and asking them is slow and keeps a
+/// processor waiting. Whoever is turning one up or down is followed closely, and with nobody there it has time.
+fn again(turned: Option<Duration>, idle: bool) -> Duration {
+    Duration::from_millis(match turned {
+        Some(t) if t.as_secs() < 8 => 500,
+        _ if idle => 15_000,
+        _ => 3_500,
+    })
+}
+/// The levels of these screens where they are others than before.
+fn news(screens: &mut [Screen], now: impl Fn(isize) -> Option<f32>) -> bool {
+    let mut changed = false;
+    for s in screens {
+        if let Some(v) = now(s.monitor).filter(|v| (v - s.level).abs() >= 0.009) {
+            (s.level, changed) = (v, true);
+        }
+    }
+    changed
+}
+
 pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
     let (tx, rx) = channel::<Cmd>();
+    let told = tx.clone();
+    bridge::on("light.changed", move |_, _| {
+        let _ = told.send(Cmd::Changed);
+    });
     crate::util::thread("brightness", move || {
-        while let Ok(first) = rx.recv() {
+        let ask = || places(&bridge::call("light.list", Value::Null).unwrap_or_default());
+        let mut screens: Vec<Screen> = vec![];
+        // Those that only their own cable tells about.
+        let mut cabled: Vec<Place> = vec![];
+        // When somebody last turned a knob of the screen itself.
+        let mut turned: Option<Instant> = None;
+        loop {
+            let first = if cabled.is_empty() {
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else if WATCHED.load(Relaxed) {
+                rx.recv_timeout(again(turned.map(|t| t.elapsed()), crate::util::idle_for(Duration::from_secs(45))))
+            } else {
+                rx.recv_timeout(Duration::from_secs(5))
+            };
+            let first = match first {
+                Ok(c) => c,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    if WATCHED.load(Relaxed) && news(&mut screens, |m| external(&cabled.iter().find(|p| p.monitor == m)?.cables, None)) {
+                        turned = Some(Instant::now());
+                        post(screens.clone());
+                    }
+                    continue;
+                }
+            };
             // A dragged slider sends many values; only the last one for each screen matters.
-            let (mut look, mut set) = (false, vec![]);
+            let (mut look, mut told, mut set) = (false, false, vec![]);
             for c in std::iter::once(first).chain(rx.try_iter()) {
                 match c {
                     Cmd::Refresh => look = true,
+                    Cmd::Changed => told = true,
                     Cmd::Set(m, v) => {
                         set.retain(|s: &(isize, f32)| s.0 != m);
                         set.push((m, v.clamp(0.0, 1.0)));
                     }
                 }
             }
-            let ask = || places(&bridge::call("light.list", Value::Null).unwrap_or_default());
             let all = ask();
             for (m, v) in set {
-                if let Some(p) = all.iter().find(|p| p.monitor == m) {
-                    level(p, Some(v));
+                if all.iter().find(|p| p.monitor == m).and_then(|p| level(p, Some(v))).is_some() {
+                    // What we have set ourselves is no news.
+                    screens.iter_mut().filter(|s| s.monitor == m).for_each(|s| s.level = v);
                 }
             }
             if look {
-                post(ask().iter().filter_map(|p| Some(Screen { monitor: p.monitor, level: level(p, None)? })).collect());
+                let all = ask();
+                screens = all.iter().filter_map(|p| Some(Screen { monitor: p.monitor, level: level(p, None)? })).collect();
+                cabled = all.into_iter().filter(|p| p.level.is_none() && screens.iter().any(|s| s.monitor == p.monitor)).collect();
+                post(screens.clone());
+            } else if told && news(&mut screens, |m| all.iter().find(|p| p.monitor == m)?.level) {
+                post(screens.clone());
             }
         }
     });
@@ -313,6 +373,15 @@ mod tests {
         assert_eq!((p.len(), places(&Value::Null).len()), (2, 0));
     }
 
+    #[test]
+    fn a_screen_is_asked_as_often_as_it_is_worth() {
+        let secs = |n| Some(Duration::from_secs(n));
+        assert_eq!([again(None, false), again(secs(2), true), again(secs(9), false), again(None, true)].map(|d| d.as_millis()), [3500, 500, 3500, 15000]);
+        let mut s = vec![Screen { monitor: 1, level: 0.5 }, Screen { monitor: 2, level: 0.5 }];
+        assert!(!news(&mut s, |_| Some(0.504)) && !news(&mut s, |_| None), "the same, and one that does not answer");
+        assert!(news(&mut s, |m| Some(if m == 2 { 0.7 } else { 0.5 })));
+        assert_eq!((s[0].level, s[1].level), (0.5, 0.7));
+    }
     /// A monitor on a wire: 0x32 of 0x64, and deaf for the first messages.
     struct Desk {
         deaf: u8,

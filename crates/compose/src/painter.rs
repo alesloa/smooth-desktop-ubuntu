@@ -1,16 +1,36 @@
 //! A small vocabulary for drawing interface: rounded boxes, text, icons, rings, charts.
 //! All coordinates are device-independent pixels.
 use crate::glyphs;
-use cairo::{Antialias, Filter, FontOptions, Format, HintMetrics, HintStyle, ImageSurface, LineCap, LineJoin};
+use cairo::{Antialias, Filter, FontOptions, Format, HintMetrics, HintStyle, ImageSurface, LineCap, LineJoin, Operator};
 use pango::prelude::*;
 use pango::SCALE;
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+
+thread_local!(static CORNERS: Cell<f32> = const { Cell::new(1.0) });
+/// How round corners are: 1 is as they were designed, 0 is square.
+pub fn set_corners(part: f32) {
+    CORNERS.set(part.clamp(0.0, 1.0));
+}
+pub fn corners() -> f32 {
+    CORNERS.get()
+}
+/// Corners of `radius` on a box of that size, as round as the user likes them. A circle stays one, and so does what is as
+/// thin as a switch, a line or a dot.
+pub fn rounded(a: Rect, radius: f32) -> f32 {
+    let (part, least) = (corners(), a.w.min(a.h));
+    let whole = radius * 2.0 >= least - 0.5;
+    if part >= 1.0 || least <= 12.0 || whole && (least <= 26.0 || (a.w - a.h).abs() < 1.0) {
+        radius
+    } else {
+        radius.min(least / 2.0) * part
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Align {
@@ -50,6 +70,10 @@ pub struct Shared {
     /// The language of the texts. It decides which typeface stands in for signs that the chosen one does not have.
     locale: RefCell<String>,
     widths: RefCell<Widths>,
+    /// Where the ink of an icon is at a size of 64, from the point it is written at.
+    shapes: RefCell<HashMap<char, Rect>>,
+    /// Coloured signs, by their size in tenths of a pixel.
+    signs: RefCell<HashMap<(String, u32), Option<Rc<Bitmap>>>>,
     /// Texts that did not fit where they were drawn, once somebody asked for them.
     cut: RefCell<Option<std::collections::BTreeSet<String>>>,
     /// Last, so that everything above is gone before the next thread starts.
@@ -111,6 +135,8 @@ impl Shared {
             family: RefCell::new(crate::fonts::TEXT.into()),
             locale: Default::default(),
             widths: Default::default(),
+            shapes: Default::default(),
+            signs: Default::default(),
             cut: Default::default(),
             _turn: turn,
         }
@@ -138,6 +164,7 @@ impl Shared {
     }
     /// Forget what is only kept for speed.
     pub(crate) fn trim(&self) {
+        self.signs.borrow_mut().clear();
         self.contexts.borrow_mut().clear();
         self.widths.borrow_mut().clear();
     }
@@ -225,12 +252,20 @@ impl Shared {
     }
 }
 
+enum Data {
+    Plain(Vec<u8>),
+    /// Packing it made it hardly smaller.
+    Incompressible(Vec<u8>),
+    /// Deflated. What was painted keeps its own copy, so these pixels are only needed when it is painted again.
+    Packed(Vec<u8>),
+}
+
 /// An image in main memory.
 pub struct Bitmap {
     pub w: u32,
     pub h: u32,
     /// Premultiplied BGRA.
-    pub bgra: Vec<u8>,
+    data: RefCell<Data>,
     small: RefCell<Vec<Rc<Bitmap>>>,
 }
 
@@ -240,7 +275,35 @@ const SIZES: usize = 3;
 impl Bitmap {
     pub fn new(w: u32, h: u32, bgra: Vec<u8>) -> Rc<Bitmap> {
         assert_eq!(bgra.len(), (w * h * 4) as usize);
-        Rc::new(Bitmap { w, h, bgra, small: Default::default() })
+        Rc::new(Bitmap { w, h, data: RefCell::new(Data::Plain(bgra)), small: Default::default() })
+    }
+    /// Take less memory until it is painted again. Loses nothing.
+    pub fn pack(&self) {
+        let mut data = self.data.borrow_mut();
+        if let Data::Plain(p) = &mut *data {
+            let mut small = miniz_oxide::deflate::compress_to_vec(p, 1);
+            small.shrink_to_fit();
+            *data = if small.len() < p.len() / 4 * 3 {
+                Data::Packed(small)
+            } else {
+                p.shrink_to_fit();
+                Data::Incompressible(std::mem::take(p))
+            };
+        }
+    }
+    /// Forget the sizes it was painted in.
+    pub fn release_upload(&self) {
+        self.small.borrow_mut().clear();
+    }
+    fn with<T>(&self, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        match &*self.data.borrow() {
+            Data::Plain(p) | Data::Incompressible(p) => Some(f(p)),
+            Data::Packed(s) => {
+                let size = (self.w * self.h * 4) as usize;
+                let p = miniz_oxide::inflate::decompress_to_vec_with_limit(s, size).ok().filter(|p| p.len() == size)?;
+                Some(f(&p))
+            }
+        }
     }
     /// The same with fewer pixels. Making one takes long, and icons are painted again whenever the pointer moves over
     /// them, so the last ones are kept.
@@ -249,11 +312,13 @@ impl Bitmap {
         if let Some(b) = all.iter().find(|b| (b.w, b.h) == (w, h)) {
             return Some(b.clone());
         }
-        let px = crate::gfx::onto(w, h, |cr| {
-            if picture(cr, &self.bgra, self.w, self.h, rect(0.0, 0.0, w as f32, h as f32), Filter::Good) {
-                let _ = cr.paint();
-            }
-        });
+        let px = self.with(|bgra| {
+            crate::gfx::onto(w, h, |cr| {
+                if picture(cr, bgra, self.w, self.h, rect(0.0, 0.0, w as f32, h as f32), Filter::Good) {
+                    let _ = cr.paint();
+                }
+            })
+        })?;
         let b = Bitmap::new(w, h, px.ok()?);
         if all.len() == SIZES {
             all.remove(0);
@@ -261,6 +326,38 @@ impl Bitmap {
         all.push(b.clone());
         Some(b)
     }
+}
+
+/// The part of a square picture with sides of `n` that has anything on it, `by` times as small. What there is lies in its middle.
+fn shrink(bgra: &[u8], n: usize, by: usize) -> Option<(usize, usize, Vec<u8>)> {
+    let ink = |x: usize, y: usize| bgra[(y * n + x) * 4 + 3] > 24;
+    let xs: Vec<usize> = (0..n).filter(|&x| (0..n).any(|y| ink(x, y))).collect();
+    let ys: Vec<usize> = (0..n).filter(|&y| (0..n).any(|x| ink(x, y))).collect();
+    let span = |v: &[usize]| {
+        let (a, b) = (*v.first()?, *v.last()? + 1);
+        let small = (b - a).div_ceil(by);
+        Some((a as isize - (small * by - (b - a)) as isize / 2, small))
+    };
+    let ((x0, w), (y0, h)) = (span(&xs)?, span(&ys)?);
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0usize; 4];
+            for j in 0..by {
+                for i in 0..by {
+                    let (px, py) = (x0 + (x * by + i) as isize, y0 + (y * by + j) as isize);
+                    if (0..n as isize).contains(&px) && (0..n as isize).contains(&py) {
+                        let at = (py as usize * n + px as usize) * 4;
+                        for (s, v) in sum.iter_mut().zip(&bgra[at..at + 4]) {
+                            *s += *v as usize;
+                        }
+                    }
+                }
+            }
+            out.extend(sum.map(|s| ((s + by * by / 2) / (by * by)) as u8));
+        }
+    }
+    Some((w, h, out))
 }
 
 /// Makes `px` the source of `cr`, stretched over `to`.
@@ -297,12 +394,14 @@ pub struct Painter<'a> {
     /// What can be seen of the area; anything outside is not worth drawing.
     seen: Rect,
     clips: Vec<Rect>,
+    /// The boxes that were filled last.
+    boxes: Cell<[Rect; 4]>,
 }
 
 impl<'a> Painter<'a> {
     /// `cr` has to measure in device-independent pixels already, `scale` of its own to each.
     pub(crate) fn new(cr: &'a cairo::Context, shared: &'a Shared, scale: f32, size: (f32, f32)) -> Self {
-        Self { cr, shared, scale, size, seen: rect(0.0, 0.0, size.0, size.1), clips: vec![] }
+        Self { cr, shared, scale, size, seen: rect(0.0, 0.0, size.0, size.1), clips: vec![], boxes: Cell::new([rect(0.0, 0.0, 0.0, 0.0); 4]) }
     }
     pub fn shared(&self) -> &'a Shared {
         self.shared
@@ -334,7 +433,7 @@ impl<'a> Painter<'a> {
         }
         let _ = self.cr.set_source(&g);
     }
-    fn rounded(&self, a: Rect, radius: f32) {
+    fn outline(&self, a: Rect, radius: f32) {
         let q = radius.min(a.w / 2.0).min(a.h / 2.0) as f64;
         let (x, y, r, b) = (a.x as f64, a.y as f64, a.right() as f64, a.bottom() as f64);
         self.cr.new_path();
@@ -351,20 +450,35 @@ impl<'a> Painter<'a> {
         if col.a <= 0.0 || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
             return;
         }
+        let [_, x, y, z] = self.boxes.get();
+        self.boxes.set([x, y, z, a]);
         self.color(col);
-        self.rounded(a, radius);
+        self.outline(a, rounded(a, radius));
         self.fill_path();
+    }
+    /// Whether a box of just this shape was painted a moment ago.
+    pub fn boxed(&self, a: Rect) -> bool {
+        self.boxes.get().contains(&a)
+    }
+    /// A part of `whole`, with the corners that has.
+    pub fn fill_part(&self, a: Rect, whole: Rect, radius: f32, col: Color) {
+        if a.w > 0.0 && a.h > 0.0 {
+            self.color(col);
+            self.outline(a, rounded(whole, radius));
+            self.fill_path();
+        }
     }
     pub fn fill_gradient(&self, a: Rect, radius: f32, stops: &[(f32, Color)], horizontal: bool) {
         let end = if horizontal { (a.right(), a.y) } else { (a.x, a.bottom()) };
         self.gradient(stops, (a.x, a.y), end);
-        self.rounded(a, radius);
+        self.outline(a, rounded(a, radius));
         self.fill_path();
     }
     pub fn stroke(&self, a: Rect, radius: f32, width: f32, col: Color) {
+        let radius = rounded(a, radius);
         let a = a.inset(width / 2.0, width / 2.0);
         self.color(col);
-        self.rounded(a, (radius - width / 2.0).max(0.0));
+        self.outline(a, (radius - width / 2.0).max(0.0));
         self.cr.set_line_width(width as f64);
         self.cr.set_line_join(LineJoin::Miter);
         let _ = self.cr.stroke();
@@ -374,6 +488,34 @@ impl<'a> Painter<'a> {
         self.cr.new_path();
         self.cr.arc(x as f64, y as f64, radius as f64, 0.0, TAU);
         self.fill_path();
+    }
+    /// A small cross. The one of the icon font lands between pixels when it is this small, and looks crooked.
+    pub fn cross(&self, x: f32, y: f32, half: f32, width: f32, col: Color) {
+        self.color(col);
+        self.cr.new_path();
+        for s in [half, -half] {
+            self.cr.move_to((x - half) as f64, (y - s) as f64);
+            self.cr.line_to((x + half) as f64, (y + s) as f64);
+        }
+        self.stroke_path(width);
+    }
+    /// A filled shape whose corners are made round by a rim of `soft`.
+    pub fn polygon(&self, points: &[(f32, f32)], soft: f32, col: Color) {
+        if points.is_empty() {
+            return;
+        }
+        self.color(col);
+        self.cr.new_path();
+        points.iter().for_each(|p| self.cr.line_to(p.0 as f64, p.1 as f64));
+        self.cr.close_path();
+        let _ = self.cr.fill_preserve();
+        self.stroke_path(soft);
+    }
+    /// The same shape taken out of what is painted so far, so that the glass shows there.
+    pub fn cut(&self, points: &[(f32, f32)], soft: f32) {
+        self.cr.set_operator(Operator::DestOut);
+        self.polygon(points, soft, Color::WHITE);
+        self.cr.set_operator(Operator::Over);
     }
     /// An arc from twelve o'clock, clockwise; `from` and `to` in 0..=1.
     #[allow(clippy::too_many_arguments)]
@@ -517,6 +659,46 @@ impl<'a> Painter<'a> {
             let _ = self.cr.restore();
         }
     }
+    /// A coloured sign with what is seen of it in the middle of `a`. It is drawn several times as large, and each pixel is the
+    /// mean of what falls on it: a typeface of pictures is hardly smoothed at a size this small.
+    pub fn sign(&self, s: &str, a: Rect, size: f32) {
+        if !self.sees(a) {
+            return;
+        }
+        let px = size * self.scale;
+        let key = (s.to_string(), (px * 10.0).round() as u32);
+        let known = self.shared.signs.borrow().get(&key).cloned();
+        let sign = known.unwrap_or_else(|| {
+            const FINE: usize = 6;
+            let n = (px * 2.0).ceil() as usize * FINE;
+            let large = crate::gfx::onto(n as u32, n as u32, |cr| {
+                let p = Painter::new(cr, self.shared, 1.0, (n as f32, n as f32));
+                p.text(s, p.area(), TextStyle { size: px * FINE as f32, weight: 400, color: Color::WHITE, align: Align::Center, wrap: false });
+            });
+            let made = large.ok().and_then(|b| shrink(&b, n, FINE)).map(|(w, h, b)| Bitmap::new(w as u32, h as u32, b));
+            self.shared.signs.borrow_mut().insert(key, made.clone());
+            made
+        });
+        let Some(b) = sign else { return };
+        let (w, h) = (b.w as f32 / self.scale, b.h as f32 / self.scale);
+        // On whole pixels, or it would be blurred again.
+        let (x, y) = self.cr.user_to_device((a.cx() - w / 2.0) as f64, (a.cy() - h / 2.0) as f64);
+        let Ok((x, y)) = self.cr.device_to_user(x.round(), y.round()) else { return };
+        if self.cr.save().is_ok() {
+            let to = rect(x as f32, y as f32, w, h);
+            if b.with(|px| {
+                picture(self.cr, px, b.w, b.h, to, Filter::Nearest) && {
+                    self.outline(to, 0.0);
+                    self.cr.fill().is_ok()
+                }
+            })
+            .is_none()
+            {
+                self.cr.new_path();
+            }
+            let _ = self.cr.restore();
+        }
+    }
     pub fn measure(&self, s: &str, size: f32, weight: u16) -> f32 {
         self.shared.measure(s, size, weight, None).0
     }
@@ -540,6 +722,31 @@ impl<'a> Painter<'a> {
             pangocairo::functions::show_layout_line(cr, &line);
         });
     }
+    /// An icon whose ink is exactly in the middle of `a`, wherever that is between the pixels. Letters are put on whole
+    /// pixels, and icons do not sit in the middle of their letter, which shows inside of a round highlight.
+    pub fn icon_mid(&self, glyph: char, a: Rect, size: f32, col: Color) {
+        if !self.sees(a) {
+            return;
+        }
+        let Some(s) = glyphs::sign(glyph) else { return };
+        let (em, face) = (size * s.grow, if s.filled { crate::fonts::ICONS_FILLED } else { crate::fonts::ICONS });
+        let lay = |scale: f32, size: f32| self.shared.lay(scale, s.at.encode_utf8(&mut [0; 4]), face, size, 400);
+        let known = self.shared.shapes.borrow().get(&glyph).copied();
+        let ink = known.or_else(|| {
+            let i = lay(1.0, 64.0).line_readonly(0)?.extents().0;
+            let i = rect(length(i.x()), length(i.y()), length(i.width()), length(i.height()));
+            self.shared.shapes.borrow_mut().insert(glyph, i);
+            Some(i)
+        });
+        // A line is nothing without its layout.
+        let l = lay(self.scale, em);
+        let (Some(ink), Some(line)) = (ink.filter(|i| i.w > 0.0 && i.h > 0.0), l.line_readonly(0)) else { return self.icon(glyph, a, size, col) };
+        let k = em / 64.0;
+        self.letters(a.center(ink.w * k + 2.0, ink.h * k + 2.0), col, |cr| {
+            cr.move_to((a.cx() - ink.cx() * k) as f64, (a.cy() - ink.cy() * k) as f64);
+            pangocairo::functions::show_layout_line(cr, &line);
+        });
+    }
     fn paint_image(&self, b: &Bitmap, a: Rect, k: f32, radius: f32, opacity: f32) {
         // A scale of nothing cannot be undone, and cairo would not paint anything after it.
         if !(k > 0.0 && k.is_finite()) || self.cr.save().is_err() {
@@ -549,21 +756,23 @@ impl<'a> Painter<'a> {
         let pixels = |v: f32| (v * self.scale).round().max(1.0) as u32;
         let small = if k * self.scale < 0.9 { b.small(pixels(to.w), pixels(to.h)) } else { None };
         let b = small.as_deref().unwrap_or(b);
-        if picture(self.cr, &b.bgra, b.w, b.h, to, Filter::Good) {
-            self.rounded(a, radius);
-            if opacity >= 1.0 {
-                self.fill_path();
-            } else {
-                self.cr.clip();
-                let _ = self.cr.paint_with_alpha(opacity as f64);
+        b.with(|px| {
+            if picture(self.cr, px, b.w, b.h, to, Filter::Good) {
+                self.outline(a, radius);
+                if opacity >= 1.0 {
+                    self.fill_path();
+                } else {
+                    self.cr.clip();
+                    let _ = self.cr.paint_with_alpha(opacity as f64);
+                }
             }
-        }
+        });
         let _ = self.cr.restore();
     }
     /// The image covering `a` (cropped, never stretched), with rounded corners.
     pub fn image(&self, b: &Bitmap, a: Rect, radius: f32, opacity: f32) {
         if self.sees(a) {
-            self.paint_image(b, a, (a.w / b.w as f32).max(a.h / b.h as f32), radius, opacity);
+            self.paint_image(b, a, (a.w / b.w as f32).max(a.h / b.h as f32), rounded(a, radius), opacity);
         }
     }
     /// The whole image inside `a`, keeping its shape.
@@ -607,7 +816,7 @@ impl<'a> Painter<'a> {
         if bgra.len() == (w * h * 4) as usize && self.cr.save().is_ok() {
             let all = rect(0.0, 0.0, w as f32 / self.scale, h as f32 / self.scale);
             if picture(self.cr, bgra, w, h, all, Filter::Nearest) {
-                self.rounded(all, 0.0);
+                self.outline(all, 0.0);
                 self.fill_path();
             }
             let _ = self.cr.restore();
@@ -695,6 +904,14 @@ mod tests {
         assert_eq!(sh.char_at("", 20.0, 400, 3.0), 0);
     }
     #[test]
+    fn a_text_is_as_long_on_every_screen() {
+        let sh = Shared::new();
+        for t in ["Fri 1", "Fri 10", "1 1", "20.4 GB", "10:52"] {
+            let [one, two] = [1.0, 2.0].map(|k| sh.size(&sh.layout(k, t, 13.0, 400, None), 13.0).0);
+            assert!((one - two).abs() < SLACK, "{t}: {one} {two}");
+        }
+    }
+    #[test]
     fn long_texts_are_cut() {
         let gfx = Gfx::new().unwrap();
         let w = gfx.shared.measure("Meet at the north entrance", 13.0, 400, None).0;
@@ -760,7 +977,10 @@ mod tests {
         let noto = Shared::new();
         noto.set_family("Noto Sans");
         let there = noto.measure("Привет", 16.0, 400, None).0 / 16.0;
-        assert!(!noto.has_family("Noto Sans") || (wide("Привет") / there - 0.94).abs() < 0.01, "{} {there}", wide("Привет"));
+        // Somebody may have chosen another typeface for all programs, which then stands in.
+        let l = gfx.shared.layout(1.0, "Привет", 16.0, 400, None);
+        let stands_in = l.line_readonly(0).and_then(|l| Some(l.runs().first()?.item().analysis().font().describe().family()?.to_string()));
+        assert!(stands_in.as_deref() != Some("Noto Sans") || (wide("Привет") / there - 0.94).abs() < 0.01, "{} {there}", wide("Привет"));
         // The same number is written differently in Japan and in China.
         let bone = |tag: &str| {
             gfx.shared.set_locale(tag);
@@ -785,7 +1005,7 @@ mod tests {
         let b = Bitmap::new(4, 4, half.repeat(16));
         assert_eq!(paint(4, 4, 1.0, |p| p.image(&b, p.area(), 0.0, 1.0)), half.repeat(16));
         assert_eq!(paint(8, 8, 2.0, |p| p.image_fit(&b, p.area(), 1.0)), half.repeat(64));
-        assert_eq!(paint(4, 4, 1.0, |p| p.raw(4, 4, &b.bgra)), half.repeat(16));
+        assert_eq!(paint(4, 4, 1.0, |p| p.raw(4, 4, &half.repeat(16))), half.repeat(16));
         let faint = paint(4, 4, 1.0, |p| p.image(&b, p.area(), 0.0, 0.5));
         assert!(faint.chunks_exact(4).all(|p| p[3].abs_diff(64) <= 1 && p[2].abs_diff(15) <= 1), "{:?}", &faint[..4]);
         // Large ones get small without holes: a chequerboard becomes grey.
@@ -830,5 +1050,77 @@ mod tests {
             p.fill(p.area(), 0.0, WHITE);
         });
         assert!(px.iter().all(|v| *v == 255));
+    }
+    #[test]
+    fn corners_are_as_round_as_the_user_likes() {
+        let wide = rect(0.0, 0.0, 200.0, 60.0);
+        assert_eq!(rounded(wide, 14.0), 14.0);
+        set_corners(0.5);
+        assert_eq!((rounded(wide, 14.0), rounded(wide, 99.0)), (7.0, 15.0));
+        assert_eq!(rounded(rect(0.0, 0.0, 40.0, 22.0), 11.0), 11.0, "a switch stays one");
+        assert_eq!(rounded(rect(0.0, 0.0, 60.0, 60.0), 30.0), 30.0, "and a circle");
+        set_corners(0.0);
+        let px = paint(40, 40, 1.0, |p| p.fill(p.area(), 12.0, WHITE));
+        set_corners(1.0);
+        assert!(px.iter().all(|v| *v == 255));
+        assert_eq!(paint(40, 40, 1.0, |p| p.fill(p.area(), 12.0, WHITE))[3], 0);
+    }
+    #[test]
+    fn a_smaller_picture_is_the_mean_of_the_large_one_around_its_ink() {
+        let n = 24;
+        let mut b = vec![0u8; n * n * 4];
+        // 10 wide and 4 high, not in the middle.
+        for y in 3..7 {
+            for x in 11..21 {
+                b[(y * n + x) * 4..][..4].copy_from_slice(&[200, 100, 0, 255]);
+            }
+        }
+        let (w, h, s) = shrink(&b, n, 4).unwrap();
+        assert_eq!((w, h), (3, 1));
+        assert_eq!((s[3], s[7], s[11]), (191, 255, 191), "as much is missing on the left as on the right");
+        assert_eq!(s[4..8], [200, 100, 0, 255]);
+        assert!(shrink(&vec![0; n * n * 4], n, 4).is_none());
+    }
+    #[test]
+    fn packed_pictures_are_the_same_again() {
+        let bgra: Vec<u8> = (0..64 * 64 * 4).map(|i: u32| if i % 1024 < 600 { 0 } else { (i * 7 % 251) as u8 }).collect();
+        let b = Bitmap::new(64, 64, bgra.clone());
+        b.pack();
+        assert!(matches!(&*b.data.borrow(), Data::Packed(p) if p.len() < bgra.len() / 2));
+        assert_eq!(b.with(|p| p == bgra), Some(true));
+    }
+    #[test]
+    fn signs_and_icons_stand_exactly_in_the_middle() {
+        for scale in [1.0, 2.0] {
+            let n = 60 * scale as u32;
+            let mid = |px: Vec<u8>| {
+                let i = ink(&px, n as usize).unwrap();
+                ((i.0 + i.2 + 1) as f32 / 2.0 / scale, (i.1 + i.3 + 1) as f32 / 2.0 / scale)
+            };
+            for at in ['\u{E713}', '\u{E70D}', '\u{E945}'] {
+                let (x, y) = mid(paint(n, n, scale, |p| p.icon_mid(at, p.area(), 20.0, WHITE)));
+                assert!((x - 30.0).abs() <= 0.5 && (y - 30.0).abs() <= 0.5, "{at:?} {scale}: {x} {y}");
+            }
+            for s in ["⛅", "🌙"] {
+                let px = paint(n, n, scale, |p| p.sign(s, p.area(), 24.0));
+                assert!(px.chunks_exact(4).any(|p| p[3] > 200 && p[0].abs_diff(p[2]) > 60), "in colour");
+                let (x, y) = mid(px);
+                assert!((x - 30.0).abs() <= 1.0 && (y - 30.0).abs() <= 1.0, "{s} {scale}: {x} {y}");
+            }
+        }
+    }
+    #[test]
+    fn shapes_are_filled_and_taken_out_again() {
+        let box_ = [(5.0, 5.0), (15.0, 5.0), (15.0, 15.0), (5.0, 15.0)];
+        let px = paint(20, 20, 1.0, |p| p.polygon(&box_, 2.0, WHITE));
+        assert_eq!(ink(&px, 20), Some((4, 4, 15, 15)));
+        let px = paint(20, 20, 1.0, |p| {
+            p.fill(p.area(), 0.0, WHITE);
+            assert!(p.boxed(p.area()) && !p.boxed(rect(0.0, 0.0, 3.0, 3.0)));
+            p.cut(&box_, 2.0);
+            p.cross(10.0, 10.0, 2.0, 1.0, WHITE);
+        });
+        let at = |x: usize, y: usize| px[(y * 20 + x) * 4 + 3];
+        assert!(at(0, 0) == 255 && at(6, 10) == 0 && at(10, 10) > 200);
     }
 }

@@ -4,7 +4,11 @@ use crate::{t, tf};
 /// A number with `places` after the dot, or the comma.
 pub fn number(v: f64, places: usize) -> String {
     let s = format!("{v:.places$}");
-    if crate::lang::comma() { s.replace('.', ",") } else { s }
+    if crate::lang::comma() {
+        s.replace('.', ",")
+    } else {
+        s
+    }
 }
 /// `1.4 MB`. 1024 to the next unit, as the original has it.
 pub fn size(bytes: u64) -> String {
@@ -14,7 +18,13 @@ pub fn size(bytes: u64) -> String {
         v /= 1024.0;
         u += 1;
     }
-    let places = if u == 0 || v >= 100.0 { 0 } else if v >= 10.0 { 1 } else { 2 };
+    let places = if u == 0 || v >= 100.0 {
+        0
+    } else if v >= 10.0 {
+        1
+    } else {
+        2
+    };
     format!("{} {}", number(v, places), units[u])
 }
 /// `1.4 MB/s`
@@ -24,7 +34,11 @@ pub fn rate(bytes: f64) -> String {
 /// Seconds as `2:05` or `1:02:05`.
 pub fn clock(secs: u64) -> String {
     let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
-    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }
 fn local(unix: i64) -> Option<gtk::glib::DateTime> {
     gtk::glib::DateTime::from_unix_local(unix).ok()

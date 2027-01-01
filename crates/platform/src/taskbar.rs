@@ -5,6 +5,7 @@
 use crate::util::{Monitor, RECT};
 use crate::{bridge, util};
 use serde_json::{json, Value};
+use smooth_core::config::Edge;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::channel;
 use std::time::Duration;
@@ -55,11 +56,24 @@ pub fn restore() {
     bridge::tell("bar.show", Value::Null);
 }
 
-/// The screen-edge rectangle a strip reserves on `m`.
-pub fn strip_rect(m: &Monitor, top: bool, height: i32) -> RECT {
-    let h = height.max(0);
-    let (from, to) = if top { (m.y, m.y + h) } else { (m.y + m.h - h, m.y + m.h) };
-    RECT { left: m.x, top: from, right: m.x + m.w, bottom: to }
+/// The part of `m` along an edge, that many pixels deep.
+pub fn strip_rect(m: &Monitor, edge: Edge, deep: i32) -> RECT {
+    let (d, all) = (deep.max(0), RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h });
+    match edge {
+        Edge::Bottom => RECT { top: all.bottom - d, ..all },
+        Edge::Top => RECT { bottom: all.top + d, ..all },
+        Edge::Left => RECT { right: all.left + d, ..all },
+        Edge::Right => RECT { left: all.right - d, ..all },
+    }
+}
+/// The name of an edge on the line.
+fn side(edge: Edge) -> &'static str {
+    match edge {
+        Edge::Bottom => "bottom",
+        Edge::Top => "top",
+        Edge::Left => "left",
+        Edge::Right => "right",
+    }
 }
 
 /// Reserves a strip along the screen edge, so maximised windows do not go under the bar.
@@ -71,9 +85,9 @@ impl Strip {
     pub fn new(hwnd: isize) -> Strip {
         Strip { hwnd }
     }
-    pub fn set(&self, m: &Monitor, top: bool, height: i32) {
-        let r = strip_rect(m, top, height);
-        bridge::tell("bar.strip", json!({ "id": self.hwnd, "screen": m.id, "top": top, "height": r.bottom - r.top }));
+    /// `gap`: how much is kept free at the other edges.
+    pub fn set(&self, m: &Monitor, edge: Edge, deep: i32, gap: i32) {
+        bridge::tell("bar.strip", json!({ "id": self.hwnd, "screen": m.id, "edge": side(edge), "deep": deep.max(0), "gap": gap.max(0) }));
     }
 }
 impl Drop for Strip {
@@ -89,10 +103,12 @@ mod tests {
     #[test]
     fn a_strip_lies_along_its_edge() {
         let m = crate::util::Monitor { id: 1, name: String::new(), x: -1920, y: 120, w: 1920, h: 1200, scale: 1.0, primary: false };
-        let bottom = strip_rect(&m, false, 60);
-        assert_eq!((bottom.left, bottom.top, bottom.right, bottom.bottom), (-1920, 1260, 0, 1320));
-        let top = strip_rect(&m, true, 60);
-        assert_eq!((top.left, top.top, top.right, top.bottom), (-1920, 120, 0, 180));
+        for (edge, at) in [(Edge::Top, (-1920, 120, 0, 180)), (Edge::Bottom, (-1920, 1260, 0, 1320)), (Edge::Left, (-1920, 120, -1860, 1320)), (Edge::Right, (-60, 120, 0, 1320))] {
+            let r = strip_rect(&m, edge, 60);
+            assert_eq!((r.left, r.top, r.right, r.bottom), at, "{}", side(edge));
+        }
+        let none = strip_rect(&m, Edge::Top, -5);
+        assert_eq!(none.top, none.bottom);
     }
     /// As in the guard, and in `--restore`.
     #[test]

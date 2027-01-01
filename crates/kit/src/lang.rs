@@ -121,22 +121,54 @@ macro_rules! tf {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __lang {
-    (ja) => { $crate::Lang::Ja };
-    (pt) => { $crate::Lang::Pt };
-    (zh) => { $crate::Lang::Zh };
-    (cs) => { $crate::Lang::Cs };
-    (tw) => { $crate::Lang::ZhTw };
-    (ko) => { $crate::Lang::Ko };
-    (tr) => { $crate::Lang::Tr };
-    (fr) => { $crate::Lang::Fr };
-    (de) => { $crate::Lang::De };
-    (es) => { $crate::Lang::Es };
-    (uk) => { $crate::Lang::Uk };
-    (ar) => { $crate::Lang::Ar };
-    (pl) => { $crate::Lang::Pl };
-    (it) => { $crate::Lang::It };
-    (hu) => { $crate::Lang::Hu };
-    (vi) => { $crate::Lang::Vi };
+    (ja) => {
+        $crate::Lang::Ja
+    };
+    (pt) => {
+        $crate::Lang::Pt
+    };
+    (zh) => {
+        $crate::Lang::Zh
+    };
+    (cs) => {
+        $crate::Lang::Cs
+    };
+    (tw) => {
+        $crate::Lang::ZhTw
+    };
+    (ko) => {
+        $crate::Lang::Ko
+    };
+    (tr) => {
+        $crate::Lang::Tr
+    };
+    (fr) => {
+        $crate::Lang::Fr
+    };
+    (de) => {
+        $crate::Lang::De
+    };
+    (es) => {
+        $crate::Lang::Es
+    };
+    (uk) => {
+        $crate::Lang::Uk
+    };
+    (ar) => {
+        $crate::Lang::Ar
+    };
+    (pl) => {
+        $crate::Lang::Pl
+    };
+    (it) => {
+        $crate::Lang::It
+    };
+    (hu) => {
+        $crate::Lang::Hu
+    };
+    (vi) => {
+        $crate::Lang::Vi
+    };
 }
 
 #[cfg(test)]

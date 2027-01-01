@@ -111,6 +111,7 @@ export function make(host) {
     const layer = new Clutter.Actor({name: 'smooth'});
     // Above the windows and the top bar, below menus of programs, dialogs of the system and the lock screen.
     Main.layoutManager.addChrome(layer);
+    host.layer = layer;
 
     let list = screens();
     const focused = () => [...host.windows].find(([, w]) => w.page === global.stage.key_focus)?.[0] ?? 0;
@@ -342,15 +343,30 @@ export function make(host) {
             page.connect('event', (_a, e) => heard(id, e));
             page.connect('key-focus-in', () => {
                 Main.inputMethod.focus_in(writing);
+                watch(true);
                 host.emit('win.active', [id, true]);
             });
             page.connect('key-focus-out', () => {
                 if (writing.is_focused())
                     Main.inputMethod.focus_out();
+                watch(false);
                 host.emit('win.active', [id, false]);
             });
         }
         return true;
+    }
+    // A click on the empty desktop is one beside us, but no window comes to the front that would tell.
+    let beside = 0;
+    function watch(on) {
+        if (!on && beside)
+            global.stage.disconnect(beside);
+        beside = on ? beside || global.stage.connect('captured-event', (_s, e) => {
+            const type = e.type();
+            if ((type === Clutter.EventType.BUTTON_PRESS || type === Clutter.EventType.TOUCH_BEGIN) && focused() &&
+                Main.layoutManager._backgroundGroup?.contains(global.stage.get_event_actor(e)))
+                giveBack();
+            return Clutter.EVENT_PROPAGATE;
+        }) : 0;
     }
     // Somebody has to have the keys after us.
     function giveBack() {
@@ -479,6 +495,7 @@ export function make(host) {
         },
         destroy() {
             this.gone();
+            watch(false);
             Main.overview.disconnectObject(layer);
             Main.sessionMode.disconnectObject(layer);
             global.display.disconnectObject(layer);

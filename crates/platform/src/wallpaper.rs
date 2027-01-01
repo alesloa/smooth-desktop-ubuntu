@@ -3,6 +3,7 @@
 use crate::image::{self, Pixels};
 use crate::{util, Post};
 use gio::prelude::*;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
@@ -106,11 +107,38 @@ pub fn pixels(p: &Picture, w: u32, h: u32) -> Pixels {
     let plain = |r: u8, g: u8, b: u8| Pixels { w, h, bgra: [b, g, r, 255].repeat((w * h) as usize) };
     match p {
         Picture::Colour(r, g, b) => plain(*r, *g, *b),
-        Picture::File(f) => match image::load(f, w.max(h) * 2) {
-            Ok(i) => crop(&i, w, h),
-            Err(_) => plain(20, 22, 30),
-        },
+        Picture::File(f) => kept(&util::data_dir().join("wallpaper"), f, w, h).unwrap_or_else(|| plain(20, 22, 30)),
     }
+}
+/// Reading a large picture takes a while, and after each start it is the same one. So what came of it stays in a folder.
+fn kept(dir: &Path, file: &str, w: u32, h: u32) -> Option<Pixels> {
+    let m = std::fs::metadata(file).ok()?;
+    let mut key = DefaultHasher::new();
+    (file, m.len(), m.modified().ok(), w, h).hash(&mut key);
+    let at = dir.join(format!("{:016x}", key.finish()));
+    let size = w as usize * h as usize * 4;
+    if let Some(bgra) = std::fs::read(&at).ok().filter(|b| b.len() == size) {
+        return Some(Pixels { w, h, bgra });
+    }
+    let p = crop(&image::load(file, w.max(h) * 2).ok()?, w, h);
+    let part = at.with_extension(format!("{}-{w}", std::process::id()));
+    let put = || {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(&part, &p.bgra)?;
+        std::fs::rename(&part, &at)
+    };
+    if put().is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    forget(dir);
+    Some(p)
+}
+/// Keeps what was made last: enough for some screens and a picture for light and one for dark.
+fn forget(dir: &Path) {
+    let all = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut all: Vec<_> = all.filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+    all.sort_by(|a, b| b.cmp(a));
+    all.iter().skip(12).for_each(|f| drop(std::fs::remove_file(&f.1)));
 }
 fn crop(i: &Pixels, w: u32, h: u32) -> Pixels {
     let k = (w as f32 / i.w as f32).max(h as f32 / i.h as f32);
@@ -258,6 +286,32 @@ mod tests {
         assert_eq!(colour("#fff"), Some(Picture::Colour(255, 255, 255)));
         assert_eq!(colour("#0202ffff8888"), Some(Picture::Colour(2, 255, 136)));
         assert!(colour("").is_none() && colour("#12345").is_none() && colour("red").is_none() && colour("#ééé").is_none());
+    }
+    #[test]
+    fn a_picture_is_only_made_once() {
+        let d = std::env::temp_dir().join(format!("smooth-wallpaper-{}", std::process::id()));
+        let (cache, file) = (d.join("kept"), d.join("a.png").to_string_lossy().into_owned());
+        std::fs::create_dir_all(&d).unwrap();
+        let put = |v: u8, w: u32| std::fs::write(&file, image::png(&Pixels { w, h: 2, bgra: [v, v, v, 255].repeat(w as usize * 2) }).unwrap()).unwrap();
+        let files = || std::fs::read_dir(&cache).unwrap().count();
+        put(10, 2);
+        let first = kept(&cache, &file, 2, 2).unwrap();
+        assert_eq!((first.bgra[0], files()), (10, 1));
+        // What is in the folder counts, not the picture.
+        let own = std::fs::read_dir(&cache).unwrap().flatten().next().unwrap().path();
+        std::fs::write(&own, [77; 16]).unwrap();
+        assert_eq!(kept(&cache, &file, 2, 2).unwrap().bgra, [77; 16]);
+        std::fs::write(&own, [77; 9]).unwrap();
+        assert_eq!(kept(&cache, &file, 2, 2).unwrap().bgra[0], 10, "half of one is none");
+        put(20, 9);
+        assert_eq!(kept(&cache, &file, 2, 2).unwrap().bgra[0], 20, "another picture of the same name");
+        for w in 1..20 {
+            kept(&cache, &file, w, 1).unwrap();
+        }
+        let left = files();
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(left, 12);
+        assert!(kept(&cache, &file, 2, 2).is_none());
     }
     #[test]
     fn fills_the_screen_from_the_middle() {

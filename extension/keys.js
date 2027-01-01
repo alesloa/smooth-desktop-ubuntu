@@ -19,6 +19,8 @@ const accelerator = ([mods, sym]) => [[SHIFT, '<Shift>'], [CONTROL, '<Control>']
     .map(([bit, word]) => mods & bit ? word : '').join('') + Clutter.keyval_name(sym);
 
 const ALTS = new Set([Clutter.KEY_Alt_L, Clutter.KEY_Alt_R, Clutter.KEY_Meta_L, Clutter.KEY_Meta_R]);
+// Keys that only change what another one means: Shift and the like, the locks, and the ones to further levels.
+const turns = sym => sym >= 0xffe1 && sym <= 0xffee || sym >= 0xfe01 && sym <= 0xfe13 || sym === Clutter.KEY_Num_Lock || sym === Clutter.KEY_Mode_switch;
 const ENTERS = new Set([Clutter.KEY_Return, Clutter.KEY_KP_Enter]);
 // What the keys have on them where the letters are Latin, by their place on the keyboard. Clutter counts the places
 // from 8, as X did.
@@ -47,6 +49,8 @@ export function make(host) {
     const name = ([mods, sym]) => `${mods}:${sym}`;
     let trial = true;
     let on = false;
+    // Somebody presses the keys of a new shortcut: whatever it is, nothing but that happens.
+    let record = false;
     // Super on its own; keys by name; those after which the keyboard stays with us until Alt is let go of; and those
     // we only want if nobody else has them.
     let alone = false;
@@ -70,7 +74,7 @@ export function make(host) {
     const tell = e => host.emit('keys.down', {key: keyOf(e), again: again(e), text: e.get_key_unicode()});
 
     // The keyboard is ours for a while: 'once' for a key of the list, 'enter' for one that chose something, until any
-    // key goes up; 'alt' until that one does. No window has the keyboard then, so none hears half of a shortcut. The
+    // key goes up; 'alt' until that one does; 'record' until the program has heard enough. No window has the keyboard then, so none hears half of a shortcut. The
     // pointer still reaches everything of the shell's, so a window in the switcher can be clicked.
     let held = null;
     function seize(until, code = 0) {
@@ -114,7 +118,10 @@ export function make(host) {
                 letGo();
             return Clutter.EVENT_PROPAGATE;
         }
-        if (held.until === 'alt') {
+        if (held.until === 'record') {
+            if (down && !turns(e.get_key_symbol()))
+                tell(e);
+        } else if (held.until === 'alt') {
             if (down)
                 tell(e);
             else if (ALTS.has(e.get_key_symbol()))
@@ -134,6 +141,8 @@ export function make(host) {
 
     // Mutter is about to do what `binding` says. True keeps it from that; the key then goes on as if it had none.
     function filter(_wm, binding) {
+        if (held?.until === 'record')
+            return true;
         const e = Clutter.get_current_event();
         if (e?.type() !== Type.KEY_PRESS || Main.actionMode !== Shell.ActionMode.NORMAL)
             return false;
@@ -180,17 +189,29 @@ export function make(host) {
         }
     }
 
+    // With no window in front Mutter asks nobody about the keys that belong to one, such as Alt+Space for its menu. They
+    // come to the stage then. That is so in a panel of ours as well, and the key that opened it closes it.
+    function bare(e) {
+        if (held || e.type() !== Type.KEY_PRESS || display.focus_window || Main.actionMode !== Shell.ActionMode.NORMAL)
+            return Clutter.EVENT_PROPAGATE;
+        if (!list.has(name(keyOf(e))) || twice(e))
+            return Clutter.EVENT_PROPAGATE;
+        seize('once', e.get_key_code());
+        tell(e);
+        return Clutter.EVENT_STOP;
+    }
+
     // Super on its own. In the overview, where nothing of Smooth's is to be seen, it is GNOME's.
     let quiet = null;
     function overlay() {
-        const want = on && alone && !Main.overview.visible;
+        const want = on && (alone || record) && !Main.overview.visible;
         if (want && !quiet) {
             // GNOME is the first who listens for it.
             const theirs = GObject.signal_handler_find(display, {signalId: 'overlay-key'});
             if (theirs)
                 GObject.signal_handler_block(display, theirs);
             const ours = display.connect('overlay-key', () => {
-                if (Main.actionMode === Shell.ActionMode.NORMAL)
+                if (Main.actionMode === Shell.ActionMode.NORMAL && !record)
                     host.emit('keys.win');
             });
             quiet = {theirs, ours};
@@ -225,6 +246,7 @@ export function make(host) {
     }
 
     let asked = 0;
+    let bares = 0;
     function take(p) {
         const was = on;
         const want = !trial && p.on === true;
@@ -233,16 +255,24 @@ export function make(host) {
         all.forEach(keys => keys.forEach(accelerator));
         on = want;
         alone = on && p.alone;
+        const recorded = record;
+        record = on && p.record === true;
         [list, hold, spare] = all;
         if (on && !was) {
             asked = global.window_manager.connect('filter-keybinding', filter);
+            bares = stage.connect('captured-event', (_s, e) => bare(e));
             Meta.keybindings_set_custom_handler('external-grab', external);
         } else if (!on && was) {
             global.window_manager.disconnect(asked);
+            stage.disconnect(bares);
             // Without one of ours it is Mutter's own again.
             Meta.keybindings_set_custom_handler('external-grab', null);
             free();
         }
+        if (record && !recorded)
+            seize('record');
+        else if (!record && held?.until === 'record')
+            free();
         add();
         overlay();
     }

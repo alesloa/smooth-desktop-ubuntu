@@ -41,6 +41,8 @@ pub struct Frame {
     shape: CompositionSpriteShape,
     line: f32,
     at: Cell<Option<Rect>>,
+    /// The corner it was last given.
+    round: Cell<f32>,
 }
 
 impl Frame {
@@ -56,7 +58,7 @@ impl Frame {
             shape.SetStrokeThickness(line)?;
         }
         visual.Shapes()?.Append(&shape)?;
-        let f = Frame { visual, geo, shape, line, at: Cell::new(None) };
+        let f = Frame { visual, geo, shape, line, at: Cell::new(None), round: Cell::new(0.0) };
         f.color(gfx, col)?;
         Ok(f)
     }
@@ -81,6 +83,7 @@ impl Frame {
         let a = r.inset(i, i);
         let q = (radius - i).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
         self.geo.SetCornerRadius(v2(q, q))?;
+        self.round.set(q);
         match on.filter(|_| was.is_some()) {
             Some(k) => self.shape_to(a, k)?,
             None => {
@@ -104,7 +107,13 @@ impl Frame {
     pub fn squeeze(&self, by: f32, on: Option<Spring>) -> Result<()> {
         let i = self.line / 2.0 + by;
         match (self.at.get(), on) {
-            (Some(r), Some(s)) => self.shape_to(r.inset(i, i), s),
+            (Some(r), Some(s)) => {
+                // Ends stay half circles: a corner larger than half the smaller height shows points.
+                let a = r.inset(i, i);
+                let q = self.round.get().min(a.w / 2.0).min(a.h / 2.0).max(0.0);
+                self.geo.SetCornerRadius(v2(q, q))?;
+                self.shape_to(a, s)
+            }
             _ => Ok(()),
         }
     }
@@ -121,6 +130,8 @@ pub struct Wave {
     pub visual: ShapeVisual,
     props: CompositionPropertySet,
     shapes: Vec<CompositionSpriteShape>,
+    /// Where each bar was last sent.
+    told: Cell<[f32; 5]>,
 }
 const BAR: [&HSTRING; 5] = [h!("a"), h!("b"), h!("c"), h!("d"), h!("e")];
 
@@ -149,7 +160,7 @@ impl Wave {
             visual.Shapes()?.Append(&s)?;
             shapes.push(s);
         }
-        let w = Wave { visual, props, shapes };
+        let w = Wave { visual, props, shapes, told: Cell::new([0.0; 5]) };
         w.color(gfx, col)?;
         Ok(w)
     }
@@ -157,15 +168,26 @@ impl Wave {
         let b = gfx.compositor.CreateColorBrushWithColor(ui_color(col))?;
         self.shapes.iter().try_for_each(|s| s.SetFillBrush(&b))
     }
-    /// Loudness of each bar, 0–1; it is reached in `time`.
-    pub fn set(&self, levels: &[f32; 5], time: Duration) -> Result<()> {
+    /// Loudness of each bar, 0–1, after half of the time and at its end.
+    pub fn set(&self, levels: &[[f32; 5]; 2], time: Duration) -> Result<()> {
         let c = self.props.Compositor()?;
-        for (n, v) in BAR.iter().zip(levels) {
+        let line = c.CreateLinearEasingFunction()?;
+        let mut told = self.told.get();
+        // Less than half a pixel is not to be seen.
+        let far = |was: f32, v: f32| (was - v).abs() > 0.02 || v == 0.0 && was != 0.0;
+        for (i, n) in BAR.iter().enumerate() {
+            let (by, to) = (levels[0][i].clamp(0.0, 1.0), levels[1][i].clamp(0.0, 1.0));
+            if !far(told[i], by) && !far(told[i], to) {
+                continue;
+            }
+            told[i] = to;
             let a = c.CreateScalarKeyFrameAnimation()?;
-            a.InsertKeyFrameWithEasingFunction(1.0, v.clamp(0.0, 1.0), &c.CreateLinearEasingFunction()?)?;
+            a.InsertKeyFrameWithEasingFunction(0.5, by, &line)?;
+            a.InsertKeyFrameWithEasingFunction(1.0, to, &line)?;
             a.SetDuration(span(time))?;
             self.props.StartAnimation(n, &a)?;
         }
+        self.told.set(told);
         Ok(())
     }
 }
@@ -267,16 +289,21 @@ pub fn soft_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, y: f32, view: f32
 /// The blinking line in a text field.
 pub struct Caret {
     pub visual: SpriteVisual,
+    at: Cell<Option<(f32, f32)>>,
 }
 impl Caret {
     pub fn new(gfx: &Gfx, col: Color) -> Result<Caret> {
         let visual = gfx.compositor.CreateSpriteVisual()?;
         visual.SetBrush(&gfx.compositor.CreateColorBrushWithColor(ui_color(col))?)?;
-        Ok(Caret { visual })
+        Ok(Caret { visual, at: Cell::new(None) })
     }
-    /// Every move starts the blink over, so it is always visible while typing.
-    pub fn place(&self, r: Rect) -> Result<()> {
-        self.visual.SetOffset(v3(r.x.round(), r.y.round()))?;
+    /// Every move starts the blink over, so it is always visible while typing. Along a line it glides.
+    pub fn place(&self, r: Rect, on: Option<Spring>) -> Result<()> {
+        let was = self.at.replace(Some((r.x.round(), r.y.round())));
+        let on = on.filter(|_| was.is_some_and(|w| w.1 == r.y.round() && w.0 != r.x.round()));
+        if was != self.at.get() {
+            glide(&self.visual, r.x.round(), r.y.round(), on)?;
+        }
         self.visual.SetSize(v2(r.w.max(1.0).round(), r.h.round()))?;
         let c = self.visual.Compositor()?;
         let a = c.CreateScalarKeyFrameAnimation()?;
@@ -301,10 +328,10 @@ impl Lens {
         props.InsertScalar(h!("k"), 0.0)?;
         Ok(Lens { props })
     }
-    /// Let a visual centred at `x` (in the lens' coordinates) grow up to `max` times.
-    pub fn attach(&self, v: &Visual, reach: f32, max: f32) -> Result<()> {
+    /// Let a visual centred at `x` (in the lens' coordinates) grow up to `max` times. `down`: `x` is counted downwards.
+    pub fn attach(&self, v: &Visual, reach: f32, max: f32, down: bool) -> Result<()> {
         let c = v.Compositor()?;
-        let near = "Max(0, 1 - Abs(this.Target.Offset.X + this.Target.Size.X / 2 - l.x) / r)";
+        let near = if down { "Max(0, 1 - Abs(this.Target.Offset.Y + this.Target.Size.Y / 2 - l.x) / r)" } else { "Max(0, 1 - Abs(this.Target.Offset.X + this.Target.Size.X / 2 - l.x) / r)" };
         let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Vector3(1 + l.k * m * {near} * {near} * (3 - 2 * {near}), 1 + l.k * m * {near} * {near} * (3 - 2 * {near}), 1)")))?;
         e.SetReferenceParameter(h!("l"), &self.props)?;
         e.SetScalarParameter(h!("r"), reach)?;
@@ -327,7 +354,9 @@ impl Lens {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::comp::listen;
     use crate::painter::Align;
+    use serde_json::json;
 
     #[test]
     fn a_title_without_end_still_runs() {
@@ -341,5 +370,32 @@ mod tests {
         let (some, w) = fitting(&gfx, &long, style, 1000.0);
         assert!(w <= 1000.0 && w > 900.0 && some.starts_with("ż€"), "{w}");
         assert_eq!(fitting(&gfx, "None", style, 0.0), ("", 0.0));
+    }
+    #[test]
+    fn a_wave_says_only_what_can_be_seen() {
+        let gfx = Gfx::new().unwrap();
+        let w = Wave::new(&gfx, rect(0.0, 0.0, 26.0, 20.0), Color::WHITE).unwrap();
+        listen::start();
+        let time = Duration::from_millis(80);
+        w.set(&[[0.5, 0.0, 0.0, 0.0, 0.0], [1.0, 0.01, 0.0, 0.0, 0.0]], time).unwrap();
+        let ops = listen::ops();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0][3], json!({ "t": "keys", "k": [[0.5, 0.5, "linear"], [1.0, 1.0, "linear"]], "d": 0.08 }));
+        w.set(&[[1.0, 0.0, 0.0, 0.0, 0.0]; 2], time).unwrap();
+        assert!(listen::ops().is_empty());
+        w.set(&[[0.0; 5]; 2], time).unwrap();
+        assert_eq!(listen::ops().len(), 1, "it comes to rest");
+    }
+    #[test]
+    fn a_caret_glides_only_along_its_line() {
+        let gfx = Gfx::new().unwrap();
+        let c = Caret::new(&gfx, Color::WHITE).unwrap();
+        let on = Some(Spring { omega: 30.0, zeta: 1.0 });
+        listen::start();
+        let springs = |x, y| {
+            c.place(rect(x, y, 1.0, 16.0), on).unwrap();
+            listen::ops().iter().filter(|o| o[3]["t"] == "spring").count()
+        };
+        assert_eq!([springs(0.0, 0.0), springs(8.0, 0.0), springs(8.0, 0.0), springs(0.0, 20.0)], [0, 2, 0, 0]);
     }
 }
