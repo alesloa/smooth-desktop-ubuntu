@@ -240,7 +240,7 @@ window.smooth:not(.maximized) button.caption.close {{ border-top-right-radius: 1
 .smooth switch slider {{ background: {dim}; min-width: 14px; min-height: 14px; margin: 3px; border-radius: 7px; box-shadow: none; border: none; }}
 .smooth switch:checked slider {{ background: {on}; }}
 .smooth progressbar trough {{ background: {active}; min-height: 4px; border-radius: 2px; border: none; }}
-.smooth progressbar progress {{ background: {accent}; min-height: 4px; border-radius: 2px; border: none; }}
+.smooth progressbar progress {{ background: {accent}; min-width: 0; min-height: 4px; margin: 0; border-radius: 2px; border: none; }}
 popover.smooth > contents, tooltip.background {{ background: {card}; color: {text}; border: 1px solid {edge}; border-radius: 12px; padding: 5px; box-shadow: 0 10px 30px rgba(0,0,0,0.35); font-family: Selawik, sans-serif; font-size: 13px; }}
 tooltip.background {{ border-radius: 8px; padding: 4px 8px; }}
 popover.smooth > arrow {{ background: transparent; border: none; }}
