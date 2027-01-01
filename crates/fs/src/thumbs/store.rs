@@ -108,6 +108,8 @@ fn uri(path: &Path) -> String {
 fn name(uri: &str) -> String {
     format!("{}.png", glib::compute_checksum_for_string(glib::ChecksumType::Md5, uri).unwrap_or_default())
 }
+/// Bytes of a text in a picture: an address can be long.
+const LONGEST: usize = 64 << 10;
 /// Only if it was made from the file as it is now. An empty `uri` is not compared.
 fn read(at: &Path, uri: &str, file: &File) -> Option<Pic> {
     let mut png = png::Decoder::new(BufReader::new(crate::ops::sys::open_file(at).ok()?));
@@ -118,9 +120,18 @@ fn read(at: &Path, uri: &str, file: &File) -> Option<Pic> {
         if info.width > 2048 || info.height > 2048 {
             return None;
         }
-        let long = info.utf8_text.iter().filter_map(|t| Some((t.keyword.as_str(), t.get_text().ok()?)));
-        let packed = info.compressed_latin1_text.iter().filter_map(|t| Some((t.keyword.as_str(), t.get_text().ok()?)));
-        let texts: Vec<(&str, String)> = info.uncompressed_latin1_text.iter().map(|t| (t.keyword.as_str(), t.text.clone())).chain(long).chain(packed).collect();
+        // Somebody else can have made it, and a small one can hold gigabytes of text.
+        let long = info.utf8_text.iter().filter_map(|t| {
+            let mut t = t.clone();
+            t.decompress_text_with_limit(LONGEST).ok()?;
+            Some((t.keyword.clone(), t.get_text().ok()?))
+        });
+        let packed = info.compressed_latin1_text.iter().filter_map(|t| {
+            let mut t = t.clone();
+            t.decompress_text_with_limit(LONGEST).ok()?;
+            Some((t.keyword.clone(), t.get_text().ok()?))
+        });
+        let texts: Vec<(String, String)> = info.uncompressed_latin1_text.iter().map(|t| (t.keyword.clone(), t.text.clone())).chain(long).chain(packed).collect();
         let text = |key: &str| texts.iter().find(|t| t.0 == key).map(|t| t.1.trim());
         let time = text("Thumb::MTime")?.split('.').next()?.parse::<i64>().ok()?;
         let same = time == file.modified && (uri.is_empty() || text("Thumb::URI").is_none_or(|u| u == uri));
@@ -154,6 +165,23 @@ mod tests {
     fn names_are_those_of_the_specification() {
         assert_eq!(name(&uri(Path::new("/home/jens/photos/me.png"))), "c6ee772d9e49320e97ec29a7eb5b1697.png");
         assert_eq!(uri(Path::new("/a b/ü#.png")), "file:///a%20b/%C3%BC%23.png");
+    }
+    /// A small picture on a stick, with a text in it that is packed and very long.
+    #[test]
+    fn a_text_without_an_end_is_not_read() {
+        let s = store("bomb");
+        let file = File { path: s.0.join("a.jpg"), modified: 1_700_000_000, size: 5 };
+        let dir = s.0.join(".sh_thumbnails/normal");
+        fs::create_dir_all(&dir).unwrap();
+        let at = dir.join(name("a.jpg"));
+        for (spaces, good) in [(10, true), (8 << 20, false)] {
+            let mut png = png::Encoder::new(fs::File::create(&at).unwrap(), 1, 1);
+            png.set_color(png::ColorType::Rgba);
+            png.add_ztxt_chunk("Thumb::MTime".into(), format!("{}{}", file.modified, " ".repeat(spaces))).unwrap();
+            png.write_header().unwrap().write_image_data(&[255; 4]).unwrap();
+            assert_eq!(matches!(s.find(&file, 128), Found::Pic(_)), good);
+        }
+        let _ = fs::remove_dir_all(&s.0);
     }
     #[test]
     fn a_picture_is_good_for_as_long_as_the_file_is_the_same() {
