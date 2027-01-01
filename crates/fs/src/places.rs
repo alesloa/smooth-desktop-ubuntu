@@ -143,7 +143,7 @@ fn place(m: &Mark, known: &[Known]) -> Option<Place> {
     });
     Some(Place { name, sign: k.map_or(at.sign(), |k| k.sign), at, own: true })
 }
-fn home_name() -> &'static str {
+pub fn home_name() -> &'static str {
     t!("Домашняя папка", "Home folder", de: "Persönlicher Ordner", es: "Carpeta personal", fr: "Dossier personnel", pl: "Katalog domowy", it: "Cartella Home", pt: "Pasta pessoal", uk: "Домашня тека", tr: "Ev klasörü", ja: "ホームフォルダー", zh: "主文件夹")
 }
 /// From top to bottom. Main thread, as is everything here.
@@ -151,6 +151,11 @@ pub fn all() -> Vec<Place> {
     let fixed = |at: Location| Place { name: at.title(), sign: at.sign(), at, own: false };
     let known = known();
     let mut all = vec![fixed(Location::Home)];
+    // Who does not want such a list has turned it off for all programs.
+    use smooth_kit::gtk;
+    if !gtk::is_initialized() || gtk::Settings::default().is_none_or(|s| s.is_gtk_recent_files_enabled()) {
+        all.push(fixed(Location::Recent));
+    }
     all.extend(pins(&marks(), &known, &store::load::<Away>(AWAY).folders).iter().filter_map(|m| place(m, &known)));
     all.extend([Location::Trash, Location::Computer].map(fixed));
     all

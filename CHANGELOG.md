@@ -11,6 +11,16 @@ Smooth Desktop comes to Ubuntu. It follows version 1.0.13 of [Smooth Desktop for
 
 - An explorer: tabs, two folders side by side, thumbnails, archives that open like folders, search, renaming of many files at once, undo, and a look into
   any file with Space. It opens with Super+E and wherever a folder is opened.
+- Share in the menu of a file gives it to Telegram, LocalSend, a mail, Bluetooth or a program of your own.
+- The View menu of the explorer has boxes to tick files, striped rows, columns as wide as their content, coloured icons in the side pane, a badge with the
+  type on each file, and a theme of its own, dark or light.
+- Colour labels for files and folders. What has one is listed under Favorites in the side pane.
+- You can change the keys of the explorer: Settings → Shortcuts.
+- More in the menus of the explorer: paste into a folder, run a program in the terminal, work out the size of folders, a shortcut with a name of your own, new
+  file types for New, one order for all folders, and the folder that a new window starts with.
+- The explorer remembers where you were: Back leads to the same place in a long folder. Files you copied have a thin frame, groups fold with the arrow
+  keys, and Esc stops a copy that is running.
+- Search can look in this folder, on this drive or on all drives, and the trash has a filter and "Restore all".
 - Files that are dragged from another program into the explorer are copied. Shift moves them, and Alt asks.
 - A task manager: processes, performance with graphs, app history, startup, users, services and rules. It opens with Ctrl+Shift+Esc.
 - Quick search with Alt+Space, in any program.

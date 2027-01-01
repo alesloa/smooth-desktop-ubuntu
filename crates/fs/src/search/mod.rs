@@ -29,6 +29,13 @@ impl Query {
         Query { text: text.trim().into(), folder: folder.map(Into::into) }
     }
 }
+/// Where the drive begins that this folder is on. Nothing for the one with the system, and for what lies there itself.
+pub fn drive_of(folder: &Path) -> Option<PathBuf> {
+    above(folder, &walk::all_mounts())
+}
+fn above(folder: &Path, mounts: &HashSet<PathBuf>) -> Option<PathBuf> {
+    folder.ancestors().find(|d| mounts.contains(*d)).filter(|d| d.parent().is_some() && *d != folder).map(Into::into)
+}
 /// How a search ended.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct End {
@@ -250,6 +257,14 @@ mod tests {
     fn sorted(mut v: Vec<String>) -> Vec<String> {
         v.sort();
         v
+    }
+    #[test]
+    fn a_folder_knows_its_drive() {
+        let mounts = ["/", "/home", "/media/user/Stick"].map(PathBuf::from).into();
+        let of = |p: &str| above(Path::new(p), &mounts).map(|p| p.display().to_string());
+        assert_eq!(of("/media/user/Stick/Music/Live").as_deref(), Some("/media/user/Stick"));
+        assert_eq!(of("/home/user").as_deref(), Some("/home"));
+        assert_eq!((of("/media/user/Stick"), of("/etc/apt"), of("/")), (None, None, None));
     }
     #[test]
     fn finds_near_things_and_good_names_first() {

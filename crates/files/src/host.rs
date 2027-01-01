@@ -53,6 +53,8 @@ pub enum Cmd {
     Trash,
     DeleteForever,
     Restore,
+    /// Everything in the trash.
+    RestoreAll,
     EmptyTrash,
     Duplicate,
     LinkHere,
@@ -61,6 +63,10 @@ pub enum Cmd {
     RenameTo(PathBuf, String),
     NewFolder,
     NewFile(Option<PathBuf>),
+    /// Asks what it leads to.
+    NewLink,
+    /// Asks for a type of file that will be in the menu `New`.
+    NewType,
     FolderWithSelection,
     Extract {
         here: bool,
@@ -78,6 +84,11 @@ pub enum Cmd {
     Checksum,
     QuickLook,
     Terminal,
+    TerminalAsAdmin,
+    /// The chosen program or script.
+    RunInTerminal,
+    /// What the chosen folders hold, or all of them if nothing is chosen.
+    Sizes,
     AsAdmin,
     Pin(PathBuf),
     Unpin(PathBuf),

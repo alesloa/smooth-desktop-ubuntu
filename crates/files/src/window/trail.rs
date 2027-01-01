@@ -3,11 +3,12 @@ use smooth_fs::Location;
 use smooth_kit::glib;
 use std::path::{Path, PathBuf};
 
-/// A place, and what was chosen there when it was left.
+/// A place, what was chosen there when it was left, and how far it was scrolled.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stop {
     pub at: Location,
     pub chosen: Vec<PathBuf>,
+    pub scroll: f64,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Trail {
@@ -21,12 +22,12 @@ impl Trail {
             return;
         }
         self.all.truncate(self.pos + usize::from(!self.all.is_empty()));
-        self.all.push(Stop { at, chosen: vec![] });
+        self.all.push(Stop { at, chosen: vec![], scroll: 0.0 });
         self.pos = self.all.len() - 1;
     }
-    pub fn leave(&mut self, chosen: Vec<PathBuf>) {
+    pub fn leave(&mut self, chosen: Vec<PathBuf>, scroll: f64) {
         if let Some(s) = self.all.get_mut(self.pos) {
-            s.chosen = chosen;
+            (s.chosen, s.scroll) = (chosen, scroll);
         }
     }
     /// `by` steps, back if it is less than nothing.
@@ -138,12 +139,12 @@ mod tests {
         for p in ["/a", "/b", "/b", "/c"] {
             t.visit(at(p));
         }
-        t.leave(vec!["/c/x".into()]);
+        t.leave(vec!["/c/x".into()], 340.0);
         assert_eq!(t.step(-1).map(|s| s.at), Some(at("/b")));
         assert_eq!(t.step(-1).map(|s| s.at), Some(at("/a")));
         assert_eq!(t.step(-1), None);
         assert_eq!(t.list(false), [(1, at("/b")), (2, at("/c"))]);
-        assert_eq!(t.step(2), Some(Stop { at: at("/c"), chosen: vec!["/c/x".into()] }));
+        assert_eq!(t.step(2), Some(Stop { at: at("/c"), chosen: vec!["/c/x".into()], scroll: 340.0 }));
         assert_eq!(t.list(true), [(-1, at("/b")), (-2, at("/a"))]);
         t.step(-2);
         t.visit(at("/d"));

@@ -36,6 +36,12 @@ pub enum Work {
         from: Vec<PathBuf>,
         to: PathBuf,
     },
+    /// One link with a name of its own.
+    LinkAs {
+        from: PathBuf,
+        to: PathBuf,
+        name: String,
+    },
     Trash(Vec<PathBuf>),
     /// Gone for good. The window has asked before.
     Delete(Vec<PathBuf>),
@@ -255,7 +261,7 @@ fn title(w: &Work) -> String {
     match w {
         Work::Copy { from, to } => tf!("Копирование: {} → {}", "Copying {} to {}", ja: "コピー中: {} → {}", pt: "Copiando {} para {}", zh: "正在复制 {} 到 {}", es: "Copiando {} en {}", de: "{} nach {} kopieren", fr: "Copie de {} vers {}", tr: "Kopyalanıyor: {} → {}", tw: "正在複製 {} 到 {}", ko: "복사 중: {} → {}", uk: "Копіювання: {} → {}", pl: "Kopiowanie: {} → {}", it: "Copia di {} in {}", what(from), name(to)),
         Work::Move { from, to } => tf!("Перемещение: {} → {}", "Moving {} to {}", ja: "移動中: {} → {}", pt: "Movendo {} para {}", zh: "正在移动 {} 到 {}", es: "Moviendo {} a {}", de: "{} nach {} verschieben", fr: "Déplacement de {} vers {}", tr: "Taşınıyor: {} → {}", tw: "正在移動 {} 到 {}", ko: "이동 중: {} → {}", uk: "Переміщення: {} → {}", pl: "Przenoszenie: {} → {}", it: "Spostamento di {} in {}", what(from), name(to)),
-        Work::Link { .. } => t!("Создание ссылки", "Creating a link", ja: "リンクを作成中", pt: "Criando um link", zh: "正在创建链接", es: "Creando un enlace", de: "Link erstellen", fr: "Création d’un lien", tr: "Bağlantı oluşturuluyor", tw: "正在建立連結", ko: "링크 만드는 중", uk: "Створення посилання", pl: "Tworzenie łącza", it: "Creazione di un collegamento").into(),
+        Work::Link { .. } | Work::LinkAs { .. } => t!("Создание ссылки", "Creating a link", ja: "リンクを作成中", pt: "Criando um link", zh: "正在创建链接", es: "Creando un enlace", de: "Link erstellen", fr: "Création d’un lien", tr: "Bağlantı oluşturuluyor", tw: "正在建立連結", ko: "링크 만드는 중", uk: "Створення посилання", pl: "Tworzenie łącza", it: "Creazione di un collegamento").into(),
         Work::Trash(v) => tf!("В корзину: {}", "Moving {} to the trash", ja: "ごみ箱へ移動中: {}", pt: "Movendo {} para a lixeira", zh: "正在将 {} 移到回收站", es: "Moviendo {} a la papelera", de: "{} in den Papierkorb verschieben", fr: "Mise à la corbeille de {}", tr: "Çöp kutusuna taşınıyor: {}", tw: "正在將 {} 移到資源回收筒", ko: "휴지통으로 이동 중: {}", uk: "До кошика: {}", pl: "Do kosza: {}", it: "Spostamento di {} nel cestino", what(v)),
         Work::Delete(v) => tf!("Удаление: {}", "Deleting {}", ja: "削除中: {}", pt: "Excluindo {}", zh: "正在删除 {}", es: "Eliminando {}", de: "{} löschen", fr: "Suppression de {}", tr: "Siliniyor: {}", tw: "正在刪除 {}", ko: "삭제 중: {}", uk: "Видалення: {}", pl: "Usuwanie: {}", it: "Eliminazione di {}", what(v)),
         Work::Restore(v) => tf!("Восстановление: {}", "Restoring {}", ja: "復元中: {}", pt: "Restaurando {}", zh: "正在还原 {}", es: "Restaurando {}", de: "{} wiederherstellen", fr: "Restauration de {}", tr: "Geri yükleniyor: {}", tw: "正在還原 {}", ko: "복원 중: {}", uk: "Відновлення: {}", pl: "Przywracanie: {}", it: "Ripristino di {}", if let [one] = v.as_slice() { one.name.clone() } else { what(&v.iter().map(|e| e.path.clone()).collect::<Vec<_>>()) }),

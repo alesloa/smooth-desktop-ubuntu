@@ -10,6 +10,7 @@ use super::pop::{Pop, SHADOW};
 use super::text::Text;
 use super::{font, Body, Inner, SHOWN};
 use gtk::prelude::*;
+use smooth_fs::prefs::{self, LookBy};
 use smooth_fs::preview::Preview;
 use smooth_fs::{info, Cancel, Entry};
 use smooth_kit::{fmt, gdk, glib, gtk, task, theme};
@@ -537,7 +538,7 @@ impl Open {
         let me = self.me.clone();
         keys.connect_key_released(move |_, k, _, _| {
             if let Some(o) = me.upgrade().filter(|_| k == gdk::Key::space) {
-                if o.down.take().is_some_and(goes) {
+                if o.down.take().is_some_and(|d| goes(d, prefs::settings().look_by)) {
                     o.close();
                 }
             }
@@ -578,8 +579,12 @@ impl Open {
     }
 }
 /// Does the card go when the space bar that is down since then is let go?
-fn goes(since: Instant) -> bool {
-    since.elapsed() >= LONG
+fn goes(since: Instant, by: LookBy) -> bool {
+    match by {
+        LookBy::Both => since.elapsed() >= LONG,
+        LookBy::Hold => true,
+        LookBy::Tap => false,
+    }
 }
 extern "C" {
     fn malloc_trim(pad: usize) -> i32;
@@ -606,8 +611,9 @@ mod tests {
 
     #[test]
     fn a_tap_leaves_the_card_and_a_long_press_takes_it_along() {
-        assert!(!goes(Instant::now()));
-        assert!(goes(Instant::now() - LONG) && goes(Instant::now() - LONG * 9));
+        let goes = |ago: Duration, by| goes(Instant::now() - ago, by);
+        assert!(!goes(Duration::ZERO, LookBy::Both) && goes(LONG, LookBy::Both) && goes(LONG * 9, LookBy::Both));
+        assert!(goes(Duration::ZERO, LookBy::Hold) && !goes(LONG * 9, LookBy::Tap));
     }
     #[test]
     fn the_files_beside_it_are_read_ahead() {
