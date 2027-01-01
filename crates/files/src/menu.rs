@@ -592,6 +592,8 @@ fn properties_of(path: PathBuf) -> Row<Do> {
 
 fn sorts(at: &Location, look: &Look) -> Rows {
     let o = look.order;
+    // Dates and sizes are mostly wanted with the newest and biggest on top.
+    let first = |b| if b == o.by { o.down } else { matches!(b, SortBy::Modified | SortBy::Size | SortBy::Created | SortBy::Deleted) };
     let mut by = vec![
         (SortBy::Name, "text_font", t!("По имени", "Name", ar: "الاسم", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", uk: "За назвою", de: "Name", pl: "Nazwa")),
         (
@@ -614,7 +616,7 @@ fn sorts(at: &Location, look: &Look) -> Rows {
         Location::Search(_) | Location::Recent => by.push((SortBy::Place, "folder", t!("Расположение", "Location", ar: "الموقع", ja: "場所", pt: "Local", zh: "位置", es: "Ubicación", de: "Speicherort", fr: "Emplacement", tr: "Konum", tw: "位置", ko: "위치", uk: "Розташування", pl: "Lokalizacja"))),
         _ => by.push((SortBy::Created, "calendar_ltr", t!("Дата создания", "Date created", ja: "作成日時", pt: "Data de criação", zh: "创建日期", es: "Fecha de creación", de: "Erstelldatum", fr: "Date de création", tr: "Oluşturulma tarihi", tw: "建立日期", uk: "Дата створення", pl: "Data utworzenia"))),
     }
-    let mut m: Rows = by.into_iter().map(|(b, sign, text)| run(text, sign, Cmd::Sort(b, o.down)).checked(o.by == b).into()).collect();
+    let mut m: Rows = by.into_iter().map(|(b, sign, text)| run(text, sign, Cmd::Sort(b, first(b))).checked(o.by == b).into()).collect();
     m.push(Row::Line);
     m.push(run(t!("По возрастанию", "Ascending", ar: "تصاعدي", ja: "昇順", pt: "Crescente", zh: "升序", es: "Ascendente", de: "Aufsteigend", fr: "Croissant", tr: "Artan", tw: "遞增", uk: "За зростанням", pl: "Rosnąco"), "arrow_up", Cmd::Sort(o.by, false)).checked(!o.down).into());
     m.push(run(t!("По убыванию", "Descending", ar: "تنازلي", ja: "降順", pt: "Decrescente", zh: "降序", es: "Descendente", de: "Absteigend", fr: "Décroissant", tr: "Azalan", tw: "遞減", uk: "За спаданням", pl: "Malejąco"), "arrow_down", Cmd::Sort(o.by, true)).checked(o.down).into());
@@ -785,6 +787,23 @@ mod tests {
         assert_eq!(texts(&packed(&[file("a")])), ["Open", "Copy", "Extract here"]);
         assert_eq!(texts(&packed(&[file("a"), file("b")])), ["Copy", "Extract here"]);
         assert_eq!(texts(&trashed()), ["Restore", "Delete permanently", "-", "Properties"]);
+    }
+    #[test]
+    fn an_order_can_be_for_all_folders_but_not_from_the_trash() {
+        let last = |at: &Location| texts(&sorts(at, &Look::default())).pop().unwrap();
+        assert_eq!(last(&Location::Folder("/home/user".into())), "Use this order in all folders");
+        assert_eq!(last(&Location::Trash), "Folders first");
+    }
+    #[test]
+    fn a_new_order_begins_with_what_is_wanted_most() {
+        let rows = sorts(&Location::Folder("/home/user".into()), &Look::default());
+        let down = |name: &str| {
+            rows.iter().find_map(|r| match r {
+                Row::Item(Item { text, cmd: Some(Do::Run(Cmd::Sort(_, down))), .. }) if text == name => Some(*down),
+                _ => None,
+            })
+        };
+        assert_eq!((down("Name"), down("Date modified"), down("Size"), down("Type")), (Some(false), Some(true), Some(true), Some(false)));
     }
     #[test]
     fn only_some_archives_take_a_password() {

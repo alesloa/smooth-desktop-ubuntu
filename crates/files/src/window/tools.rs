@@ -3,11 +3,9 @@ use super::address::Address;
 use super::lay::{nice_width, put, Lay};
 use super::names;
 use crate::{Cmd, Host};
-use smooth_fs::listing::SortBy;
 use smooth_fs::prefs::Look;
 use smooth_kit::gtk::{self, prelude::*};
-use smooth_kit::menu::{self, Item, Row};
-use smooth_kit::{icon, t};
+use smooth_kit::icon;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -167,7 +165,12 @@ impl Tools {
             move |w, h| weak.upgrade().iter().for_each(|m| m.place(w, h))
         });
         type Open = fn(&Rc<dyn Host>, &gtk::Widget, &Look);
-        let menus: [(&gtk::Button, Open); 4] = [(&me.new, |h, on, _| crate::menu::new(h, on)), (&me.sort, sort_menu), (&me.view, crate::menu::view), (&me.more, crate::menu::more)];
+        let menus: [(&gtk::Button, Open); 4] = [
+            (&me.new, |h, on, _| crate::menu::new(h, on)),
+            (&me.sort, |h, on, l| crate::menu::sort(h, on, 0.0, f64::from(on.height()) + 3.0, l)),
+            (&me.view, crate::menu::view),
+            (&me.more, crate::menu::more),
+        ];
         for (b, open) in menus {
             let (weak, host) = (weak.clone(), host.clone());
             b.connect_clicked(move |b| {
@@ -220,28 +223,6 @@ impl Tools {
         }
         put(&self.address.root, p.pill.0, if two_rows(w) { ROW } else { TOP }, p.pill.1, SIZE);
     }
-}
-
-fn sort_menu(host: &Rc<dyn Host>, on: &gtk::Widget, look: &Look) {
-    let o = look.order;
-    let mut rows: Vec<Row<Cmd>> = [
-        (SortBy::Name, t!("Имя", "Name", ja: "名前", zh: "名称", de: "Name", es: "Nombre", fr: "Nom", pl: "Nazwa")),
-        (SortBy::Modified, t!("Дата изменения", "Date modified", ja: "更新日時", zh: "修改日期", de: "Änderungsdatum", es: "Fecha de modificación", fr: "Modifié le", pl: "Data modyfikacji")),
-        (SortBy::Type, names::type_chosen()),
-        (SortBy::Size, t!("Размер", "Size", ja: "サイズ", zh: "大小", de: "Größe", es: "Tamaño", fr: "Taille", pl: "Rozmiar")),
-        (SortBy::Created, t!("Дата создания", "Date created", ja: "作成日時", zh: "创建日期", de: "Erstelldatum", es: "Fecha de creación", fr: "Créé le", pl: "Data utworzenia")),
-    ]
-    .into_iter()
-    // Dates and sizes are mostly wanted with the newest and biggest on top.
-    .map(|(by, name)| Item::new(name, Cmd::Sort(by, if by == o.by { o.down } else { matches!(by, SortBy::Modified | SortBy::Size | SortBy::Created) })).checked(by == o.by).into())
-    .collect();
-    rows.push(Row::Line);
-    rows.push(
-        Item::new(t!("По возрастанию", "Ascending", ja: "昇順", zh: "递增", de: "Aufsteigend", es: "Ascendente", fr: "Croissant", pl: "Rosnąco"), Cmd::Sort(o.by, false)).checked(!o.down).into(),
-    );
-    rows.push(Item::new(t!("По убыванию", "Descending", ja: "降順", zh: "递减", de: "Absteigend", es: "Descendente", fr: "Décroissant", pl: "Malejąco"), Cmd::Sort(o.by, true)).checked(o.down).into());
-    let host = host.clone();
-    menu::show(on, 0.0, f64::from(on.height()), rows, move |c| host.run(c));
 }
 
 #[cfg(test)]

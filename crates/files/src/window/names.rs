@@ -109,9 +109,6 @@ pub fn release_right() -> &'static str {
 pub fn release_left() -> &'static str {
     t!("Отпустите, чтобы открыть слева", "Release to open on the left", ar: "أفلت للفتح على اليسار", ja: "離すと左側に開きます", pt: "Solte para abrir à esquerda", zh: "松开以在左侧打开", es: "Suelta para abrir a la izquierda", de: "Loslassen, um links zu öffnen", fr: "Relâchez pour ouvrir à gauche", tr: "Bırakınca solda açılır", tw: "放開即可在左側開啟", ko: "놓으면 왼쪽에서 열립니다", uk: "Відпустіть, щоб відкрити ліворуч", pl: "Upuść, aby otworzyć po lewej")
 }
-pub fn type_chosen() -> &'static str {
-    t!("Тип", "Type", ar: "النوع", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", fr: "Type", tr: "Tür", tw: "類型", ko: "유형", uk: "Тип", pl: "Typ")
-}
 pub fn settings() -> &'static str {
     t!("Параметры", "Settings", ar: "الإعدادات", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", ko: "설정", uk: "Параметри", pl: "Ustawienia")
 }
