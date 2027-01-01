@@ -70,6 +70,10 @@ pub fn outline(s: &gtk::Snapshot, r: &Rect, c: Color, round: f32, width: f32) {
     let c = theme::rgba(c);
     s.append_border(&gsk::RoundedRect::from_rect(rect(r), round), &[width; 4], &[c; 4]);
 }
+/// White paper: on a white window nobody sees where it ends, so it gets an edge. A photo does without.
+fn is_page(mime: &str) -> bool {
+    mime == "application/pdf"
+}
 /// Where the text stands, without the free room above it.
 pub fn text(s: &gtk::Snapshot, l: &pango::Layout, x: f64, y: f64, c: Color) {
     s.save();
@@ -331,6 +335,9 @@ impl Inner {
                     s.push_opacity(f64::from(f));
                 }
                 s.append_scaled_texture(t, gsk::ScalingFilter::Trilinear, &rect(&at));
+                if is_page(&item.e.mime) {
+                    outline(s, &at, p.text.alpha(0.12), 0.0, 1.0);
+                }
                 if f < 1.0 {
                     s.pop();
                 }
@@ -511,5 +518,14 @@ pub fn name_x(left: f64) -> f64 {
         16.0
     } else {
         10.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_page_has_an_edge_and_a_picture_has_none() {
+        assert!(super::is_page("application/pdf"));
+        assert!(!super::is_page("image/png") && !super::is_page("video/mp4"));
     }
 }

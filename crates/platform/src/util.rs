@@ -364,6 +364,17 @@ pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
         eprintln!("cannot start a thread: {e}");
     }
 }
+/// What `f` has to say, if it says it within `wait`. Later than that it goes to `late`, on the thread it was made on.
+pub fn within<T: Send + 'static>(wait: Duration, name: &str, f: impl FnOnce() -> T + Send + 'static, late: impl FnOnce(T) + Send + 'static) -> Option<T> {
+    // Without room in the line a thing is either taken or comes back.
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    thread(name, move || {
+        if let Err(e) = tx.send(f()) {
+            late(e.0)
+        }
+    });
+    rx.recv_timeout(wait).ok()
+}
 /// Let everything else go first. For the thread that calls it, and for good.
 pub fn low_priority() {
     unsafe {
@@ -463,6 +474,18 @@ pub fn give_back() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn waits_only_so_long_and_loses_nothing() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (late, wait) = (tx.clone(), Duration::from_secs(5));
+        assert_eq!(within(wait, "test", || 1, move |n| late.send(n).unwrap()), Some(1));
+        let (answer, silent) = std::sync::mpsc::channel();
+        let t = Instant::now();
+        assert_eq!(within(Duration::from_millis(50), "test", move || silent.recv().unwrap(), move |n: i32| tx.send(n).unwrap()), None);
+        assert!(t.elapsed() < wait);
+        answer.send(2).unwrap();
+        assert_eq!(rx.iter().collect::<Vec<_>>(), [2]);
+    }
     #[test]
     fn asks_who_is_there_only_when_somebody_may_have_left() {
         let may = |was, since| may_be_idle(Duration::from_secs(was), Duration::from_secs(since), Duration::from_secs(45));

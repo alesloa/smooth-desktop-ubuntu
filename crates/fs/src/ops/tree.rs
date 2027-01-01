@@ -9,7 +9,7 @@ use crate::undo::{Act, Record, Stamp};
 use smooth_kit::{t, tf};
 use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// One file or folder this job has made.
@@ -29,6 +29,24 @@ struct Unit {
     at: PathBuf,
     /// Of `log`. Empty: renamed, with no need to copy.
     log: std::ops::Range<usize>,
+    /// What had this name before is gone. This stays when the job is taken back, or there would be neither.
+    over: bool,
+}
+/// What other things of this job are called. Nobody is asked whether one of them may replace another: on many drives `a`
+/// and `A` are one name, and the first would be gone.
+#[derive(Default)]
+struct Taken(HashMap<String, Vec<PathBuf>>);
+impl Taken {
+    fn key(p: &Path) -> String {
+        p.to_string_lossy().to_lowercase()
+    }
+    fn add(&mut self, p: &Path) {
+        self.0.entry(Taken::key(p)).or_default().push(p.into());
+    }
+    /// `now` is what has this name at the moment.
+    fn has(&self, p: &Path, now: &Metadata) -> bool {
+        self.0.get(&Taken::key(p)).is_some_and(|all| all.iter().any(|q| q == p || q.symlink_metadata().is_ok_and(|m| sys::same(&m, now))))
+    }
 }
 enum Put {
     There(Option<Made>),
@@ -46,8 +64,7 @@ struct Tree<'r, 'a> {
     mine: HashSet<(u64, u64)>,
     /// The size of this, and of all that is in it, is known.
     counted: Option<PathBuf>,
-    /// What other things of this job are called.
-    taken: HashSet<PathBuf>,
+    taken: Taken,
     /// Folders that were moved into others, with their rights, and those of them that are gone.
     merged: HashMap<PathBuf, u32>,
     emptied: Vec<(PathBuf, u32)>,
@@ -90,7 +107,7 @@ pub(crate) fn copy_to(run: &mut Run, pairs: &[(PathBuf, PathBuf)]) -> Result<(),
     // What was finished before a stop stays.
     let r = pairs.iter().try_for_each(|(f, at)| t.top(f, at));
     let (log, units) = (std::mem::take(&mut t.log), std::mem::take(&mut t.units));
-    let records = units.into_iter().map(|u| {
+    let records = units.into_iter().filter(|u| !u.over).map(|u| {
         let stamp = log[u.log].iter().filter_map(|m| Some(Stamp::part(m.at.strip_prefix(&u.at).ok()?, &m.id, m.folder))).collect();
         Record { from: Some(u.from), at: u.at, stamp }
     });
@@ -118,7 +135,7 @@ pub(crate) fn go(run: &mut Run, pairs: &[(PathBuf, PathBuf)], quiet: bool) -> Re
         t.top(from, to)
     });
     let (units, emptied) = (std::mem::take(&mut t.units), std::mem::take(&mut t.emptied));
-    run.act(Act::Moved(units.into_iter().map(|u| (u.from, u.at)).collect()));
+    run.act(Act::Moved(units.into_iter().filter(|u| !u.over).map(|u| (u.from, u.at)).collect()));
     run.act(Act::Emptied(emptied));
     r
 }
@@ -168,7 +185,7 @@ fn left_out(run: &Run, src: &Path) -> Result<(), Stopped> {
 
 impl<'r, 'a> Tree<'r, 'a> {
     fn new(run: &'r mut Run<'a>, moving: bool) -> Tree<'r, 'a> {
-        Tree { run, moving, log: vec![], units: vec![], mine: HashSet::new(), counted: None, taken: HashSet::new(), merged: HashMap::new(), emptied: vec![] }
+        Tree { run, moving, log: vec![], units: vec![], mine: HashSet::new(), counted: None, taken: Taken::default(), merged: HashMap::new(), emptied: vec![] }
     }
     fn top(&mut self, src: &Path, dst: &Path) -> Result<(), Stopped> {
         let (log, units, acts) = (self.log.len(), self.units.len(), self.run.acts.len());
@@ -223,7 +240,7 @@ impl<'r, 'a> Tree<'r, 'a> {
             if let Some(old) = old {
                 let target = dst.metadata().ok();
                 let old_dir = target.as_ref().is_some_and(|m| m.is_dir());
-                if self.taken.contains(&dst) {
+                if self.taken.has(&dst, &old) {
                     dst = self.other_name(&dst, m.is_dir());
                     continue;
                 }
@@ -300,8 +317,8 @@ impl<'r, 'a> Tree<'r, 'a> {
                 End::Done(Put::There(_)) => {
                     self.run.ctl.did(0, 1);
                     self.run.barrier |= over;
-                    self.taken.insert(dst.into());
-                    self.units.push(Unit { from: src.into(), at: dst.into(), log: 0..0 });
+                    self.taken.add(dst);
+                    self.units.push(Unit { from: src.into(), at: dst.into(), log: 0..0, over });
                     return Ok(Some(true));
                 }
                 End::Done(Put::Taken) => return Ok(None),
@@ -326,13 +343,13 @@ impl<'r, 'a> Tree<'r, 'a> {
             End::Done(Put::There(Some(made))) => {
                 self.run.ctl.did(0, 1);
                 self.run.barrier |= over;
-                self.taken.insert(dst.into());
+                self.taken.add(dst);
                 if made.was.links > 1 {
                     // Another name for the same file changes the file a little.
                     self.log.iter_mut().filter(|l| (l.id.dev, l.id.ino) == (made.id.dev, made.id.ino)).for_each(|l| l.id = made.id);
                 }
                 self.log.push(made);
-                self.units.push(Unit { from: src.into(), at: dst.into(), log: first..first + 1 });
+                self.units.push(Unit { from: src.into(), at: dst.into(), log: first..first + 1, over });
                 Ok(Some(true))
             }
             End::Done(_) => Ok(None),
@@ -351,7 +368,7 @@ impl<'r, 'a> Tree<'r, 'a> {
             _ => return Ok(Some(false)),
         };
         self.mine.insert((id.dev, id.ino));
-        self.taken.insert(dst.into());
+        self.taken.add(dst);
         self.log.push(Made { from: src.into(), was: Id::new(m), at: dst.into(), id, folder: true, over: false });
         let whole = self.children(src, dst)?;
         // At the end, because what is written into a folder changes its time, and a folder can be closed for writing.
@@ -359,7 +376,7 @@ impl<'r, 'a> Tree<'r, 'a> {
         self.run.ctl.did(0, 1);
         if whole || !self.moving {
             self.units.truncate(units);
-            self.units.push(Unit { from: src.into(), at: dst.into(), log: first..self.log.len() });
+            self.units.push(Unit { from: src.into(), at: dst.into(), log: first..self.log.len(), over: false });
         }
         Ok(Some(whole))
     }
@@ -401,7 +418,11 @@ impl<'r, 'a> Tree<'r, 'a> {
 
     /// The job was stopped: what it has copied goes again, unless somebody has changed it, or it is the only one there is.
     fn take_back(&mut self, first: usize) {
-        for m in self.log.drain(first..).rev() {
+        let all: Vec<Made> = self.log.drain(first..).collect();
+        // A folder that was finished can be closed for writing by now, as the one it comes from.
+        let closed = |m: &&Made| m.folder && !m.over && m.at.symlink_metadata().is_ok_and(|n| (n.dev(), n.ino()) == (m.id.dev, m.id.ino));
+        all.iter().filter(closed).for_each(|m| _ = std::fs::set_permissions(&m.at, std::fs::Permissions::from_mode(0o700)));
+        for m in all.into_iter().rev() {
             if m.over || m.from.symlink_metadata().is_err() {
                 continue;
             }

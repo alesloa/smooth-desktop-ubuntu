@@ -198,7 +198,7 @@ fn moving(path: &Path, head: &[u8], max: u32, stop: &Cancel) -> Option<Preview> 
 
 /// The first ones at once. The others come when somebody turns to them.
 fn pages(path: &Path, max: u32, stop: &Cancel) -> Option<Preview> {
-    let out = outside::output("pdfinfo", &[path.as_os_str()], 1 << 20, stop);
+    let out = outside::about(path, "pdfinfo", &[path.as_os_str()], 1 << 20, stop);
     // Both come from the same makers: what this one cannot read, the other cannot draw.
     let all = String::from_utf8_lossy(&out?).lines().find_map(|l| l.strip_prefix("Pages:")?.trim().parse::<usize>().ok());
     let first = all.unwrap_or(1).min(3);

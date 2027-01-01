@@ -34,7 +34,7 @@ const DOCUMENT: u64 = 100 << 20;
 pub fn has(path: &Path, size: u64, words: &Words, stop: &Cancel) -> bool {
     let end = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     match end.as_str() {
-        "pdf" if size < DOCUMENT => outside::output("pdftotext", &[OsStr::new("-q"), path.as_os_str(), OsStr::new("-")], DOCUMENT, stop).is_some_and(|t| words.in_text(&t)),
+        "pdf" if size < DOCUMENT => outside::about(path, "pdftotext", &[OsStr::new("-q"), path.as_os_str(), OsStr::new("-")], DOCUMENT, stop).is_some_and(|t| words.in_text(&t)),
         "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "odt" | "ods" | "odp" | "epub" if size < DOCUMENT => document(path, stop).is_some_and(|t| words.in_text(&t)),
         _ => text(path, words, stop).unwrap_or(false),
     }

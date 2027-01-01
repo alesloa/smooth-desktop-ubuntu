@@ -100,10 +100,14 @@ fn show(app: &gtk::Application, at: &Location) {
         }
     });
     let s = said.clone();
-    let watch = listing::watch(at, move |c| {
-        println!("{} {c:?}", smooth_kit::glib::DateTime::now_local().and_then(|t| t.format("%T.%f")).unwrap_or_default());
-        s.set_text(&format!("{c:?}"));
-    });
+    let watch = listing::watch(
+        at,
+        || {},
+        move |c| {
+            println!("{} {c:?}", smooth_kit::glib::DateTime::now_local().and_then(|t| t.format("%T.%f")).unwrap_or_default());
+            s.set_text(&format!("{c:?}"));
+        },
+    );
     win.win.connect_destroy(move |_| _ = &watch);
 
     let tools = gtk::Box::new(gtk::Orientation::Horizontal, 8);

@@ -203,7 +203,9 @@ impl Out {
         }
         self.opened |= i.locked;
         sys::close(f).map_err(named)?;
-        open_up(&at, i.mode, i.time).map_err(named)?;
+        // It starts what it says with a double click when it may be run, and looks like whatever it wants.
+        let shortcut = at.extension().is_some_and(|e| e.eq_ignore_ascii_case("desktop"));
+        open_up(&at, i.mode.map(|m| if shortcut { m & !0o111 } else { m }), i.time).map_err(named)?;
         temp.done();
         self.first.insert(i.name.clone(), at);
         Ok(())

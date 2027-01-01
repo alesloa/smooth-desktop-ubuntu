@@ -15,7 +15,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: The tag, the program and the changelog agree
@@ -32,7 +32,7 @@ jobs:
       - name: It says what it should
         run: test "$(target/release/smooth --version)" = "Smooth ${TAG#v}"
       - run: mkdir out && for p in smooth smooth-files smooth-tasks; do cp target/release/$p out/$p-x86_64-linux; done && cp notes.md out && dev/licences.py > out/LICENCES.txt && cd out && sha256sum smooth*-x86_64-linux > SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release
           path: out
@@ -50,10 +50,10 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release
           path: out
