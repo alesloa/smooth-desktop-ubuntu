@@ -189,7 +189,7 @@ export function make(host) {
     };
 
     // Where windows shrink to when they are put away, and grow from again. Without it GNOME takes the corner of the
-    // screen. Window → its place, and the one it had before, which a dock may have given it.
+    // screen. Window → its place `at`, what GNOME was told last `set`, and what somebody else had told it `before`.
     const told = new Map();
     const homes = list => {
         const all = screens();
@@ -199,18 +199,32 @@ export function make(host) {
             const s = all.find(q => q.id === screen);
             const at = s ? [...toStage(x, y, [s]), width / s.scale, height / s.scale].map(Math.round) : [];
             if (at.length && at.every(v => Math.abs(v) < FAR) && at[2] > 0 && at[3] > 0) {
-                const [had, old] = told.has(w) ? [] : w.get_icon_geometry();
-                const before = told.get(w)?.before ?? (had ? old : null);
-                told.set(w, {at: new Mtk.Rectangle({x: at[0], y: at[1], width: at[2], height: at[3]}), before});
+                const place = new Mtk.Rectangle({x: at[0], y: at[1], width: at[2], height: at[3]});
+                told.set(w, {before: null, set: null, ...told.get(w), at: place});
                 shrinkTo(w);
             } else if (told.has(w)) {
+                notice(w);
                 w.set_icon_geometry(told.get(w).before);
                 told.delete(w);
             }
         }
     };
-    // Said again right before it is needed: a dock that is out of sight goes on telling GNOME where its own icons are.
-    const shrinkTo = w => told.has(w) && w.set_icon_geometry(told.get(w).at);
+    // A dock that is out of sight goes on telling GNOME where its own icons are. That is what it gets back in the end.
+    const notice = w => {
+        const t = told.get(w);
+        const [has, now] = w.get_icon_geometry();
+        if (!has || !t.set || !now.equal(t.set))
+            t.before = has ? now : null;
+    };
+    // For the same reason it is said again right before it is needed.
+    const shrinkTo = w => {
+        const t = told.get(w);
+        if (!t)
+            return;
+        notice(w);
+        w.set_icon_geometry(t.at);
+        t.set = t.at;
+    };
 
     // Does something with a window, if it is still there.
     const on = f => p => {

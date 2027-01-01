@@ -433,7 +433,7 @@ impl App {
 
     /// GNOME lets a window shrink into its icon, but only if it knows where that is.
     fn tell_homes(&mut self) {
-        let bars: Vec<_> = self.screens.iter().map(Overlay::places).collect();
+        let bars: Vec<_> = self.screens.iter().map(|s| s.places(&self.st)).collect();
         let app = |h: isize| self.st.owner.get(&h).map_or("", String::as_str);
         let homes = smooth_core::tasks::homes(self.st.wins.iter().map(|w| (w.hwnd, app(w.hwnd), w.monitor)), &bars);
         if homes != self.homes {
@@ -1273,6 +1273,8 @@ impl App {
     pub fn start_over(&mut self) {
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
         self.grab = crate::input::Grab::None;
+        // The same pixels can be another place for GNOME now: it counts from the corner of all screens, in its own units.
+        self.homes.clear();
         self.gfx.recover();
         if self.build().is_ok() {
             if self.failed >= GIVE_BACK {

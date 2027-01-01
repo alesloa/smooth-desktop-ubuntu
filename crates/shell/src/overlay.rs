@@ -672,7 +672,7 @@ impl Overlay {
     }
 
     /// Where the icons of the apps are on the desktop, whether the bar is out at the moment or not.
-    pub fn places(&self) -> Places {
+    pub fn places(&self, st: &State) -> Places {
         let on_desktop = |r: Rect| {
             let r = px(r, self.scale);
             [self.m.x + r.x as i32, self.m.y + r.y as i32, r.w as i32, r.h as i32]
@@ -687,9 +687,10 @@ impl Overlay {
             let more = out.spots.iter().find(|p| matches!(p.act, Act::Toggle(What::Widget(Island::Apps))));
             rest = more.map(|p| p.r.offset(s.rect.x, s.rect.y));
         }
-        // Without one, the middle of the bar.
+        // Without one, the middle of the bar, or of its edge.
+        let edge = if st.cfg.bar.edge == Edge::Bottom { self.ctx.h } else { 0.0 };
         let bar = rest.or_else(|| self.island(Island::Apps)).or_else(|| self.island(Island::Pill));
-        let (x, y) = bar.map_or((self.ctx.w / 2.0, self.ctx.h), |r| (r.cx(), r.cy()));
+        let (x, y) = bar.map_or((self.ctx.w / 2.0, edge), |r| (r.cx(), r.cy()));
         Places { screen: self.m.id, icons, rest: on_desktop(rect(x - 12.0, y - 12.0, 24.0, 24.0)) }
     }
 
