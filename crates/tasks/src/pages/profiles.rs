@@ -236,6 +236,12 @@ impl Profiles {
         if found().is_empty() && stop.is_empty() {
             return t!("Закрывать нечего: ничего из этого не запущено", "There is nothing to close: none of it runs", de: "Nichts zu schließen: nichts davon läuft", es: "No hay nada que cerrar: nada de esto se está ejecutando", fr: "Rien à fermer : rien de tout cela n’est ouvert", pl: "Nie ma czego zamykać: nic z tego nie działa", ja: "閉じるものはありません。どれも実行されていません", zh: "没有需要关闭的程序：都没有在运行").into();
         }
+        // Two at once cannot be: until there is an answer, the other one is on.
+        if profiles::BOOK.read().is_some() {
+            self.quiet.set(true);
+            self.rows.iter().filter(|r| r.id == id).for_each(|r| r.switch.set_active(false));
+            self.quiet.set(false);
+        }
         let Some(take) = self.ask(id, &found(), &stop).await else { return String::new() };
         // The other one first: what it has closed comes back.
         if let Some(other) = profiles::BOOK.read().and_then(|u| u.id()) {
