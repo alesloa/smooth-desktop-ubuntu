@@ -3,6 +3,29 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 1.0.0
+
+Smooth Desktop comes to Ubuntu. It follows version 1.0.13 of [Smooth Desktop for Windows 11](https://github.com/laroping/smooth-desktop) by laroping and its contributors.
+
+### New
+
+- An explorer: tabs, two folders side by side, thumbnails, archives that open like folders, search, renaming of many files at once, undo, and a look into
+  any file with Space. It opens with Super+E and wherever a folder is opened.
+- A task manager: processes, performance with graphs, app history, startup, users, services and rules. It opens with Ctrl+Shift+Esc.
+- Quick search with Alt+Space, in any program.
+- The bar can stand at the left and the right edge, too, and islands at its ends.
+- Folders of apps in Start: drop one pinned app on another.
+- Volume of each app by scrolling over it on the bar, and a list of them with Super+Ctrl+V.
+- Windows can flow into their button and out of it. It is called the genie effect, and you find it in the settings.
+- A graph for the network, a clock format of your own, the keyboard layout on the bar, and a pill that shows only while music plays.
+- Search for one kind only: `app:chrome`, `file:bill`, `folder:music` or `.pdf:bill`.
+
+### Good to know
+
+- When Smooth quits, the app that opened folders before gets its place back.
+- Settings of the bar you had before stay as they are.
+- There is no Permanent mode. It replaces a part of Windows that Ubuntu does not have.
+
 ## 0.6.0 for Ubuntu
 
 Smooth comes to Ubuntu with GNOME 50. It is version 0.6.0 of [Smooth for Windows](https://github.com/fursonek/smooth) by fursonek and its contributors, with

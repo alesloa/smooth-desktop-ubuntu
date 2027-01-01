@@ -1,6 +1,7 @@
 libcairo2-dev
 libgdk-pixbuf-2.0-dev
 libglib2.0-dev
+libgtk-4-dev
 libpango1.0-dev
 libpulse-dev
 libsqlite3-dev

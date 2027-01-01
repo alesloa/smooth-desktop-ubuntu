@@ -1056,14 +1056,14 @@ dependencies = [
 
 [[package]]
 name = "smooth-bridge"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "smooth-compose"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
  "cairo-rs",
  "glib",
@@ -1078,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-core"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1088,7 +1088,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-files"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "smooth-fs",
@@ -1097,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-fs"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "serde",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-kit"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
  "async-channel",
  "gtk4",
@@ -1121,11 +1121,11 @@ dependencies = [
 
 [[package]]
 name = "smooth-motion"
-version = "0.6.0"
+version = "1.0.0"
 
 [[package]]
 name = "smooth-platform"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
  "cairo-rs",
  "gdk-pixbuf",
@@ -1143,14 +1143,14 @@ dependencies = [
 
 [[package]]
 name = "smooth-shapes"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "smooth-shell"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
  "gio",
  "glib",
@@ -1166,7 +1166,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-tasks"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "serde",

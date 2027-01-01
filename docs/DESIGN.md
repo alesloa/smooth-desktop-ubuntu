@@ -28,8 +28,16 @@ bridge   the line to the extension
 platform windows, keys, sound, media, network, notifications, dock and top bar, tray
 shell    state, views, input, and the loop that ties them together
 
+kit      what the windows of the explorer and the task manager share: look, menus, dialogs, threads
+fs       what a file manager does, without its window: folders, copying, undo, archives, search, thumbnails
+files    the explorer: the window, and one module for each part of it
+tasks    the task manager: what is measured, what can be done about it, and the window
+
 extension  the other half, in JavaScript: a file for each thing it does
 ```
+
+The bar paints by itself, because it has to be above all windows and blur what is behind it. The explorer and the task manager are ordinary windows. They use
+GTK 4 with a look of their own, and are programs of their own, so that the bar loads none of it.
 
 `compose` knows nothing about the shell, `platform` draws nothing, and `core` asks the system nothing.
 

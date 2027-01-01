@@ -1,18 +1,19 @@
-# Changing Smooth
+# Changing Smooth Desktop for Ubuntu
 
 Start with [docs/DESIGN.md](docs/DESIGN.md); it is short and says which rules must hold. [docs/PROTOCOL.md](docs/PROTOCOL.md) says how the program and
 the extension talk.
 
 This is the version for Ubuntu. A change that has nothing to do with Ubuntu, such as a better translation or a sum the calculator gets wrong, is worth more
-in [the original](https://github.com/fursonek/smooth), where everybody gets it. Problems with this version do not belong there.
+in [the original](https://github.com/laroping/smooth-desktop), where everybody gets it. Problems with this version do not belong there.
 
 ## Building
 
-You need Ubuntu with GNOME 50, [Rust](https://rustup.rs) 1.90 or newer, and what the libraries of the desktop need for building:
+You need Ubuntu with GNOME 50, [Rust](https://rustup.rs) 1.92 or newer, and what the libraries of the desktop need for building:
 
 ```sh
-sudo apt install build-essential pkg-config libcairo2-dev libpango1.0-dev libpulse-dev libsqlite3-dev libgdk-pixbuf-2.0-dev
-cargo build -p smooth-shell --profile fast     # builds in seconds, runs like the release
+sudo apt install build-essential
+xargs -a dev/packages sudo apt install
+cargo build --profile fast     # builds in seconds, runs like the release
 ```
 
 ## Trying it
@@ -82,7 +83,7 @@ The command names the texts that were cut.
 3. Commit, then `git tag vx.y.z` and `git push origin main vx.y.z`.
 
 [The workflow](.github/workflows/release.yml) builds it, runs the tests and publishes it. Nothing has been released for Ubuntu so far.
-Smooth looks for a file `smooth-x86_64-linux` in the repository named in `core/release.rs`. Every copy offers the new version within six hours,
+Smooth looks for the files `smooth-x86_64-linux`, `smooth-files-x86_64-linux` and `smooth-tasks-x86_64-linux` in the repository named in `core/release.rs`. Every copy offers the new version within six hours,
 so try the build before the tag. To take a release back, delete it on GitHub and publish a higher number: nobody goes back to a lower one.
 
 ## Reporting a problem
