@@ -87,8 +87,12 @@ pub fn show<C: Clone + 'static>(on: &impl IsA<gtk::Widget>, x: f64, y: f64, rows
         pick(c)
     });
     pop.set_child(Some(&fill(rows, &pick)));
+    // The hint of a button would lie on top of the menu. It is off already if the menu before has not quite gone.
+    let (hint, at) = (on.has_tooltip() || on.tooltip_text().is_some(), on.downgrade());
+    on.set_has_tooltip(false);
     // Not in the signal itself: the row that was chosen is still at work.
     pop.connect_closed(move |p| {
+        at.upgrade().iter().for_each(|w| w.set_has_tooltip(hint));
         // Back to where it was. The system would take the first button of the window.
         if let Some(f) = focus.as_ref().filter(|f| f.is_mapped()) {
             f.grab_focus();
