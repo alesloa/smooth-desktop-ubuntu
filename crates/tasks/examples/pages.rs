@@ -1,6 +1,7 @@
 //! The pages that are no tables, with made-up numbers: `cargo run -p smooth-tasks --example pages -- performance cores`
 //! Words: `performance`, `boost`, `settings`; `cores`, `kernel`; `small` for a low window; `many` for a lot of devices;
-//! `busy` for a computer with a lot to do; `real` for the numbers of this one. The apps that `boost` closes are programs that sleep. Its power profiles are real:
+//! `busy` for a computer with a lot to do; `real` for the numbers of this one. The apps that `boost` closes are programs that sleep:
+//! the profiles Game and Work have a list of their own with them, and with `stop=NAME.service` a service of yours. The power profiles are real:
 //! with `DBUS_SYSTEM_BUS_ADDRESS` at a bus of its own and the word `power`, they are made up as well.
 use smooth_kit::gio::{self, prelude::*};
 use smooth_kit::gtk::{self, glib, prelude::*};
@@ -12,6 +13,7 @@ use std::sync::Arc;
 use tasks::app::Host;
 use tasks::data::*;
 use tasks::model::Page;
+use tasks::pages::profiles::{List, Lists, What};
 use tasks::pages::{self, Body, Make};
 
 /// The same numbers each time.
@@ -69,6 +71,14 @@ fn alive(s: &mut Snapshot) -> Vec<Child> {
         out.push(c);
     }
     out
+}
+/// Never the real list: this is a computer that somebody uses.
+fn boost(host: Rc<dyn Host>) -> Rc<dyn Body> {
+    let services = std::env::args().filter_map(|a| a.strip_prefix("stop=").map(str::to_string)).map(|s| (&*s.leak(), true)).collect();
+    let real = std::env::args().any(|a| a == "real");
+    let of = |all: &[(&'static str, What)]| if real { vec![] } else { all.to_vec() };
+    let game = List { apps: of(&[("dropbox", What::Sync), ("slack", What::Chat)]), services };
+    pages::boost::with(host, Lists { game, work: List { apps: of(&[("steam", What::Games)]), services: vec![] } })
 }
 /// Power profiles that are only a word in here.
 fn power() -> Option<()> {
@@ -309,8 +319,7 @@ fn main() -> glib::ExitCode {
             power();
         }
         let host = Rc::new(Demo { win: w.win.clone().upcast(), toasts, now: RefCell::new(Arc::new(s)), go: RefCell::default(), apps: RefCell::new(apps) });
-        let all: Vec<(&'static str, Page, Make)> =
-            vec![("Performance", Page::Performance, pages::performance::new), ("Boost", Page::Boost, pages::boost::new), ("Settings", Page::Settings, pages::settings::new)];
+        let all: Vec<(&'static str, Page, Make)> = vec![("Performance", Page::Performance, pages::performance::new), ("Boost", Page::Boost, boost), ("Settings", Page::Settings, pages::settings::new)];
         let head = gtk::Box::builder().spacing(8).margin_start(20).margin_end(12).margin_top(8).margin_bottom(9).build();
         let stack = gtk::Stack::new();
         let bodies: Rc<Vec<Rc<dyn Body>>> = Rc::new(

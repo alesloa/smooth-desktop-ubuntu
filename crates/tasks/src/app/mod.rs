@@ -8,7 +8,7 @@ use crate::tray::Tray;
 use serde::{Deserialize, Serialize};
 use smooth_kit::dialog::Toasts;
 use smooth_kit::gtk::{self, gdk, prelude::*};
-use smooth_kit::{glib, t, task, tf};
+use smooth_kit::{gio, glib, t, task, tf};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::{Rc, Weak};
@@ -88,6 +88,8 @@ pub(crate) struct App {
     asked: RefCell<HashMap<&'static str, u64>>,
     /// How far back the history goes.
     days: Cell<u32>,
+    /// What the desktop was told last, and when.
+    noticed: RefCell<Option<(String, Instant)>>,
 }
 
 thread_local! {
@@ -170,9 +172,13 @@ impl App {
                 later: RefCell::default(),
                 asked: RefCell::default(),
                 days: Cell::new(30),
+                noticed: RefCell::default(),
             }
         });
         a.listen();
+        // A click on a notice.
+        let me = Rc::downgrade(&a);
+        app.connect_activate(move |_| me.upgrade().iter().for_each(|a| a.show()));
         let me = Rc::downgrade(&a);
         signals::on_end(move || {
             if let Some(a) = me.upgrade() {
@@ -291,7 +297,7 @@ impl App {
         self.w.win.destroy();
     }
     fn quit(&self) {
-        store::change(|s| s.last_page = self.page.get().id().into());
+        store::change(|s| s.last_page = self.page.get().listed().id().into());
         self.meter.take();
         self.tray.take();
     }
@@ -390,7 +396,7 @@ impl App {
         self.page.set(page);
         self.head.search.set_text("");
         self.enter(page);
-        store::change(|s| s.last_page = page.id().into());
+        store::change(|s| s.last_page = page.listed().id().into());
     }
 
     fn kept(&self, page: Page) -> Kept {
@@ -427,6 +433,7 @@ impl App {
                 Page::Services => d.services.is_some(),
                 Page::Startup => d.startup.is_some(),
                 Page::History => d.history.is_some(),
+                Page::Minutes => d.minutes.is_some(),
                 Page::Rules => true,
                 _ => d.snap.number > 0,
             };

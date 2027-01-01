@@ -5,7 +5,7 @@ use super::paint::{fill, frame, Area, Paint, Placer};
 use super::sheet::{self, Has};
 use super::{cards, Body};
 use crate::app::Host;
-use crate::data::Snapshot;
+use crate::data::{Gpu, Snapshot};
 use crate::store;
 use smooth_kit::gtk::{self, gdk, glib, pango, prelude::*};
 use smooth_kit::menu::{self, Item as Entry, Row as Line};
@@ -126,7 +126,7 @@ impl Body for Page {
     }
     fn update(&self, s: &Snapshot) {
         let set = store::settings();
-        let kinds = items::kinds(s);
+        let kinds = items::kinds(s, &set);
         if !kinds.contains(&self.chosen.borrow()) {
             self.chosen.replace(Kind::Cpu);
         }
@@ -366,6 +366,8 @@ enum Do {
     Each(bool),
     Kernel,
     Summary,
+    /// The one that is chosen, or none of them.
+    Hide(bool),
     Every(u64),
     Refresh,
     Copy,
@@ -376,6 +378,11 @@ impl Page {
             Do::Each(on) => store::change(|s| s.each_core = on),
             Do::Kernel => store::change(|s| s.kernel_times = !s.kernel_times),
             Do::Every(ms) => store::change(|s| s.every = ms),
+            Do::Hide(false) => store::change(|s| s.hidden_gpus.clear()),
+            Do::Hide(true) => {
+                let place = self.gpu().map(|g| items::place(&g).to_string());
+                store::change(|s| s.hidden_gpus.extend(place));
+            }
             Do::Refresh => self.host.refresh(),
             Do::Summary => return self.toggle_summary(),
             Do::Copy => {
@@ -384,6 +391,11 @@ impl Page {
             }
         }
         self.again();
+    }
+    /// The card that is chosen.
+    fn gpu(&self) -> Option<Gpu> {
+        let chosen = self.chosen.borrow();
+        self.host.snapshot().gpus.iter().find(|g| !g.npu && *chosen == Kind::Gpu(g.id.clone())).cloned()
     }
     fn menu(self: &Rc<Self>, on: &impl IsA<gtk::Widget>, x: f64, y: f64) {
         let set = store::settings();
@@ -400,6 +412,15 @@ impl Page {
                 .into(),
             );
             v.push(Entry::new(t!("Показать время ядра", "Show kernel times", ar: "إظهار أوقات النواة", ja: "カーネル時間を表示", pt: "Mostrar tempos de kernel", zh: "显示内核时间", es: "Mostrar tiempos de kernel", de: "Kernelzeiten anzeigen", fr: "Afficher les temps du noyau", tr: "Çekirdek sürelerini göster", tw: "顯示核心時間", uk: "Показувати час ядра", pl: "Pokaż czasy jądra"), Do::Kernel).checked(set.kernel_times).into());
+            v.push(Line::Line);
+        }
+        if self.gpu().is_some() {
+            v.push(Entry::new(t!("Скрыть этот GPU", "Hide this GPU", ar: "إخفاء هذا GPU", ja: "この GPU を非表示にする", pt: "Ocultar esta GPU", zh: "隐藏此 GPU", cs: "Skrýt toto GPU", es: "Ocultar esta GPU", de: "Diese GPU ausblenden", fr: "Masquer ce GPU", tr: "Bu GPU'yu gizle", tw: "隱藏此 GPU", ko: "이 GPU 숨기기", uk: "Приховати цей GPU", pl: "Ukryj ten GPU"), Do::Hide(true)).sign("eye_off").into());
+        }
+        if !set.hidden_gpus.is_empty() {
+            v.push(Entry::new(t!("Показать скрытые GPU", "Show hidden GPUs", ar: "إظهار وحدات GPU المخفية", ja: "非表示の GPU を表示する", pt: "Mostrar GPUs ocultas", zh: "显示已隐藏的 GPU", cs: "Zobrazit skrytá GPU", es: "Mostrar GPUs ocultas", de: "Ausgeblendete GPUs anzeigen", fr: "Afficher les GPU masqués", tr: "Gizli GPU'ları göster", tw: "顯示已隱藏的 GPU", ko: "숨겨진 GPU 표시", uk: "Показати приховані GPU", pl: "Pokaż ukryte GPU"), Do::Hide(false)).sign("eye").into());
+        }
+        if self.gpu().is_some() || !set.hidden_gpus.is_empty() {
             v.push(Line::Line);
         }
         v.push(Entry::new(t!("Сводка графиков", "Graph summary view", ar: "عرض ملخص الرسم البياني", ja: "グラフ概要ビュー", pt: "Exibição de resumo do gráfico", zh: "图表摘要视图", es: "Vista de resumen de gráficos", de: "Diagrammzusammenfassung", fr: "Vue résumée du graphique", tr: "Grafik özeti görünümü", tw: "圖表摘要檢視", uk: "Зведений перегляд графіків", pl: "Podsumowanie wykresów"), Do::Summary).checked(self.summary.get()).into());
