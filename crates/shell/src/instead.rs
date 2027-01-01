@@ -249,6 +249,9 @@ fn gone(f: &Path) -> Result<()> {
 
 /// What programs ask when they want a file shown in its folder.
 const NAME: &str = "org.freedesktop.FileManager1";
+pub fn service_file() -> PathBuf {
+    Desk::here().service
+}
 fn service() -> String {
     format!("[D-BUS Service]\nName={NAME}\nExec={} --service\n", install::word(&parts::program(0)))
 }

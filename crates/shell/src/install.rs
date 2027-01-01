@@ -128,6 +128,9 @@ fn write(to: &Path, bytes: &[u8]) -> Done {
 /// Delete a file, and the folders above it if nothing else is in them. Those that every user has stay.
 fn erase(f: &Path) {
     let _ = std::fs::remove_file(f);
+    erase_above(f);
+}
+fn erase_above(f: &Path) {
     let stay = [glib::home_dir(), glib::user_data_dir(), glib::user_config_dir()];
     let above = f.ancestors().skip(1).take_while(|d| !stay.iter().any(|s| s.starts_with(d)));
     // Only goes if it is empty.
@@ -361,6 +364,8 @@ pub fn uninstall() -> Done {
     stop()?;
     // While the programs are still there, should anything go wrong.
     instead::give_back();
+    // The file there may be somebody else's.
+    erase_above(&instead::service_file());
     if claude_undo().is_ok() {
         // Both were only there to give the status line back.
         for f in [earlier_line(), before_us(&claude_settings())] {
@@ -580,6 +585,20 @@ mod tests {
         ] {
             assert_eq!(copy(own), None, "{own}");
         }
+    }
+    #[test]
+    fn folders_go_only_when_they_are_empty() {
+        let dir = std::env::temp_dir().join(format!("smooth-erase-{}", std::process::id()));
+        let f = dir.join("dbus-1/services/x.service");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        for p in [&f, &dir.join("other")] {
+            std::fs::write(p, "x").unwrap();
+        }
+        erase_above(&f);
+        assert!(f.is_file());
+        erase(&f);
+        assert!(!dir.join("dbus-1").exists() && dir.join("other").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn a_shell_reads_the_path_as_it_is() {
