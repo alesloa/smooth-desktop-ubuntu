@@ -3,6 +3,15 @@ use super::*;
 
 /// Readings between two looks at a list that is on the screen.
 const SOMETIMES: u64 = 5;
+/// A rule says the same again for as long as its reason lasts.
+const AGAIN: Duration = Duration::from_secs(300);
+fn is_news(last: &mut Option<(String, Instant)>, text: &str, now: Instant) -> bool {
+    if last.as_ref().is_some_and(|(t, at)| t == text && now.duration_since(*at) < AGAIN) {
+        return false;
+    }
+    *last = Some((text.into(), now));
+    true
+}
 
 impl App {
     pub(super) fn measure(&self) {
@@ -38,7 +47,7 @@ impl App {
     }
     /// While the window is away, a message in it would reach nobody.
     fn notify(&self, text: &str) {
-        let Some(app) = self.w.win.application().filter(|_| self.hidden()) else { return };
+        let Some(app) = self.w.win.application().filter(|_| self.hidden() && is_news(&mut self.noticed.borrow_mut(), text, Instant::now())) else { return };
         let n = gio::Notification::new(&self.w.win.title().unwrap_or_default());
         n.set_body(Some(text));
         // The next one takes the place of this one.
@@ -120,5 +129,21 @@ impl App {
             glib::timeout_add_local_once(Duration::from_millis(ms), move || me.upgrade().iter().for_each(|a| a.read_lists(false)));
         }
         self.meter.borrow().iter().for_each(|m| m.now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_notice_is_not_repeated_while_its_reason_lasts() {
+        let (mut last, at) = (None, Instant::now());
+        let after = |s: u64| at + Duration::from_secs(s);
+        assert!(is_news(&mut last, "a", at));
+        assert!(!is_news(&mut last, "a", after(30)) && !is_news(&mut last, "a", after(290)));
+        assert!(is_news(&mut last, "b", after(291)), "another one is told at once");
+        assert!(is_news(&mut last, "a", after(292)));
+        assert!(is_news(&mut last, "a", after(600)), "and after a while it is told again");
     }
 }

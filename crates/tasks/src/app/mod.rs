@@ -88,6 +88,8 @@ pub(crate) struct App {
     asked: RefCell<HashMap<&'static str, u64>>,
     /// How far back the history goes.
     days: Cell<u32>,
+    /// What the desktop was told last, and when.
+    noticed: RefCell<Option<(String, Instant)>>,
 }
 
 thread_local! {
@@ -170,6 +172,7 @@ impl App {
                 later: RefCell::default(),
                 asked: RefCell::default(),
                 days: Cell::new(30),
+                noticed: RefCell::default(),
             }
         });
         a.listen();
