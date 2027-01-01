@@ -162,7 +162,29 @@ fn fill<C: Clone + 'static>(rows: Vec<Row<C>>, pick: &Rc<dyn Fn(C)>) -> gtk::Box
             Row::Item(i) => list.append(&row(i, pick, &beside)),
         }
     }
+    let (keys, rows) = (gtk::EventControllerKey::new(), list.downgrade());
+    keys.connect_key_pressed(move |_, k, _, _| {
+        let last = match k {
+            gdk::Key::Home | gdk::Key::KP_Home => false,
+            gdk::Key::End | gdk::Key::KP_End => true,
+            _ => return glib::Propagation::Proceed,
+        };
+        rows.upgrade().inspect(|r| _ = outermost(r, last));
+        glib::Propagation::Stop
+    });
+    list.add_controller(keys);
     list
+}
+/// Give the keyboard to the first row that can be chosen, or to the last one.
+fn outermost(rows: &gtk::Box, last: bool) -> bool {
+    let mut next = if last { rows.last_child() } else { rows.first_child() };
+    while let Some(w) = next {
+        if w.downcast_ref::<gtk::Box>().map_or_else(|| w.grab_focus(), |b| outermost(b, last)) {
+            return true;
+        }
+        next = if last { w.prev_sibling() } else { w.next_sibling() };
+    }
+    false
 }
 fn row<C: Clone + 'static>(i: Item<C>, pick: &Rc<dyn Fn(C)>, beside: &Rc<Beside>) -> gtk::Button {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
