@@ -13,6 +13,8 @@ mod procs;
 mod sockets;
 mod titles;
 
+#[cfg(test)]
+pub(crate) use procs::set_clock;
 pub use procs::started;
 
 use smooth_kit::async_channel::{Receiver, Sender};
