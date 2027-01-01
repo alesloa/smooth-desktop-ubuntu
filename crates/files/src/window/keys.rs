@@ -132,11 +132,15 @@ pub fn listen(win: &Rc<Win>) {
     }
 }
 fn press(win: &Rc<Win>, key: Key, code: u32, mods: M, phase: gtk::PropagationPhase) -> Propagation {
+    let focus = gtk::prelude::GtkWindowExt::focus(&win.kit.win);
+    // What is being deleted is still marked in the list, which would take Escape for itself.
+    if key == Key::Escape && phase == gtk::PropagationPhase::Capture && !focus.as_ref().is_some_and(|f| f.is::<gtk::Text>()) && crate::jobs::stop_deletes() {
+        return Stop;
+    }
     if bare(key, mods) != (phase == gtk::PropagationPhase::Bubble) {
         return Proceed;
     }
     let Some((half, tab)) = win.here() else { return Proceed };
-    let focus = gtk::prelude::GtkWindowExt::focus(&win.kit.win);
     let at = match &focus {
         Some(f) if f.is::<gtk::Text>() || f.is::<gtk::TextView>() => Focus::Typing,
         Some(f) if f.is_ancestor(&tab.root) || *f == *tab.root.upcast_ref::<gtk::Widget>() => Focus::Files,
