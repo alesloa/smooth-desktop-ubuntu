@@ -105,6 +105,22 @@ impl Step {
             Step::Delete { .. } => None,
         }
     }
+    /// As it is when the user is asked: with the folders where they really are. The helper goes through no link, so that
+    /// nobody can put one in the way afterwards.
+    fn real(&self) -> Step {
+        let mut s = self.clone();
+        let all: Vec<&mut PathBuf> = match &mut s {
+            Step::Copy { from, to, .. } | Step::Move { from, to, .. } | Step::Rename { from, to } => vec![from, to],
+            Step::Delete { at } | Step::Link { at, .. } | Step::Folder { at } => vec![at],
+            Step::File { at, like } => std::iter::once(at).chain(like).collect(),
+        };
+        for p in all {
+            if let Some((dir, name)) = p.parent().and_then(|d| d.canonicalize().ok()).zip(p.file_name()) {
+                *p = dir.join(name);
+            }
+        }
+        s
+    }
     /// Every path, and whether what is there now may be gone afterwards.
     fn paths(&self) -> Vec<(&Path, bool)> {
         match self {
@@ -153,7 +169,7 @@ fn seal(text: &[u8]) -> String {
 pub(crate) fn through(ctl: &Ctl, steps: &[Step], mut c: Command) -> Result<Bad, Fail> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
     let job = sys::Temp(sys::temp(&dir));
-    let text = serde_json::to_vec(steps).map_err(std::io::Error::from)?;
+    let text = serde_json::to_vec(&steps.iter().map(Step::real).collect::<Vec<_>>()).map_err(std::io::Error::from)?;
     sys::create(&job.0)?.write_all(&text)?;
     let mut child = c.arg(&job.0).arg(seal(&text)).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     // It stops when this end of the pipe is closed, also when we are no longer there.
@@ -225,13 +241,17 @@ pub(crate) fn check(s: &Step) -> Result<(), String> {
             return Err(format!("not a plain path: {}", p.display()));
         }
         let parent = p.parent().unwrap_or(p);
-        let real = std::fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?.join(p.file_name().unwrap_or_default());
+        let dir = std::fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        if dir != parent {
+            return Err(format!("there is a link in the way: {}", p.display()));
+        }
+        let real = p;
         if ["/proc", "/sys", "/dev"].iter().any(|d| real.starts_with(d) && !real.starts_with("/dev/shm")) {
             return Err(format!("belongs to the system: {}", p.display()));
         }
         let depth = real.components().count() - 1;
         let base = ["/usr", "/boot", "/var", "/lib", "/lib64", "/bin", "/sbin", "/etc"].iter().any(|d| real.starts_with(d)) && depth <= 2 && real.is_dir();
-        if goes && (depth <= 1 || base || sys::mounts().iter().any(|(m, _)| m.starts_with(&real))) {
+        if goes && (depth <= 1 || base || sys::mounts().iter().any(|(m, _)| m.starts_with(real))) {
             return Err(format!("the system needs it: {}", p.display()));
         }
     }
@@ -276,6 +296,11 @@ pub(crate) fn steps_done(ctl: &Ctl, steps: &[Step]) -> Bad {
             _ => Answer::Skip,
         });
         let before = r.out.failed.len();
+        // The ones before it can have taken long.
+        if let Err(e) = check(s) {
+            r.failed(s.item(), e);
+            continue;
+        }
         if one(&mut r, s).is_err() {
             break;
         }

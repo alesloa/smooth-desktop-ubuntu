@@ -491,6 +491,26 @@ fn the_helper_and_what_it_refuses() {
     let other = serde_json::to_string(&[Step::Delete { at: root.join("deeper") }]).unwrap();
     assert!(through(&ctl, &[Step::Folder { at: root.join("more") }], helper(&format!("printf %s '{other}' > \"$2\"; exec sudo -n"))).is_err());
     assert_eq!(all(&root), ["a", "deeper", "empty", "folder", "link", "moved"]);
+    // Or it puts a link in the way, while the helper is busy with something else. One that was there before is no harm.
+    fs::write(d.join("big"), vec![1u8; 300 << 20]).unwrap();
+    put(&d.join("in/a"), "a");
+    symlink(d.join("in"), d.join("link")).unwrap();
+    let steps = [copy(&d.join("big"), &root.join("big"), Over::Ask), Step::Delete { at: d.join("link/a") }];
+    let bad = std::thread::scope(|t| {
+        t.spawn(|| {
+            while fs::read_dir(&root).unwrap().count() < 7 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            fs::rename(d.join("in"), d.join("in2")).unwrap();
+            symlink(&root, d.join("in")).unwrap();
+        });
+        through(&ctl, &steps, helper("exec sudo -n")).unwrap()
+    });
+    assert!(bad.len() == 1 && bad[0].1.contains("link in the way") && root.join("a").exists(), "{bad:?}");
+    fs::remove_file(d.join("in")).unwrap();
+    fs::rename(d.join("in2"), d.join("in")).unwrap();
+    let steps = [Step::Delete { at: d.join("link/a") }, Step::Delete { at: root.join("big") }];
+    assert!(through(&ctl, &steps, helper("exec sudo -n")).unwrap().is_empty() && !d.join("in/a").exists());
     // The same through a question: a folder that only the administrator may change.
     let steps = [copy(&a, &root.join("a"), Over::Replace)];
     assert!(through(&ctl, &steps, helper("exec sudo -n")).unwrap().is_empty());
