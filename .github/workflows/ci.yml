@@ -20,7 +20,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && xargs -a dev/packages sudo apt-get install --yes
-      - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
+      # One version by its number: every new one has new complaints, and here each of them is an error.
+      - run: rustup toolchain install 1.95.0 --no-self-update --profile minimal --component rustfmt,clippy && rustup default 1.95.0
       - uses: actions/cache@v4
         with:
           path: |

@@ -550,7 +550,7 @@ impl Seen {
     fn aspect(&self) -> Option<f32> {
         let r = self.at.iter().find(|p| p.0 == self.screen).or(self.at.first())?.1;
         let (w, h) = (r.right - r.left, r.bottom - r.top);
-        (w > 0 && h > 0).then(|| w as f32 / h as f32)
+        (w > 0 && h > 0).then_some(w as f32 / h as f32)
     }
     fn reach(&self, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
         let q = self.at.iter().find(|p| p.0 == monitor)?.1;
