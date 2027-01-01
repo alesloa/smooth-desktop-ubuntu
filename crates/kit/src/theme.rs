@@ -92,6 +92,8 @@ pub fn css(c: Color) -> String {
 }
 
 type Listener = Box<dyn Fn(&Pal)>;
+const LOOKS: &str = "org.gnome.desktop.interface";
+
 thread_local! {
     static NOW: Cell<Option<Pal>> = const { Cell::new(None) };
     static OWN: Cell<Option<Theme>> = const { Cell::new(None) };
@@ -132,11 +134,18 @@ pub fn set_own(t: Option<Theme>) {
 pub fn config() -> Config {
     Config::load(&crate::store::root().join("config.toml"))
 }
+/// The settings of the desktop. A computer with another desktop may not have them, and to ask for them would end the program.
+fn system() -> Option<gtk::gio::Settings> {
+    gtk::gio::SettingsSchemaSource::default()?.lookup(LOOKS, true)?;
+    Some(gtk::gio::Settings::new(LOOKS))
+}
 fn read() -> Pal {
     let look = config().look;
-    let system = gtk::gio::Settings::new("org.gnome.desktop.interface");
-    let dark = is_dark(OWN.get().unwrap_or(look.theme), &system.string("color-scheme"));
-    let accent = Color::parse(&look.accent).unwrap_or_else(|| gnome_accent(&system.string("accent-color")));
+    let system = system();
+    // An older GNOME has no colour of its own.
+    let chosen = |key: &str| system.as_ref().filter(|s| s.settings_schema().is_some_and(|x| x.has_key(key))).map(|s| s.string(key)).unwrap_or_default();
+    let dark = is_dark(OWN.get().unwrap_or(look.theme), &chosen("color-scheme"));
+    let accent = Color::parse(&look.accent).unwrap_or_else(|| gnome_accent(&chosen("accent-color")));
     Pal::new(dark, accent)
 }
 /// As the bar has it. `default` is what Ubuntu begins with, and it is light.
@@ -168,12 +177,14 @@ pub(crate) fn start() {
     }
     SHEET.set(Some(provider));
     sheet();
-    let system = gtk::gio::Settings::new("org.gnome.desktop.interface");
-    system.connect_changed(None, |_, key| {
-        if matches!(key, "color-scheme" | "accent-color" | "enable-animations") {
-            refresh();
-        }
-    });
+    let system = system();
+    if let Some(s) = &system {
+        s.connect_changed(None, |_, key| {
+            if matches!(key, "color-scheme" | "accent-color" | "enable-animations") {
+                refresh();
+            }
+        });
+    }
     let file = gtk::gio::File::for_path(crate::store::root().join("config.toml"));
     let watch = file.monitor_file(gtk::gio::FileMonitorFlags::WATCH_MOVES, gtk::gio::Cancellable::NONE);
     if let Ok(w) = &watch {
