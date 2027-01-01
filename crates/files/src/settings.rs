@@ -4,6 +4,8 @@ use smooth_fs::prefs::{self, LookBy, Settings};
 use smooth_kit::gtk::{self, gio, prelude::*};
 use smooth_kit::{dialog, store, t};
 
+mod keys;
+
 type Get = fn(&Settings) -> bool;
 type Set = fn(&mut Settings, bool);
 
@@ -111,6 +113,10 @@ pub fn open(parent: &gtk::Window) {
     pick.set_selected(ways.iter().position(|w| *w == now.look_by).unwrap_or(0) as u32);
     pick.connect_selected_notify(move |p| prefs::change(|s| s.look_by = ways[p.selected() as usize % ways.len()]));
     list.append(&row(t!("Просмотр файла пробелом", "Space bar shows a file", de: "Leertaste zeigt eine Datei", es: "La barra espaciadora muestra un archivo", fr: "La barre d’espace montre un fichier", pl: "Spacja pokazuje plik"), &pick));
+    let change = gtk::Button::builder().label(t!("Изменить…", "Change…", de: "Ändern…", es: "Cambiar…", fr: "Modifier…", pl: "Zmień…")).valign(gtk::Align::Center).build();
+    let me = win.downgrade();
+    change.connect_clicked(move |_| me.upgrade().iter().for_each(keys::open));
+    list.append(&row(keys::title(), &change));
     list.append(&head(t!("С чего начинать", "Where to begin", de: "Womit es beginnt", es: "Dónde empezar", fr: "Par où commencer", pl: "Od czego zacząć")));
     let start: Start = store::load(START);
     let entry = gtk::Entry::builder().text(&start.folder).placeholder_text("~").width_chars(22).valign(gtk::Align::Center).build();

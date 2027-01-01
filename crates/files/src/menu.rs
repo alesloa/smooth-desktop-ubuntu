@@ -1,4 +1,5 @@
 //! What a right click opens, and the menus under the buttons of the window.
+use crate::window::keymap;
 use crate::{Cmd, Host, How};
 use smooth_fs::listing::{GroupBy, SortBy};
 use smooth_fs::places::Place;
@@ -80,7 +81,7 @@ pub fn more(host: &Rc<dyn Host>, on: &gtk::Widget, look: &Look) {
         let mut rows = if at == Location::Trash { in_trash() } else { empty(&at, &look, &disk) };
         let end = rows.iter().rposition(|r| matches!(r, Row::Line)).map_or(rows.len(), |i| i + 1);
         let window = vec![
-            run(t!("Новая вкладка", "New tab", ja: "新しいタブ", pt: "Nova guia", zh: "新建标签页", es: "Nueva pestaña", de: "Neuer Tab", fr: "Nouvel onglet", tr: "Yeni sekme", tw: "新增分頁", uk: "Нова вкладка", ar: "علامة تبويب جديدة", pl: "Nowa karta"), "tab_add", Cmd::NewTab).keys("Ctrl+T").into(),
+            run(t!("Новая вкладка", "New tab", ja: "新しいタブ", pt: "Nova guia", zh: "新建标签页", es: "Nueva pestaña", de: "Neuer Tab", fr: "Nouvel onglet", tr: "Yeni sekme", tw: "新增分頁", uk: "Нова вкладка", ar: "علامة تبويب جديدة", pl: "Nowa karta"), "tab_add", Cmd::NewTab).keys(keymap::of("new_tab")).into(),
             run(t!("Новое окно", "New window", ja: "新しいウィンドウ", pt: "Nova janela", zh: "新建窗口", es: "Nueva ventana", de: "Neues Fenster", fr: "Nouvelle fenêtre", tr: "Yeni pencere", tw: "新增視窗", uk: "Нове вікно", pl: "Nowe okno"), "window_new", Cmd::NewWindow).keys("Ctrl+N").into(),
             run(split_text(), "layout_column_two", Cmd::Split).into(),
             run(t!("Настройки", "Settings", ar: "الإعدادات", ja: "設定", pt: "Configurações", zh: "设置", cs: "Nastavení", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", ko: "설정", uk: "Налаштування", pl: "Ustawienia"), "settings", Cmd::Settings).into(),
@@ -293,7 +294,7 @@ fn items(all: &[Entry], at: &Location, disk: &Disk) -> Rows {
         m.push(run(t!("Извлечь в папку…", "Extract to…", ja: "フォルダーに展開…", pt: "Extrair para…", zh: "解压到…", es: "Extraer en…", de: "Entpacken nach…", fr: "Extraire vers…", tr: "Şuraya çıkar…", tw: "解壓縮至…", uk: "Розпакувати до…", pl: "Wyodrębnij do…"), "arrow_export", Cmd::Extract { here: false }).into());
     }
     m.push(Item::more(t!("Сжать в", "Compress to", ja: "圧縮", pt: "Compactar em", zh: "压缩为", es: "Comprimir en", de: "Komprimieren als", fr: "Compresser en", tr: "Sıkıştır", tw: "壓縮為", uk: "Стиснути в", pl: "Kompresuj do"), pack(archive::endings())).sign("folder_zip").into());
-    m.push(run(terminal_text(), "window_console", Cmd::Terminal).into());
+    m.push(run(terminal_text(), "window_console", Cmd::Terminal).keys(keymap::of("terminal")).into());
     m.extend(code(all.to_vec()));
     if let Some(e) = folder {
         m.push(if places::is_pinned(&e.path) { run(unpin_text(), "pin_off", Cmd::Unpin(e.path.clone())) } else { run(t!("Закрепить в быстром доступе", "Pin to Quick access", ar: "التثبيت في الوصول السريع", ja: "クイック アクセスにピン留め", pt: "Fixar no Acesso rápido", zh: "固定到快速访问", es: "Anclar a Acceso rápido", de: "An Schnellzugriff anheften", fr: "Épingler à l’accès rapide", tr: "Hızlı erişime sabitle", tw: "釘選到快速存取", uk: "Закріпити у швидкому доступі", pl: "Przypnij do Szybkiego dostępu"), "pin", Cmd::Pin(e.path.clone())) }.into());
@@ -473,7 +474,7 @@ fn fresh(templates: &[PathBuf]) -> Rows {
         let like = Entry { name: name.into(), mime: smooth_fs::entry::mime(name, false), ..Entry::default() };
         run(label, "document", Cmd::NewFile(template)).picture(gtk::gdk::Display::default().map(|_| icons::of(&like, 16, 1)))
     };
-    let mut m: Rows = vec![run(t!("Новая папка", "New folder", ar: "مجلد جديد", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾", ko: "새 폴더", uk: "Нова тека", pl: "Nowy folder"), "folder_add", Cmd::NewFolder).keys("Ctrl+Shift+N").into()];
+    let mut m: Rows = vec![run(t!("Новая папка", "New folder", ar: "مجلد جديد", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾", ko: "새 폴더", uk: "Нова тека", pl: "Nowy folder"), "folder_add", Cmd::NewFolder).keys(keymap::of("new_folder")).into()];
     m.push(run(t!("Ярлык…", "Shortcut…", ar: "اختصار…", ja: "ショートカット…", pt: "Atalho…", zh: "快捷方式…", es: "Acceso directo…", de: "Verknüpfung…", fr: "Raccourci…", tr: "Kısayol…", tw: "捷徑…", ko: "바로 가기…", uk: "Ярлик…", pl: "Skrót…"), "link", Cmd::NewLink).into());
     if !templates.iter().any(|p| p.extension().is_some_and(|e| e == "txt")) {
         m.push(file("a.txt", t!("Новый текстовый файл", "New text file", ar: "ملف نصي جديد", ja: "新しいテキスト ドキュメント", pt: "Novo arquivo de texto", zh: "新建文本文件", es: "Nuevo archivo de texto", de: "Neue Textdatei", fr: "Nouveau fichier texte", tr: "Yeni metin dosyası", tw: "新增文字檔", ko: "새 텍스트 파일", uk: "Новий текстовий файл", pl: "Nowy plik tekstowy").into(), None).into());
@@ -512,14 +513,14 @@ fn empty(at: &Location, look: &Look, disk: &Disk) -> Rows {
         }
     }
     if let Some(t) = undo::undo_text() {
-        m.push(run(t, "arrow_undo", Cmd::Undo).keys("Ctrl+Z").into());
+        m.push(run(t, "arrow_undo", Cmd::Undo).keys(keymap::of("undo")).into());
     }
     if let Some(t) = undo::redo_text() {
-        m.push(run(t, "arrow_redo", Cmd::Redo).keys("Ctrl+Y").into());
+        m.push(run(t, "arrow_redo", Cmd::Redo).keys(keymap::of("redo")).into());
     }
     if let Some(dir) = &dir {
         let here = Entry { path: dir.clone(), name: at.title(), folder: true, mime: smooth_fs::entry::mime("", true), ..Entry::default() };
-        m.push(run(terminal_text(), "window_console", Cmd::Terminal).into());
+        m.push(run(terminal_text(), "window_console", Cmd::Terminal).keys(keymap::of("terminal")).into());
         m.extend(code(vec![here]));
         if disk.guarded {
             m.push(admin(as_admin_text()).into());
@@ -539,7 +540,7 @@ fn empty(at: &Location, look: &Look, disk: &Disk) -> Rows {
     m.push(Item::more(t!("Сортировка", "Sort by", ar: "فرز حسب", ja: "並べ替え", pt: "Classificar por", zh: "排序方式", es: "Ordenar por", de: "Sortieren nach", fr: "Trier par", tr: "Sırala", tw: "排序方式", uk: "Сортування", pl: "Sortuj według"), sorts(at, look)).sign("arrow_sort").into());
     m.push(select_row());
     m.push(switch(t!("Предпросмотр при наведении", "Preview on hover", ar: "معاينة عند التمرير", ja: "ポイントしてプレビュー", pt: "Pré-visualizar ao passar o mouse", zh: "悬停预览", es: "Vista previa al pasar el ratón", de: "Vorschau beim Zeigen", fr: "Aperçu au survol", tr: "Üzerine gelince önizle", tw: "滑鼠游標停留時預覽", uk: "Попередній перегляд при наведенні", pl: "Podgląd po najechaniu"), "image", set.hover, |s| s.hover = !s.hover).into());
-    m.push(run(t!("Скрытые элементы", "Hidden items", ar: "العناصر المخفية", ja: "隠しファイル", pt: "Itens ocultos", zh: "隐藏的项目", es: "Elementos ocultos", de: "Ausgeblendete Elemente", fr: "Éléments masqués", tr: "Gizli öğeler", tw: "隱藏的項目", uk: "Приховані елементи", pl: "Ukryte elementy"), "eye_off", Cmd::Hidden).checked(set.hidden).keys("Ctrl+H").into());
+    m.push(run(t!("Скрытые элементы", "Hidden items", ar: "العناصر المخفية", ja: "隠しファイル", pt: "Itens ocultos", zh: "隐藏的项目", es: "Elementos ocultos", de: "Ausgeblendete Elemente", fr: "Éléments masqués", tr: "Gizli öğeler", tw: "隱藏的項目", uk: "Приховані елементи", pl: "Ukryte elementy"), "eye_off", Cmd::Hidden).checked(set.hidden).keys(keymap::of("toggle_hidden")).into());
     for (text, sign, by) in [
         (
             t!("Группировать по дате", "Group by date", ar: "تجميع حسب التاريخ", ja: "日付でグループ化", pt: "Agrupar por data", zh: "按日期分组", es: "Agrupar por fecha", de: "Nach Datum gruppieren", fr: "Grouper par date", tr: "Tarihe göre grupla", tw: "依日期分組", uk: "Групувати за датою", pl: "Grupuj według daty"),

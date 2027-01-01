@@ -1,7 +1,7 @@
 //! The row of buttons, with the address in it if the window is wide, and below it otherwise.
 use super::address::Address;
 use super::lay::{nice_width, put, Lay};
-use super::names;
+use super::{keymap, names};
 use crate::{Cmd, Host};
 use smooth_fs::prefs::Look;
 use smooth_kit::gtk::{self, prelude::*};
@@ -113,8 +113,18 @@ impl Tools {
             _ => (0, 0),
         });
         let button = |sign: &str, tip: &str, keys: &str| {
-            let tip = if keys.is_empty() { tip.to_string() } else { format!("{tip} ({keys})") };
-            let b = icon::button(sign, &tip);
+            // The keys by the name of their action, or as they are for those that cannot be changed.
+            let (name, keys) = (tip.to_string(), keys.to_string());
+            let tip = move || match keymap::of(&keys) {
+                k if !k.is_empty() => format!("{name} ({k})"),
+                _ if keys.contains('+') => format!("{name} ({keys})"),
+                _ => name.clone(),
+            };
+            let b = icon::button(sign, &tip());
+            b.connect_query_tooltip(move |_, _, _, _, t| {
+                t.set_text(Some(&tip()));
+                true
+            });
             b.set_focusable(false);
             root.add(&b);
             b
@@ -123,10 +133,10 @@ impl Tools {
             let host = host.clone();
             b.connect_clicked(move |_| host.run(c.clone()));
         };
-        let back = button("arrow_left", names::back(), "Alt+←");
-        let forward = button("arrow_right", names::forward(), "Alt+→");
-        let up = button("arrow_up", names::up(), "Alt+↑");
-        let reload = button("arrow_clockwise", names::reload(), "F5");
+        let back = button("arrow_left", names::back(), "back");
+        let forward = button("arrow_right", names::forward(), "forward");
+        let up = button("arrow_up", names::up(), "parent");
+        let reload = button("arrow_clockwise", names::reload(), "refresh");
         let new = button("add", names::new(), "");
         let line = gtk::Box::builder().spacing(6).halign(gtk::Align::Center).build();
         let new_text = gtk::Label::new(Some(names::new()));
@@ -138,9 +148,9 @@ impl Tools {
             ("cut", names::cut(), "Ctrl+X", Cmd::Cut),
             ("copy", names::copy(), "Ctrl+C", Cmd::Copy),
             ("clipboard_paste", names::paste(), "Ctrl+V", Cmd::Paste),
-            ("rename", names::rename(), "F2", Cmd::Rename),
-            ("delete", names::delete(), "Del", Cmd::Trash),
-            ("window_console", names::terminal(), "", Cmd::Terminal),
+            ("rename", names::rename(), "rename", Cmd::Rename),
+            ("delete", names::delete(), "delete", Cmd::Trash),
+            ("window_console", names::terminal(), "terminal", Cmd::Terminal),
         ]
         .into_iter()
         .map(|(sign, tip, keys, c)| {
@@ -149,7 +159,7 @@ impl Tools {
             (b, c)
         })
         .collect();
-        let search = button("search", names::search(), "Ctrl+F");
+        let search = button("search", names::search(), "search");
         let sort = button("arrow_sort", names::sort(), "");
         let view = button("grid", names::view(), "");
         let details = button("info", names::details(), "Alt+P");
