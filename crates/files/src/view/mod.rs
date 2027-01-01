@@ -286,7 +286,6 @@ impl FolderView {
     pub fn set_look(&self, look: Look) {
         self.0.set_look(look)
     }
-    /// Bigger or smaller by steps: from the details over the list to the biggest pictures.
     /// Counts what the chosen folders hold, or all of them if nothing is chosen.
     pub fn measure(&self) {
         let taken = self.0.taken();
@@ -297,6 +296,7 @@ impl FolderView {
         self.0.asked.borrow_mut().extend(all);
         self.0.measure_folders();
     }
+    /// Bigger or smaller by steps: from the details over the list to the biggest pictures.
     pub fn zoom(&self, by: i32) {
         self.0.zoom(by)
     }
