@@ -390,7 +390,7 @@ impl On {
     }
     fn tell(&self, done: &Outcome) {
         if let Some((p, why)) = done.failed.first() {
-            self.w.toast(&names::not_opened(&p.file_name().unwrap_or(p.as_os_str()).to_string_lossy(), why));
+            self.w.toast(&names::failed(p, why));
         }
     }
     /// Something new, whose name is asked for right away.
