@@ -90,16 +90,8 @@ impl Stat {
         Some(Stat { name: head.split_once('(')?.1.into(), parent: f.nth(1)?.parse().ok()?, started: f.nth(17)?.parse().ok()? })
     }
 }
-/// When a process was started, in seconds since 1970.
-pub fn started(pid: u32) -> Option<i64> {
-    Some(boot()? + (Stat::of(pid)?.started / ticks()) as i64)
-}
-fn ticks() -> u64 {
-    unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64
-}
-fn boot() -> Option<i64> {
-    std::fs::read_to_string("/proc/stat").ok()?.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()
-}
+/// When a process was started, in seconds since 1970: the same number as that of its `Proc`, also after the clock was set.
+pub use crate::data::started;
 
 /// A process that is held, and is the one that was meant: whatever happens, its number means no other one in here.
 struct Held {
@@ -114,19 +106,22 @@ impl Held {
             return Err(failed(pid));
         }
         let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-        // First the hold, then the question. The clock of the computer can have been set since it was read.
+        // First the hold, then the question.
         match (Stat::of(pid), started(pid)) {
-            (Some(s), Some(now)) if (now - at).abs() <= 2 => Ok(Held { pid, fd, ticks: s.started }),
+            (Some(s), Some(now)) if now == at => Ok(Held { pid, fd, ticks: s.started }),
             _ => Err(gone()),
         }
     }
     fn signal(&self, s: Signal) -> Result<()> {
         let r = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, self.fd.as_raw_fd(), s.number(), std::ptr::null::<libc::siginfo_t>(), 0) };
-        if r == 0 {
-            Ok(())
-        } else {
-            Err(failed(self.pid))
+        if r != 0 {
+            return Err(failed(self.pid));
         }
+        // One that is stopped hears nothing before it goes on, and would have to be ended by force.
+        if s == Signal::End {
+            let _ = self.signal(Signal::Go);
+        }
+        Ok(())
     }
     /// Whether it still runs.
     fn here(&self) -> bool {
@@ -190,7 +185,7 @@ pub fn signal(pid: u32, started: i64, s: Signal, admin: bool) -> Result<()> {
     if !admin {
         return p.signal(s);
     }
-    root(&format!("{} && exec kill -s {} \"$1\"", SAME, s.number()), &[pid.to_string(), p.ticks.to_string()])
+    root(&by_root(s), &[pid.to_string(), p.ticks.to_string()])
 }
 /// Asks it to end, and ends it if it has not after `ms`. For processes that are not to be talked to.
 pub fn end_or_kill(pid: u32, at: i64, ms: u64) -> Result<()> {
@@ -211,6 +206,11 @@ pub fn end_or_kill(pid: u32, at: i64, ms: u64) -> Result<()> {
 
 /// For a shell: `$1` is still the process that was started `$2` ticks after the computer. Typing a password takes a while.
 const SAME: &str = r#"s=$(sed 's/.*) //' "/proc/$1/stat" | cut -d' ' -f20) && [ "$s" = "$2" ]"#;
+/// What `Held::signal` does, for a shell.
+fn by_root(s: Signal) -> String {
+    let then = if s == Signal::End { format!(" && {{ kill -s {} \"$1\" 2>/dev/null || true; }}", Signal::Go.number()) } else { String::new() };
+    format!("{SAME} && kill -s {} \"$1\"{then}", s.number())
+}
 /// Runs a short script with the rights of an administrator.
 pub(super) fn root(script: &str, args: &[String]) -> Result<()> {
     asked(Command::new("pkexec").args(["/bin/sh", "-c", script, "sh"]).args(args))
@@ -481,6 +481,21 @@ mod tests {
         assert_eq!(signal(c.pid(), at, Signal::Kill, false), Err(gone()));
     }
     #[test]
+    fn a_process_that_is_stopped_hears_that_it_is_to_end() {
+        let c = Child::new();
+        let at = started(c.pid()).unwrap();
+        signal(c.pid(), at, Signal::Stop, false).unwrap();
+        assert!(c.becomes('T'));
+        signal(c.pid(), at, Signal::End, false).unwrap();
+        assert!(c.becomes('Z'));
+        // The same for an administrator.
+        let c = Child::new();
+        signal(c.pid(), started(c.pid()).unwrap(), Signal::Stop, false).unwrap();
+        let ticks = Stat::of(c.pid()).unwrap().started;
+        assert!(Command::new("sh").args(["-c", &by_root(Signal::End), "sh", &c.pid().to_string(), &ticks.to_string()]).status().unwrap().success());
+        assert!(c.becomes('Z'));
+    }
+    #[test]
     fn another_process_with_the_same_number_is_left_alone() {
         let c = Child::new();
         let at = started(c.pid()).unwrap();
@@ -489,10 +504,19 @@ mod tests {
         assert_eq!(set_cores(c.pid(), 0, &[0]), Err(gone()));
         assert!(c.becomes('S'));
         // The same for an administrator: the script looks again after the password.
-        let as_root = |ticks: u64| Command::new("sh").args(["-c", &format!("{SAME} && exec kill -s 15 \"$1\""), "sh", &c.pid().to_string(), &ticks.to_string()]).status().unwrap().success();
+        let as_root = |ticks: u64| Command::new("sh").args(["-c", &by_root(Signal::End), "sh", &c.pid().to_string(), &ticks.to_string()]).status().unwrap().success();
         let ticks = Stat::of(c.pid()).unwrap().started;
         assert!(!as_root(ticks + 1) && c.state() == 'S');
         assert!(as_root(ticks) && c.becomes('Z'));
+    }
+    #[test]
+    fn a_clock_that_is_set_ends_no_process() {
+        let c = Child::new();
+        let at = started(c.pid()).unwrap();
+        // The network has come, and with it the right time.
+        crate::data::set_clock(3600);
+        signal(c.pid(), at, Signal::Stop, false).unwrap();
+        assert!(c.becomes('T'));
     }
     #[test]
     fn what_holds_up_the_session_is_protected() {
