@@ -159,8 +159,8 @@ The clipboard list is a folder on your computer and nothing else. It can be swit
 ## Who made it
 
 **[Smooth Desktop](https://github.com/laroping/smooth-desktop)** is the original, by **[laroping](https://github.com/laroping)**, with
-[AugustoOM](https://github.com/AugustoOM), [thexjacob](https://github.com/thexjacob), [virat2010](https://github.com/virat2010),
-[r1verie](https://github.com/r1verie), [lukasz26671](https://github.com/lukasz26671) and everybody who reported what was wrong. This project follows its version 1.0.13.
+[AugustoOM](https://github.com/AugustoOM), [thexjacob](https://github.com/thexjacob), [vrobot-2](https://github.com/vrobot-2),
+[r1verie](https://github.com/r1verie), [lukasz26671](https://github.com/lukasz26671), [PSYRJT](https://github.com/PSYRJT) and everybody who reported what was wrong. This project follows its version 1.0.13.
 
 It is built on the work of others, and so is this:
 
@@ -168,7 +168,7 @@ It is built on the work of others, and so is this:
 |---|---|
 | [Smooth](https://github.com/fursonek/smooth) by [fursonek](https://github.com/fursonek) and its contributors | the bar, Start and the panels |
 | [WinRust](https://github.com/HuhDept/WinRust) by Lemxy | the explorer and the task manager that Smooth Desktop has |
-| [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) and [Selawik](https://github.com/microsoft/Selawik) by Microsoft | icons and typeface |
+| [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons), [Fluent Emoji](https://github.com/microsoft/fluentui-emoji) and [Selawik](https://github.com/microsoft/Selawik) by Microsoft | icons, the signs of the weather, and typeface |
 | [Open-Meteo](https://open-meteo.com) | the weather, CC BY 4.0 |
 
 The version for Ubuntu is by [alesloa](https://github.com/alesloa). If you like the desktop, give [the original](https://github.com/laroping/smooth-desktop) a star.
