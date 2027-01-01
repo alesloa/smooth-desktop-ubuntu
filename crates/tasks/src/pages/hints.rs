@@ -2,6 +2,7 @@
 use super::items::gb;
 use crate::data::{Proc, Snapshot, State};
 use crate::suspect;
+use crate::sys::process::around;
 use smooth_kit::fmt::{number, rate, size};
 use smooth_kit::{t, tf};
 
@@ -338,8 +339,8 @@ pub fn closable(s: &Snapshot, uid: u32, list: &[(&str, What)]) -> Vec<Closable> 
         .filter(|g| g.all.iter().all(|p| p.uid == uid && !p.vital && p.app.is_some()))
         .filter_map(|g| {
             let what = what(g.key, list)?;
-            let inside = |pid: u32| g.all.iter().any(|p| p.pid == pid);
-            let pids = g.all.iter().filter(|p| !inside(p.ppid)).map(|p| (p.pid, p.started)).collect();
+            let inside = |pid: u32| g.all.iter().any(|p| p.pid == pid && !around(&p.name));
+            let pids = g.all.iter().filter(|p| !inside(p.ppid) && !around(&p.name)).map(|p| (p.pid, p.started)).collect();
             Some(Closable { app: g.key.into(), name: g.name().into(), icon: g.all.iter().find_map(|p| p.icon.clone()), what, cpu: g.cpu(), mem: g.mem(), pids })
         })
         .collect();

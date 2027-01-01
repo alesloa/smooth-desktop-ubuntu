@@ -176,6 +176,15 @@ fn refused() -> Error {
     )
 }
 
+/// What Flatpak puts around a program. The box does not hear that it is to end and the program in it has to be asked, and
+/// without the line to the bus the program would fall over instead of closing. Both go when the program has gone.
+pub(crate) fn around(name: &str) -> bool {
+    matches!(name, "bwrap" | "xdg-dbus-proxy")
+}
+/// The name that the kernel has for it.
+pub(super) fn called(pid: u32) -> String {
+    Stat::of(pid).map_or_else(String::new, |s| s.name)
+}
 /// The parent of a process that still runs, and is the one that was meant.
 pub(crate) fn parent(pid: u32, at: i64) -> Option<u32> {
     let p = Held::new(pid, at).ok()?;

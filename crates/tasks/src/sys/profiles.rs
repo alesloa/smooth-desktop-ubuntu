@@ -127,7 +127,9 @@ fn close(apps: &[App], patience: Duration) -> Vec<Item> {
     loop {
         let mut here = vec![];
         for a in apps {
-            let alive: Vec<(u32, i64, u32)> = a.procs.iter().filter_map(|&(pid, at)| Some((pid, at, process::parent(pid, at)?))).collect();
+            let mut alive: Vec<(u32, i64, u32)> = a.procs.iter().filter_map(|&(pid, at)| Some((pid, at, process::parent(pid, at)?))).collect();
+            let all = alive.len();
+            alive.retain(|p| !process::around(&process::called(p.0)));
             // The first of each tree ends the others itself. Where that was only a script around the program, the program
             // is the first the next time.
             for &(pid, at, parent) in &alive {
@@ -135,7 +137,7 @@ fn close(apps: &[App], patience: Duration) -> Vec<Item> {
                     let _ = process::signal(pid, at, Signal::End, false);
                 }
             }
-            if !alive.is_empty() {
+            if all > 0 {
                 here.push(a.item.clone());
             }
         }
@@ -229,6 +231,11 @@ mod tests {
         let kids = kids.split_whitespace().filter_map(|k| k.parse().ok());
         App { item: item(id), procs: [pid].into_iter().chain(kids).filter_map(|p| Some((p, process::started(p).filter(|_| p != 0)?))).map(|(p, s)| (p, if p == pid { at } else { s })).collect() }
     }
+    /// It and all that it has started.
+    fn tree(pid: u32) -> Vec<(u32, i64)> {
+        let kids = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
+        process::started(pid).map(|at| (pid, at)).into_iter().chain(kids.split_whitespace().filter_map(|k| k.parse().ok()).flat_map(tree)).collect()
+    }
     fn alive(a: &App) -> usize {
         a.procs.iter().filter(|p| process::parent(p.0, p.1).is_some()).count()
     }
@@ -259,6 +266,24 @@ mod tests {
         assert_eq!(book.read().unwrap().id(), Some(Id::Game));
         process::signal(other.procs[0].0, other.procs[0].1, Signal::End, false).unwrap();
         book.write(&Undo::default()).unwrap();
+    }
+    #[test]
+    fn a_program_in_a_box_is_asked_itself() {
+        crate::store::own_home();
+        let Ok(mut c) = Command::new("bwrap").args(["--dev-bind", "/", "/", "--unshare-pid", "--proc", "/proc", "sleep", "300"]).spawn() else { return eprintln!("no bwrap here") };
+        let pid = c.id();
+        std::thread::sleep(Duration::from_millis(400));
+        let a = App { item: item("sdu-boxed"), procs: tree(pid) };
+        std::thread::spawn(move || c.wait());
+        if a.procs.len() < 3 {
+            return eprintln!("bwrap may not do it here");
+        }
+        let done = on(Book("profile-boxed.toml"), Id::Game, std::slice::from_ref(&a), &[], PATIENCE).unwrap();
+        // The program in the box is the last one. It would stay for ever.
+        let left = alive(&a);
+        let _ = a.procs.last().map(|p| process::signal(p.0, p.1, Signal::Kill, false));
+        assert_eq!((left, done), (0, Done { apps: 1, ..Default::default() }));
+        Book("profile-boxed.toml").write(&Undo::default()).unwrap();
     }
     #[test]
     fn a_program_that_will_not_close_stays_open_and_is_not_started_again() {
