@@ -177,7 +177,7 @@ fn refused() -> Error {
 }
 
 /// The parent of a process that still runs, and is the one that was meant.
-pub(super) fn parent(pid: u32, at: i64) -> Option<u32> {
+pub(crate) fn parent(pid: u32, at: i64) -> Option<u32> {
     let p = Held::new(pid, at).ok()?;
     Stat::of(pid).filter(|_| p.here()).map(|s| s.parent)
 }

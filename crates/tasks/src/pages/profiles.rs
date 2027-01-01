@@ -5,6 +5,7 @@ use super::hints::{self, Closable};
 use crate::app::Host;
 use crate::data::{Meter, Snapshot};
 use crate::store;
+use crate::sys::process;
 use crate::sys::profiles::{self, App, Back, Book, Came, Done, Id, Item, Undo};
 use crate::sys::services::{self, Service};
 use smooth_kit::dialog::{self, Kind};
@@ -122,11 +123,17 @@ fn returned(b: &Back) -> String {
     text.join(". ")
 }
 
-/// Brings back what a profile has closed. `s` says what runs already. Waits: for a thread.
-fn bring_back(book: Book, s: &Snapshot) -> crate::sys::Result<Back> {
+/// Whether an app runs. A reading can be from before it was closed, or the last one for good where updates are paused.
+fn runs(s: &Snapshot, app: &str) -> bool {
+    s.procs.iter().any(|p| p.app.as_deref() == Some(app) && process::parent(p.pid, p.started).is_some())
+}
+/// Brings back what a profile has closed. Waits: for a thread.
+fn bring_back(book: Book) -> crate::sys::Result<Back> {
     let all = services::all().unwrap_or_default();
+    // Of its own: what somebody has started by hand since the last reading is not started twice.
+    let now = Meter::start(0).snapshots.recv_blocking().map_err(std::io::Error::other)?;
     let app = |id: &str| {
-        if s.procs.iter().any(|p| p.app.as_deref() == Some(id)) {
+        if runs(&now, id) {
             return Came::Here;
         }
         if !super::boost::installed(id) {
@@ -147,8 +154,7 @@ pub fn undo() -> glib::ExitCode {
     if profiles::BOOK.read().is_none() {
         return glib::ExitCode::SUCCESS;
     }
-    let Ok(s) = Meter::start(0).snapshots.recv_blocking() else { return glib::ExitCode::FAILURE };
-    match bring_back(profiles::BOOK, &s) {
+    match bring_back(profiles::BOOK) {
         Ok(b) => {
             println!("{}", returned(&b));
             if b.failed.is_empty() {
@@ -232,7 +238,12 @@ impl Profiles {
         let wanted = list.services.clone();
         let running = move || services::all().unwrap_or_default().into_iter().filter(|s| s.running && wanted.contains(&(s.id.as_str(), s.user))).collect::<Vec<_>>();
         let stop: Vec<Service> = if list.services.is_empty() { vec![] } else { task::background(running).await.unwrap_or_default() };
-        let found = || hints::closable(&self.host.snapshot(), unsafe { libc::getuid() }, &list.apps);
+        let found = || {
+            let s = self.host.snapshot();
+            let mut all = hints::closable(&s, unsafe { libc::getuid() }, &list.apps);
+            all.retain(|c| runs(&s, &c.app));
+            all
+        };
         if found().is_empty() && stop.is_empty() {
             return t!("Закрывать нечего: ничего из этого не запущено", "There is nothing to close: none of it runs", de: "Nichts zu schließen: nichts davon läuft", es: "No hay nada que cerrar: nada de esto se está ejecutando", fr: "Rien à fermer : rien de tout cela n’est ouvert", pl: "Nie ma czego zamykać: nic z tego nie działa", ja: "閉じるものはありません。どれも実行されていません", zh: "没有需要关闭的程序：都没有在运行").into();
         }
@@ -297,8 +308,7 @@ impl Profiles {
     /// Whether all of it came back, and what to say.
     async fn off(&self, id: Id) -> (bool, String) {
         self.say(id, t!("Возвращается…", "Coming back…", de: "Kommt zurück …", es: "Volviendo…", fr: "Retour en cours…", pl: "Przywracanie…", ja: "元に戻しています…", zh: "正在恢复…"));
-        let s = self.host.snapshot();
-        match task::background(move || bring_back(profiles::BOOK, &s)).await {
+        match task::background(|| bring_back(profiles::BOOK)).await {
             Ok(Ok(b)) => (b.failed.is_empty(), returned(&b)),
             Ok(Err(e)) => (false, e.text),
             Err(_) => (false, String::new()),
@@ -359,6 +369,16 @@ mod tests {
         let a = apps(&s, &found);
         assert_eq!(a.len(), 1);
         assert_eq!((a[0].item.name.as_str(), a[0].procs.as_slice()), ("SDUCHAT", &[(10, 5), (11, 5)][..]));
+    }
+    #[test]
+    fn what_has_closed_since_the_reading_does_not_run() {
+        let mut c = std::process::Command::new("sleep").arg("300").spawn().unwrap();
+        let p = Proc { pid: c.id(), app: Some("sduchat".into()), started: process::started(c.id()).unwrap(), ..Default::default() };
+        let s = Snapshot { procs: vec![p], ..Default::default() };
+        assert!(runs(&s, "sduchat") && !runs(&s, "other"));
+        c.kill().unwrap();
+        c.wait().unwrap();
+        assert!(!runs(&s, "sduchat"), "or it would never come back");
     }
     #[test]
     fn a_choice_is_remembered_and_a_password_is_asked_for_only_by_choice() {
