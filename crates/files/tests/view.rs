@@ -4,6 +4,7 @@ use files::{Cmd, Host, How};
 use smooth_fs::listing::{GroupBy, SortBy};
 use smooth_fs::prefs::View;
 use smooth_fs::{Entry, Location};
+use smooth_kit::gtk::prelude::*;
 use smooth_kit::{glib, gtk};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -104,8 +105,21 @@ fn a_folder_from_the_first_look_to_its_end() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(v.entries().is_empty());
+    back(&v, &dir.join("many"), || last.get().busy);
     gone(&v, &at);
     std::fs::remove_dir_all(dir).unwrap();
+}
+/// The way back leads to where it was scrolled, also when the files come in parts.
+fn back(v: &FolderView, at: &Path, busy: impl Fn() -> bool) {
+    std::fs::create_dir_all(at).unwrap();
+    (0..900).for_each(|i| std::fs::write(at.join(format!("{i}.txt")), "").unwrap());
+    let w = v.widget();
+    w.measure(gtk::Orientation::Horizontal, -1);
+    w.allocate(700, 500, -1, None);
+    v.show(&Location::Folder(at.into()), vec![]);
+    v.scroll_back(1000.0);
+    until("all of them", || v.entries().len() == 900 && !busy());
+    assert_eq!(v.scroll(), 1000.0);
 }
 fn gone(v: &FolderView, at: &Path) {
     let away: PathBuf = at.with_file_name("moved");

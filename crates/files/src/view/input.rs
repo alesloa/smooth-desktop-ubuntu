@@ -209,6 +209,7 @@ impl Inner {
     }
 
     fn press(self: &Rc<Self>, button: u32, n: i32, x: f64, y: f64, mods: ModifierType) {
+        self.back_to.set(0.0);
         self.canvas.grab_focus();
         self.by_keys.set(false);
         self.roll_stop();
@@ -388,6 +389,7 @@ impl Inner {
         self.hands.drift.set((0.0, 0.0));
     }
     fn wheel(self: &Rc<Self>, c: &gtk::EventControllerScroll, dx: f64, dy: f64) -> glib::Propagation {
+        self.back_to.set(0.0);
         let mods = c.current_event_state();
         if mods.contains(ModifierType::CONTROL_MASK) {
             // A touchpad gives small parts of a step.
@@ -497,6 +499,7 @@ impl Inner {
     // --- keys ---
 
     fn key(self: &Rc<Self>, k: Key, mods: ModifierType) -> bool {
+        self.back_to.set(0.0);
         let (ctrl, shift, alt) =
             (mods.contains(ModifierType::CONTROL_MASK), mods.contains(ModifierType::SHIFT_MASK), mods.intersects(ModifierType::ALT_MASK | ModifierType::SUPER_MASK | ModifierType::META_MASK));
         if alt {

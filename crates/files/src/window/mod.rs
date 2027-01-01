@@ -371,7 +371,7 @@ impl Win {
                 if let Location::Uri(uri) = to {
                     return self.address_of(h, tab, uri);
                 }
-                tab.trail.borrow_mut().leave(chosen);
+                tab.trail.borrow_mut().leave(chosen, tab.files().map_or(0.0, |v| v.scroll()));
                 // One up: the folder one came from is chosen.
                 let from = tab.place();
                 let select = match (&from, &to) {
@@ -442,9 +442,12 @@ impl Win {
             return h.focus();
         }
         let chosen = tab.files().map(|v| v.selection().into_iter().map(|e| e.path).collect()).unwrap_or_default();
-        tab.trail.borrow_mut().leave(chosen);
+        tab.trail.borrow_mut().leave(chosen, tab.files().map_or(0.0, |v| v.scroll()));
         let Some(to) = tab.trail.borrow_mut().step(by) else { return };
         h.show(tab, &to.at, to.chosen);
+        if let Some(v) = tab.files() {
+            v.scroll_back(to.scroll);
+        }
         h.focus();
     }
     pub fn trail_menu(self: &Rc<Self>, h: &Rc<Half>, on: &gtk::Widget, back: bool) {

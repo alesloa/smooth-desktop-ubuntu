@@ -133,6 +133,8 @@ struct Inner {
     /// Files that will be chosen as soon as they are there.
     awaited: RefCell<(Vec<u64>, Option<Instant>, bool)>,
     told: Cell<bool>,
+    /// Where it was scrolled to when somebody was here before, until it is there or somebody does something else.
+    back_to: Cell<f64>,
     count: RefCell<Vec<Rc<dyn Fn(Count)>>>,
 }
 
@@ -209,6 +211,7 @@ impl FolderView {
             watch: RefCell::default(),
             awaited: RefCell::default(),
             told: Cell::default(),
+            back_to: Cell::default(),
             count: RefCell::default(),
         });
         inner.connect();
@@ -223,6 +226,15 @@ impl FolderView {
     }
     pub fn reload(&self) {
         self.0.read(false)
+    }
+    /// How far it is scrolled, for the way back.
+    pub fn scroll(&self) -> f64 {
+        let (x, y) = self.0.canvas.offset();
+        x + y
+    }
+    /// After `show`: there again as soon as the files are.
+    pub fn scroll_back(&self, to: f64) {
+        self.0.back_to.set(to);
     }
     pub fn focus(&self) {
         self.0.canvas.grab_focus();
@@ -389,6 +401,7 @@ impl Inner {
         self.watch.take();
         self.settings.replace(prefs::settings());
         self.awaited.replace((select.iter().map(|p| model::id(p)).collect(), None, true));
+        self.back_to.set(0.0);
         self.update_pill();
         self.roll_stop();
         self.relayout();
@@ -514,6 +527,7 @@ impl Inner {
             self.made.forget_texts();
             self.measure_names();
         });
+        self.go_back();
         self.say_where();
         self.find_awaited();
         self.point_again();
@@ -521,6 +535,20 @@ impl Inner {
         self.rows.soon(self);
         self.canvas.queue_draw();
         self.tell();
+    }
+    /// To where it was scrolled before. The files come in parts, and only with the last one is it the same place again.
+    fn go_back(&self) {
+        let to = self.back_to.get();
+        if to == 0.0 || self.shown.borrow().items.is_empty() {
+            return;
+        }
+        let side = self.plan.borrow().sideways();
+        if let Some(a) = if side { self.canvas.across() } else { self.canvas.down() } {
+            a.set_value(to);
+        }
+        if self.state.get() == State::Ready {
+            self.back_to.set(0.0);
+        }
     }
     fn changed(self: &Rc<Self>, c: Change) {
         let paths = match c {

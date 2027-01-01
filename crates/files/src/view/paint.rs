@@ -178,6 +178,9 @@ impl Inner {
             if focus && self.by_keys.get() && chosen.focus == Some(item.id) {
                 outline(s, &c, p.accent.alpha(0.8), 10.0, 1.0);
             }
+            if clip::is_copied(&item.e.path) {
+                outline(s, &c, p.accent.alpha(0.55), 10.0, 1.0);
+            }
             let cut = clip::is_cut(&item.e.path);
             if cut {
                 s.push_opacity(0.5);

@@ -45,7 +45,7 @@ thread_local! {
 /// Without paths it is emptied: what was cut can be pasted once.
 pub fn set(clip: &Clip) {
     let board = BOARD.with(Clone::clone);
-    let ours = (!clip.paths.is_empty()).then(|| (clip.clone(), clip.paths.iter().filter(|_| clip.cut).cloned().collect()));
+    let ours = (!clip.paths.is_empty()).then(|| (clip.clone(), clip.paths.iter().cloned().collect()));
     // Before the board tells everybody.
     OURS.set(ours);
     let content = (!clip.paths.is_empty()).then(|| {
@@ -197,7 +197,14 @@ fn ending_of(text: &str) -> &'static str {
 
 /// Whether it waits to be moved, and is shown paler.
 pub fn is_cut(path: &Path) -> bool {
-    OURS.with_borrow(|o| o.as_ref().is_some_and(|(_, cut)| cut.contains(path)))
+    waits(path) == Some(true)
+}
+/// Whether it waits to be pasted again, and has a thin frame.
+pub fn is_copied(path: &Path) -> bool {
+    waits(path) == Some(false)
+}
+fn waits(path: &Path) -> Option<bool> {
+    OURS.with_borrow(|o| o.as_ref().filter(|(_, all)| all.contains(path)).map(|(clip, _)| clip.cut))
 }
 pub fn on_change(f: impl Fn() + 'static) {
     BOARD.with(|_| ());
@@ -247,6 +254,17 @@ mod tests {
         for (text, is) in all {
             assert_eq!(ending_of(text), is, "{text}");
         }
+    }
+    #[test]
+    fn what_was_copied_is_marked_otherwise_than_what_was_cut() {
+        let (a, b) = (PathBuf::from("/home/user/a"), PathBuf::from("/home/user/b"));
+        let mark = |p: &Path| (is_copied(p), is_cut(p));
+        for cut in [false, true] {
+            OURS.set(Some((Clip { paths: vec![a.clone()], cut }, [a.clone()].into())));
+            assert_eq!((mark(&a), mark(&b)), ((!cut, cut), (false, false)));
+        }
+        OURS.set(None);
+        assert_eq!(mark(&a), (false, false));
     }
     #[test]
     fn nothing_is_overwritten() {
