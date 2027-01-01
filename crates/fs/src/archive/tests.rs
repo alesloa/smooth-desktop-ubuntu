@@ -478,6 +478,20 @@ fn bombs() {
     assert!(why.contains("TB") || why.contains("PB") || why.contains("EB"), "{why}");
 }
 
+/// A name that goes on and on is read into memory whole.
+#[test]
+fn a_name_without_an_end() {
+    let d = Dir::new("long-name");
+    let t = tar(&[(b"././@LongLink", b'L', b"", &vec![b'a'; 64 << 20]), (b"a", b'0', b"", b"x")]);
+    fs::write(d.join("a.tar.zst"), zstd::encode_all(&t[..], 1).unwrap()).unwrap();
+    assert!(d.join("a.tar.zst").metadata().unwrap().len() < 1 << 20);
+    assert!(list(&d.join("a.tar.zst"), "", None, &Cancel::default()).is_err());
+    // A long one, and much behind it that is no name.
+    let name = [b"b/".repeat(1000), b"c".to_vec()].concat();
+    let t = tar(&[(b"big", b'0', b"", &vec![7; 5 << 20]), (b"././@LongLink", b'L', b"", &name), (b"a", b'0', b"", b"x"), (b"end", b'0', b"", b"y")]);
+    fs::write(d.join("b.tar"), t).unwrap();
+    assert_eq!(list(&d.join("b.tar"), "", None, &Cancel::default()).unwrap().len(), 3);
+}
 /// With the right to be run, a double click would start whatever it says.
 #[test]
 fn a_shortcut_comes_out_as_a_text() {
