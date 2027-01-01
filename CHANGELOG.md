@@ -14,7 +14,7 @@ Smooth Desktop comes to Ubuntu. It follows version 1.0.13 of [Smooth Desktop for
 - Share in the menu of a file gives it to Telegram, LocalSend, a mail, Bluetooth or a program of your own.
 - The View menu of the explorer has boxes to tick files, striped rows, columns as wide as their content, coloured icons in the side pane, a badge with the
   type on each file, and a theme of its own, dark or light.
-- Colour labels for files and folders. What has one is listed under Favorites in the side pane.
+- Colour labels for folders. A folder with one is listed under Favorites in the side pane, and its tab shows the colour.
 - You can change the keys of the explorer: Settings → Shortcuts.
 - More in the menus of the explorer: paste into a folder, run a program in the terminal, work out the size of folders, a shortcut with a name of your own, new
   file types for New, one order for all folders, and the folder that a new window starts with.
@@ -23,6 +23,9 @@ Smooth Desktop comes to Ubuntu. It follows version 1.0.13 of [Smooth Desktop for
 - Search can look in this folder, on this drive or on all drives, and the trash has a filter and "Restore all".
 - Files that are dragged from another program into the explorer are copied. Shift moves them, and Alt asks.
 - A task manager: processes, performance with graphs, app history, startup, users, services and rules. It opens with Ctrl+Shift+Esc.
+- The page Boost of the task manager says what is slow and how long the last starts took. It has a profile for games and one for work: each closes the
+  programs that are in the way, and opens them again when you switch it off.
+- The history of the task manager also goes minute by minute, and a rule can tell you about a busy program while the window is closed to the tray.
 - Quick search with Alt+Space, in any program.
 - The bar can stand at the left and the right edge, too, and islands at its ends.
 - Folders of apps in Start: drop one pinned app on another.
