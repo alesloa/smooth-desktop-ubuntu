@@ -145,13 +145,24 @@ fn one<'a>(label: &str, right: String, data: &'a Series, c: Color, top: f32) -> 
 }
 
 /// The devices there are, in the order of the list.
-pub fn kinds(s: &Snapshot) -> Vec<Kind> {
+pub fn kinds(s: &Snapshot, set: &Settings) -> Vec<Kind> {
     [Kind::Cpu, Kind::Mem]
         .into_iter()
         .chain(s.disks.iter().map(|d| Kind::Disk(d.id.clone())))
         .chain(s.nics.iter().map(|n| Kind::Nic(n.id.clone())))
-        .chain(s.gpus.iter().map(|g| Kind::Gpu(g.id.clone())))
+        .chain(s.gpus.iter().filter(|g| !hidden(g, set)).map(|g| Kind::Gpu(g.id.clone())))
         .collect()
+}
+/// What a card is remembered by: its number can be another one after the next start.
+pub fn place(g: &Gpu) -> &str {
+    if g.location.is_empty() {
+        &g.name
+    } else {
+        &g.location
+    }
+}
+fn hidden(g: &Gpu, set: &Settings) -> bool {
+    !g.npu && set.hidden_gpus.iter().any(|h| h == place(g))
 }
 /// All of them. Numbers and facts are made only for `full`: the list shows nothing of them.
 pub fn items<'a>(s: &'a Snapshot, set: &Settings, dark: bool, full: &Kind) -> Vec<Item<'a>> {
@@ -169,7 +180,10 @@ pub fn items<'a>(s: &'a Snapshot, set: &Settings, dark: bool, full: &Kind) -> Ve
     let (mut gpus, mut npus) = (0, 0);
     for g in &s.gpus {
         let (name, k) = if g.npu { ("NPU", &mut npus) } else { ("GPU", &mut gpus) };
-        v.push(gpu(g, format!("{name} {k}"), col(4), matches!(full, Kind::Gpu(id) if *id == g.id)));
+        // The others keep their numbers.
+        if !hidden(g, set) {
+            v.push(gpu(g, format!("{name} {k}"), col(4), matches!(full, Kind::Gpu(id) if *id == g.id)));
+        }
         *k += 1;
     }
     v
@@ -619,8 +633,21 @@ mod tests {
         let s = Snapshot { disks: vec![disk("nvme0n1", &["/boot/efi", "/"]), disk("sda", &["/media/user/Backup"]), disk("sdb", &[])], nics: vec![nic("a"), nic("b")], ..Snapshot::default() };
         let all = items(&s, &Settings::default(), true, &Kind::Cpu);
         assert_eq!(all[2..].iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Disk 0 (/)", "Disk 1 (Backup)", "Disk 2", "Ethernet", "Ethernet 2"]);
-        assert_eq!(kinds(&s).len(), all.len());
-        assert!(kinds(&s).iter().eq(all.iter().map(|i| &i.kind)));
+        assert!(kinds(&s, &Settings::default()).iter().eq(all.iter().map(|i| &i.kind)));
+    }
+    #[test]
+    fn a_hidden_card_leaves_the_others_their_numbers() {
+        let gpu = |id: &str, name: &str, location: &str, npu| Gpu { id: id.into(), name: name.into(), location: location.into(), npu, ..Gpu::default() };
+        let s = Snapshot { gpus: vec![gpu("card0", "A", "0000:01:00.0", false), gpu("card1", "B", "", false), gpu("accel0", "C", "0000:02:00.0", true)], ..Snapshot::default() };
+        let shown = |hidden: &[&str]| {
+            let set = Settings { hidden_gpus: hidden.iter().map(|h| h.to_string()).collect(), ..Settings::default() };
+            let all = items(&s, &set, true, &Kind::Cpu);
+            assert!(kinds(&s, &set).iter().eq(all.iter().map(|i| &i.kind)));
+            all[2..].iter().map(|i| i.title.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&[]), ["GPU 0", "GPU 1", "NPU 0"]);
+        assert_eq!(shown(&["0000:01:00.0", "0000:02:00.0"]), ["GPU 1", "NPU 0"], "by its place, and only graphics cards");
+        assert_eq!(shown(&["B"]), ["GPU 0", "NPU 0"], "by its name where it has no place");
     }
     #[test]
     fn speeds_and_their_scale_are_easy_to_read() {

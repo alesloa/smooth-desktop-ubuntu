@@ -1,5 +1,5 @@
 //! What each app took on each day: one small file for a day, of which only that of today is ever written again.
-use super::lock;
+use super::{lock, minutes};
 use crate::data::Snapshot;
 use serde::{Deserialize, Serialize};
 use smooth_kit::{glib, store};
@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const FOLDER: &str = "history";
+pub(super) const FOLDER: &str = "history";
 const SAVE: Duration = Duration::from_secs(180);
 /// Days.
 const KEEP: i32 = 31;
@@ -117,14 +117,17 @@ impl Today {
 static TODAY: Mutex<Option<Today>> = Mutex::new(None);
 
 /// `back` days ago, here.
-fn date(back: i32) -> String {
+pub(super) fn date(back: i32) -> String {
     let now = glib::DateTime::now_local().and_then(|n| n.add_days(-back)).and_then(|d| d.format("%Y-%m-%d"));
     now.map_or_else(|_| "1970-01-01".into(), |s| s.to_string())
 }
-/// The days on the disk, and no other file that somebody has put there.
 fn days() -> Vec<(String, PathBuf)> {
+    files(".toml")
+}
+/// The days on the disk, and no other file that somebody has put there.
+pub(super) fn files(end: &str) -> Vec<(String, PathBuf)> {
     let all = std::fs::read_dir(store::dir().join(FOLDER)).into_iter().flatten().flatten();
-    all.filter_map(|e| Some((e.file_name().to_str()?.strip_suffix(".toml")?.to_string(), e.path()))).filter(|(d, _)| is_date(d)).collect()
+    all.filter_map(|e| Some((e.file_name().to_str()?.strip_suffix(end)?.to_string(), e.path()))).filter(|(d, _)| is_date(d)).collect()
 }
 fn is_date(d: &str) -> bool {
     d.len() == 10 && d.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() })
@@ -133,7 +136,9 @@ fn is_date(d: &str) -> bool {
 /// Adds a reading. Written to the disk every few minutes and at the end.
 pub fn remember(s: &Snapshot) {
     super::flush_at_end();
-    add(s, date(0), &date(KEEP));
+    let today = date(0);
+    minutes::add(s, glib::real_time() / 1_000_000, &today, &minutes::oldest());
+    add(s, today, &date(KEEP));
 }
 fn add(s: &Snapshot, date: String, oldest: &str) {
     let mut now = lock(&TODAY);
@@ -180,6 +185,7 @@ pub fn history(days: u32) -> Vec<Past> {
     all
 }
 pub fn forget() {
+    minutes::forget();
     let mut now = lock(&TODAY);
     *now = None;
     for (_, file) in days() {
@@ -194,6 +200,9 @@ pub(super) fn flush() {
     }
 }
 
+/// Two tests look at the same folder.
+#[cfg(test)]
+pub(super) static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +251,7 @@ mod tests {
     /// All that uses the files is in one test, for they are the same ones for all.
     #[test]
     fn days_are_written_summed_up_and_forgotten() {
+        let _one = lock(&ONE_AT_A_TIME);
         let dir = super::super::own_home().join("apps").join(FOLDER);
         std::fs::create_dir_all(&dir).unwrap();
         let old = Day { app: [("org.example.Web".to_string(), Took { name: "Old name".into(), cpu: 10.0, mem: 9000, ..Default::default() })].into() };

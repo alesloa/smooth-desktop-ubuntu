@@ -3,7 +3,8 @@
 use gtk::gdk;
 use gtk::gio::prelude::*;
 use gtk::glib;
-use smooth_core::config::{Config, Theme};
+use smooth_core::config::Config;
+pub use smooth_core::config::Theme;
 pub use smooth_shapes::color::{rgb, Color};
 use std::cell::{Cell, RefCell};
 
@@ -93,6 +94,7 @@ pub fn css(c: Color) -> String {
 type Listener = Box<dyn Fn(&Pal)>;
 thread_local! {
     static NOW: Cell<Option<Pal>> = const { Cell::new(None) };
+    static OWN: Cell<Option<Theme>> = const { Cell::new(None) };
     static SHEET: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
     static MORE: RefCell<Vec<fn(&Pal) -> String>> = const { RefCell::new(vec![]) };
     static LISTENERS: RefCell<Vec<Listener>> = const { RefCell::new(vec![]) };
@@ -120,6 +122,12 @@ pub fn add_css(f: fn(&Pal) -> String) {
     sheet();
 }
 
+/// A theme for this app alone. `None`: that of the bar.
+pub fn set_own(t: Option<Theme>) {
+    if OWN.replace(t) != t && NOW.get().is_some() {
+        refresh();
+    }
+}
 /// The settings of the bar.
 pub fn config() -> Config {
     Config::load(&crate::store::root().join("config.toml"))
@@ -127,7 +135,7 @@ pub fn config() -> Config {
 fn read() -> Pal {
     let look = config().look;
     let system = gtk::gio::Settings::new("org.gnome.desktop.interface");
-    let dark = is_dark(look.theme, &system.string("color-scheme"));
+    let dark = is_dark(OWN.get().unwrap_or(look.theme), &system.string("color-scheme"));
     let accent = Color::parse(&look.accent).unwrap_or_else(|| gnome_accent(&system.string("accent-color")));
     Pal::new(dark, accent)
 }

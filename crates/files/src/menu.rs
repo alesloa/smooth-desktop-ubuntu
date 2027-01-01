@@ -1,6 +1,6 @@
 //! What a right click opens, and the menus under the buttons of the window.
 use crate::window::keymap;
-use crate::{Cmd, Host, How};
+use crate::{extras, labels, Cmd, Host, How};
 use smooth_fs::listing::{GroupBy, SortBy};
 use smooth_fs::places::Place;
 use smooth_fs::prefs::{self, Look, Settings, View};
@@ -32,6 +32,28 @@ fn call(text: impl Into<String>, sign: &'static str, f: impl Fn(&Rc<dyn Host>) +
 /// A setting that is on or off.
 fn switch(text: impl Into<String>, sign: &'static str, on: bool, flip: fn(&mut Settings)) -> Item<Do> {
     call(text, sign, move |_| prefs::change(flip)).checked(on)
+}
+/// The same for one of `extras`.
+fn extra((text, sign, field): extras::Switch) -> Item<Do> {
+    call(text, sign, move |_| extras::change(|e| *field(e) ^= true)).checked(*field(&mut extras::extras()))
+}
+/// For a folder in the list. One in an archive, or one that only has an address, is no folder that could be remembered.
+fn label_of(e: &Entry) -> Option<Row<Do>> {
+    (e.folder && e.inside.is_none() && e.path.is_absolute()).then(|| label(&e.path))
+}
+fn themes() -> Row<Do> {
+    let now = extras::extras().theme;
+    let rows = extras::themes().map(|(own, text)| Item::new(text, Do::Call(Rc::new(move |_: &Rc<dyn Host>| extras::change(|e| e.theme = own)))).checked(own == now).into());
+    Item::more(extras::theme_text(), rows.into()).sign("color").into()
+}
+/// "Color label" for a folder.
+fn label(dir: &Path) -> Row<Do> {
+    let dir = Rc::new(dir.to_path_buf());
+    let set = |color| {
+        let dir = dir.clone();
+        Do::Call(Rc::new(move |h: &Rc<dyn Host>| labels::told(h, labels::set(&dir, color))))
+    };
+    Item::more(labels::menu_text(), labels::rows(&dir, set)).sign("tag").into()
 }
 /// No lines at the ends, and never two of them.
 fn tidy(rows: Rows) -> Rows {
@@ -298,6 +320,7 @@ fn items(all: &[Entry], at: &Location, disk: &Disk) -> Rows {
     m.extend(code(all.to_vec()));
     if let Some(e) = folder {
         m.push(if places::is_pinned(&e.path) { run(unpin_text(), "pin_off", Cmd::Unpin(e.path.clone())) } else { run(t!("Закрепить в быстром доступе", "Pin to Quick access", ar: "التثبيت في الوصول السريع", ja: "クイック アクセスにピン留め", pt: "Fixar no Acesso rápido", zh: "固定到快速访问", es: "Anclar a Acceso rápido", de: "An Schnellzugriff anheften", fr: "Épingler à l’accès rapide", tr: "Hızlı erişime sabitle", tw: "釘選到快速存取", uk: "Закріпити у швидкому доступі", pl: "Przypnij do Szybkiego dostępu"), "pin", Cmd::Pin(e.path.clone())) }.into());
+        m.extend(label_of(e));
     }
     m.extend(scripts(&disk.scripts, all, at));
     m.push(Row::Line);
@@ -684,15 +707,22 @@ fn views(at: &Location, look: &Look, set: &Settings) -> Rows {
         m.push(run(text, sign, Cmd::Look(to)).keys(format!("Ctrl+Shift+{n}")).checked(n == now).into());
     }
     m.push(Row::Line);
+    if !matches!(at, Location::Search(_) | Location::Archive { .. }) {
+        let all = look.clone();
+        m.push(call(extras::apply_all_text(), "folder_arrow_up", move |_| prefs::set_look_everywhere(&all)).into());
+        m.push(Row::Line);
+    }
     m.push(switch(t!("Уменьшить интервал между элементами (компактный вид)", "Decrease space between items (compact view)", ar: "تقليل المسافة بين العناصر (عرض مضغوط)", ja: "項目の間隔を縮小 (コンパクト表示)", pt: "Diminuir o espaçamento entre itens (exibição compacta)", zh: "减小项目间距（紧凑视图）", es: "Disminuir el espacio entre elementos (vista compacta)", de: "Abstand zwischen Elementen verringern (kompakte Ansicht)", fr: "Réduire l’espacement entre les éléments (affichage compact)", tr: "Öğeler arasındaki boşluğu azalt (kompakt görünüm)", tw: "減少項目間的間距（精簡檢視）", ko: "항목 사이의 간격 줄이기(간단히 보기)", cs: "Zmenšit mezery mezi položkami (kompaktní zobrazení)", uk: "Зменшити проміжок між елементами (компактний вигляд)", pl: "Zmniejsz odstępy między elementami (widok kompaktowy)"), "arrow_minimize", set.compact, |s| s.compact = !s.compact).into());
+    m.extend(extras::switches().map(|x| extra(x).into()));
     m.push(switch(t!("Всегда отображать значки, а не эскизы", "Always show icons, never thumbnails", ja: "常にアイコンを表示し、縮小版は表示しない", pt: "Sempre mostrar ícones, nunca miniaturas", zh: "始终显示图标，从不显示缩略图", cs: "Vždy zobrazovat ikony, nikdy ne miniatury", es: "Mostrar siempre iconos, nunca vistas en miniatura", de: "Immer Symbole statt Miniaturansichten anzeigen", fr: "Toujours afficher des icônes, jamais des miniatures", tr: "Her zaman simge göster, küçük resim gösterme", tw: "一律顯示圖示，不顯示縮圖", ko: "항상 아이콘으로 표시하고 미리 보기는 표시하지 않음", uk: "Завжди показувати значки, а не ескізи", pl: "Zawsze pokazuj ikony, nigdy miniatury"), "document", !set.thumbnails, |s| s.thumbnails = !s.thumbnails).into());
+    if matches!(at, Location::Computer | Location::Home) {
+        // These pages have one look, but the side pane stands beside them as well.
+        m = extras::switches().into_iter().filter(|x| x.1 == "color").map(|x| extra(x).into()).collect();
+    }
+    m.push(themes());
     m.push(Row::Line);
     m.push(run(t!("Боковая панель", "Side pane", ja: "サイド ウィンドウ", pt: "Painel lateral", zh: "侧边栏", es: "Panel lateral", de: "Seitenleiste", fr: "Volet latéral", tr: "Yan bölme", tw: "側邊窗格", uk: "Бічна панель", pl: "Panel boczny"), "panel_left", Cmd::SidePane).checked(set.side_pane).into());
     m.push(run(t!("Панель сведений", "Details pane", ja: "詳細ウィンドウ", pt: "Painel de detalhes", zh: "详细信息窗格", es: "Panel de detalles", de: "Detailbereich", fr: "Volet Détails", tr: "Ayrıntılar bölmesi", tw: "詳細資料窗格", ko: "세부 정보 창", uk: "Панель відомостей", ar: "جزء التفاصيل", pl: "Okienko szczegółów"), "panel_right", Cmd::DetailsPane).checked(set.details_pane).into());
-    if matches!(at, Location::Computer | Location::Home) {
-        // These pages have one look.
-        m.drain(..8);
-    }
     m
 }
 
@@ -756,9 +786,31 @@ fn of_folder(dir: &Path) -> Rows {
             }
         })
         .into(),
+        label(dir),
     ]
 }
 
+/// "Apply to all folders" and the rows of "Theme" as somebody picks them. It needs GTK, which only one test can have: see `window::strip`.
+#[cfg(test)]
+pub fn check(host: &Rc<dyn Host>) {
+    let (one, other) = (Location::Folder("/srv/one".into()), Location::Folder("/srv/other".into()));
+    let pick = |rows: Rows, text: &str| {
+        let cmd = rows.into_iter().find_map(|r| if let Row::Item(i) = r { i.cmd.filter(|_| i.text == text) } else { None });
+        let Some(Do::Call(f)) = cmd else { panic!("no row {text}") };
+        f(host);
+    };
+    let look = Look { view: View::List, ..prefs::look(&other) };
+    assert!(prefs::look(&other).view != View::List);
+    pick(views(&one, &look, &Settings::default()), extras::apply_all_text());
+    assert!(prefs::look(&other).view == View::List && prefs::look(&one).view == View::List);
+
+    let theme = |text: &str| {
+        let Row::Item(all) = themes() else { panic!("no themes") };
+        pick(all.sub, text);
+        smooth_kit::theme::pal().dark
+    };
+    assert_eq!((theme("Dark"), theme("Light"), theme("Dark")), (true, false, true), "the windows that are open change at once");
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,7 +869,7 @@ mod tests {
         let mut rows = of_drive(&d);
         // That one is there when its program is.
         rows.retain(|r| !matches!(r, Row::Item(i) if i.text == "What takes up space"));
-        assert_eq!(texts(&rows), ["Open", "Open in new tab", "Eject", "-", "Copy as path", "Open in Terminal", "Properties"]);
+        assert_eq!(texts(&rows), ["Open", "Open in new tab", "Eject", "-", "Copy as path", "Open in Terminal", "Color label", "Properties"]);
         assert_eq!(texts(&of_drive(&Drive::default())), ["Open"]);
     }
     #[test]
@@ -829,6 +881,32 @@ mod tests {
         assert_eq!(ticked(Look::default()), "Ctrl+Shift+2");
         assert_eq!(ticked(Look { zoom: 64, ..Look::default() }), "Ctrl+Shift+3");
         assert_eq!(ticked(Look { view: View::Details, ..Look::default() }), "Ctrl+Shift+6");
+    }
+    #[test]
+    fn the_view_menu_has_all_switches_and_each_is_ticked_when_it_is_on() {
+        let rows = |at: &Location| views(at, &Look::default(), &Settings::default());
+        let (folder, all) = (Location::Folder("/srv".into()), |r: &Rows| extras::switches().iter().filter(|s| texts(r).iter().any(|t| t == s.0)).count());
+        assert_eq!(all(&rows(&folder)), extras::switches().len());
+        let has = |at: &Location, text: &str| texts(&rows(at)).iter().any(|t| t == text);
+        assert!(has(&folder, "Apply to all folders") && has(&folder, "Theme") && has(&Location::Trash, "Apply to all folders"));
+        assert!(!has(&Location::Computer, "Apply to all folders") && !has(&Location::Computer, "Item check boxes") && !has(&Location::Computer, "Large icons"));
+        assert!(has(&Location::Computer, "Colored icons in the left pane") && has(&Location::Computer, "Side pane"));
+        for s in extras::switches() {
+            let on = |r: Rows| r.iter().find_map(|r| if let Row::Item(i) = r { (i.text == s.0).then_some(i.checked?) } else { None });
+            crate::home::with(|| {
+                let was = on(rows(&folder)).unwrap();
+                extras::change(|e| *(s.2)(e) ^= true);
+                assert_eq!(on(rows(&folder)), Some(!was), "{}", s.0);
+                extras::change(|e| *(s.2)(e) ^= true);
+            });
+        }
+    }
+    #[test]
+    fn a_folder_can_get_a_colour_but_no_file_and_nothing_in_an_archive() {
+        let dir = Entry { path: "/x/dir".into(), name: "dir".into(), folder: true, ..Entry::default() };
+        assert_eq!(texts(&label_of(&dir).into_iter().collect()), ["Color label"]);
+        assert!(label_of(&Entry { folder: false, ..dir.clone() }).is_none());
+        assert!(label_of(&Entry { inside: Some("dir".into()), ..dir.clone() }).is_none() && label_of(&Entry { path: "dir".into(), ..dir }).is_none());
     }
     #[test]
     fn scripts_get_what_nautilus_gives_them() {

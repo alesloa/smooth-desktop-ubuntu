@@ -1,11 +1,14 @@
 //! Settings, rules and the history, kept with `kit::store`.
 mod history;
+mod minutes;
 mod rules;
 
 pub use history::{forget, history, remember, Past};
+pub use minutes::{minutes, Minute};
 pub use rules::{enforce, rules, set_rules, Rule};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -33,6 +36,10 @@ pub struct Settings {
     /// The processor as one graph, or one for each thread.
     pub each_core: bool,
     pub kernel_times: bool,
+    /// Cards that the page Performance leaves out, by their place in the computer.
+    pub hidden_gpus: Vec<String>,
+    /// What somebody chose in the question of the profiles Game and Work: whether this program or service is to close.
+    pub closes: BTreeMap<String, bool>,
 }
 impl Default for Settings {
     fn default() -> Settings {
@@ -50,6 +57,8 @@ impl Default for Settings {
             net_bytes: false,
             each_core: false,
             kernel_times: false,
+            hidden_gpus: vec![],
+            closes: BTreeMap::new(),
         }
     }
 }
@@ -100,6 +109,7 @@ pub fn on_change(f: impl Fn(&Settings) + 'static) {
 pub fn flush() {
     rules::flush();
     history::flush();
+    minutes::flush();
 }
 fn flush_at_end() {
     extern "C" fn end() {

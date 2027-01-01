@@ -22,6 +22,7 @@ pub struct Reader {
 struct Times {
     idle: u64,
     kernel: u64,
+    irq: u64,
     all: u64,
 }
 impl Times {
@@ -36,6 +37,10 @@ impl Times {
         let idle = self.idle.saturating_sub(was.idle).min(all);
         (part(all - idle), part(self.kernel.saturating_sub(was.kernel)))
     }
+    fn irq(self, was: Times) -> f32 {
+        let all = self.all.saturating_sub(was.all).max(1);
+        (100.0 * self.irq.saturating_sub(was.irq) as f64 / all as f64).clamp(0.0, 100.0) as f32
+    }
 }
 /// The first is that of all together.
 fn times(text: &str) -> Vec<Times> {
@@ -47,7 +52,7 @@ fn times(text: &str) -> Vec<Times> {
                 *to = s.parse().unwrap_or(0);
             }
             // user nice system idle iowait irq softirq steal; the time of guests is in `user` already.
-            Times { idle: n[3] + n[4], kernel: n[2] + n[5] + n[6], all: n.iter().sum() }
+            Times { idle: n[3] + n[4], kernel: n[2] + n[5] + n[6], irq: n[5] + n[6], all: n.iter().sum() }
         })
         .collect()
 }
@@ -82,6 +87,8 @@ impl Reader {
             let now = times(&String::from_utf8_lossy(k.once(buf)));
             if !first && now.len() == self.was.len() && !now.is_empty() {
                 (c.load, c.kernel) = now[0].load(self.was[0]);
+                // One second says little: a single download is enough.
+                c.irq += (now[0].irq(self.was[0]) - c.irq) * (secs as f32 / 10.0).clamp(0.0, 1.0);
                 push(&mut c.s_load, c.load);
                 push(&mut c.s_kernel, c.kernel);
                 c.each.resize_with(now.len() - 1, Series::new);
@@ -190,14 +197,32 @@ fn average_mhz(text: &str) -> u32 {
 }
 /// Empty where all are of one kind.
 fn kinds(online: &[usize]) -> Vec<char> {
-    let small = file::text("/sys/devices/cpu_atom/cpus").or_else(|| file::text("/sys/devices/cpu_lowpower/cpus")).map(|t| file::list(&t));
-    if let Some(small) = small {
-        return online.iter().map(|i| if small.contains(i) { 'E' } else { 'P' }).collect();
+    let cpus = |of: &str| file::text(format!("/sys/devices/{of}/cpus")).map(|t| file::list(&t)).unwrap_or_default();
+    let (small, low) = (cpus("cpu_atom"), cpus("cpu_lowpower"));
+    if !small.is_empty() || !low.is_empty() {
+        let far = |i: usize| !file::names(format!("{CPUS}/cpu{i}/cache")).iter().any(|d| file::number::<u32>(format!("{CPUS}/cpu{i}/cache/{d}/level")) == Some(3));
+        return by_place(online, &small, &low, far);
     }
     // ARM, and processors of AMD with small cores, say how strong each one is.
     let of = |n: &str| online.iter().map(|i| file::number::<u32>(format!("{CPUS}/cpu{i}/{n}"))).collect::<Option<Vec<_>>>();
     let strength = of("cpu_capacity").or_else(|| file::text("/proc/cpuinfo")?.contains("amd_htr_cores").then(|| of("cpufreq/cpuinfo_max_freq"))?);
     strength.map(|s| by_strength(&s)).unwrap_or_default()
+}
+/// Of Intel. Small cores that stand apart from the large cache (`far`) are those for the lowest power.
+fn by_place(online: &[usize], small: &[usize], low: &[usize], far: impl Fn(usize) -> bool) -> Vec<char> {
+    let shared = online.iter().any(|i| !far(*i));
+    online
+        .iter()
+        .map(|i| {
+            if low.contains(i) || small.contains(i) && shared && far(*i) {
+                'L'
+            } else if small.contains(i) {
+                'E'
+            } else {
+                'P'
+            }
+        })
+        .collect()
 }
 fn by_strength(all: &[u32]) -> Vec<char> {
     let top = all.iter().copied().max().unwrap_or(0) as f32;
@@ -238,6 +263,7 @@ mod tests {
         assert_eq!(a.len(), 2);
         let (load, kernel) = b[0].load(a[0]);
         assert!((load - 46.67).abs() < 0.01 && (kernel - 20.0).abs() < 0.01, "{load} {kernel}");
+        assert!((b[0].irq(a[0]) - 6.67).abs() < 0.01 && a[0].irq(b[0]) == 0.0);
         assert_eq!(a[0].load(a[0]), (0.0, 0.0));
         assert_eq!(a[0].load(b[0]), (0.0, 0.0), "backwards after a sleep");
     }
@@ -255,5 +281,9 @@ mod tests {
         assert_eq!((bytes("32K"), bytes("16M"), bytes("7")), (32 << 10, 16 << 20, 7));
         assert_eq!(by_strength(&[1024, 1024, 400, 400]), ['P', 'P', 'E', 'E']);
         assert!(by_strength(&[5137, 5137, 5000]).is_empty());
+        let all = [0, 1, 2, 3, 4, 5];
+        assert_eq!(by_place(&all, &[2, 3, 4, 5], &[], |i| i > 3), ['P', 'P', 'E', 'E', 'L', 'L'], "they are small ones without the large cache");
+        assert_eq!(by_place(&all, &[2, 3], &[4, 5], |i| i > 3), ['P', 'P', 'E', 'E', 'L', 'L'], "the kernel counts them apart");
+        assert_eq!(by_place(&all, &[2, 3, 4, 5], &[], |_| true), ['P', 'P', 'E', 'E', 'E', 'E'], "nobody knows the caches");
     }
 }

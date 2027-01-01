@@ -19,6 +19,7 @@ pub enum About {
     Full,
     Hot,
     Saver,
+    Drivers,
     Memory,
     Swap,
     Disk(String),
@@ -129,6 +130,15 @@ pub fn hints(s: &Snapshot, saver: bool) -> Vec<Hint> {
             Grade::Note,
             t!("Включена экономия энергии", "Power saving is on", de: "Der Energiesparmodus ist an", es: "El ahorro de energía está activado", fr: "L’économie d’énergie est activée", pl: "Włączone jest oszczędzanie energii", ja: "省電力がオンです", zh: "节能模式已开启").into(),
             t!("Процессор работает вполсилы, а дел сейчас много. Профиль питания можно сменить выше.", "The processor holds back while there is a lot to do. You can change the power profile above.", de: "Der Prozessor hält sich zurück, obwohl viel zu tun ist. Das Energieprofil lässt sich oben ändern.", es: "El procesador se contiene aunque hay mucho que hacer. Puedes cambiar el perfil de energía arriba.", fr: "Le processeur se retient alors qu’il y a beaucoup à faire. Le profil d’alimentation se change ci-dessus.", pl: "Procesor się ogranicza, choć jest dużo pracy. Profil zasilania można zmienić powyżej.", ja: "処理が多いのにプロセッサが抑えられています。電源プロファイルは上で変更できます。", zh: "任务很多，但处理器受到限制。可在上方更改电源配置文件。").into(),
+            None,
+        );
+    }
+    if s.cpu.irq >= 5.0 {
+        add(
+            About::Drivers,
+            Grade::Note,
+            tf!("Драйверы занимают {} процессора", "Drivers take {} of the processor", de: "Treiber brauchen {} des Prozessors", es: "Los controladores ocupan el {} del procesador", fr: "Les pilotes prennent {} du processeur", pl: "Sterowniki zajmują {} procesora", ja: "ドライバーがプロセッサの {} を使っています", zh: "驱动程序占用了 {} 的处理器", percent(s.cpu.irq)),
+            t!("Обычно меньше 2%. Из-за этого трещит звук и дёргается мышь. Чаще всего виновата сеть, звук, видеокарта или USB-устройство: отключайте по одному.", "Less than 2% is usual. Sound can crackle and the mouse can stutter. Most often it is the network, the sound, the graphics or a USB device: unplug them one by one.", de: "Üblich sind unter 2 %. Der Ton kann knacken und die Maus ruckeln. Meist liegt es am Netzwerk, am Ton, an der Grafik oder an einem USB-Gerät: Trenne sie nacheinander.", es: "Lo normal es menos del 2 %. El sonido puede crepitar y el ratón ir a saltos. Suele ser la red, el sonido, los gráficos o un dispositivo USB: desconéctalos uno por uno.", fr: "Moins de 2 % est habituel. Le son peut grésiller et la souris saccader. C’est souvent le réseau, le son, la carte graphique ou un périphérique USB : débranchez-les un par un.", pl: "Zwykle jest to mniej niż 2%. Dźwięk może trzeszczeć, a mysz się zacinać. Najczęściej winna jest sieć, dźwięk, grafika lub urządzenie USB: odłączaj je po kolei.", ja: "通常は 2% 未満です。音が途切れたり、マウスがかくつくことがあります。多くはネットワーク、サウンド、グラフィックス、USB 機器が原因です。1 つずつ外してみてください。", zh: "通常低于 2%。声音可能有杂音，鼠标可能卡顿。多半是网络、声音、显卡或 USB 设备：请逐个断开。").into(),
             None,
         );
     }
@@ -243,7 +253,7 @@ pub fn hints(s: &Snapshot, saver: bool) -> Vec<Hint> {
 
 /// Programs that do a good part of their work while nobody looks, and that lose nothing when they are closed: they keep
 /// what they have on a server, or ask before they go.
-const IDLE: [(&str, What); 28] = [
+pub const IDLE: [(&str, What); 28] = [
     ("dropbox", What::Sync),
     ("nextcloud", What::Sync),
     ("owncloud", What::Sync),
@@ -304,10 +314,10 @@ impl What {
 }
 /// What an app is, by its name or that of its program: `com.slack.Slack`, `slack_slack`, `Telegram`. Whole words only, so
 /// that `steam` is not found in `Steamed Rice`.
-fn idle(name: &str) -> Option<What> {
+fn what(name: &str, list: &[(&str, What)]) -> Option<What> {
     let name = name.to_lowercase();
     let words: Vec<&str> = name.split(['.', '_', ' ', '/']).collect();
-    IDLE.iter().find(|(n, _)| words.iter().any(|w| w == n || w.strip_suffix("desktop") == Some(n) || w.strip_suffix("-desktop") == Some(n))).map(|i| i.1)
+    list.iter().find(|(n, _)| words.iter().any(|w| w == n || w.strip_suffix("desktop") == Some(n) || w.strip_suffix("-desktop") == Some(n))).map(|i| i.1)
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Closable {
@@ -322,12 +332,12 @@ pub struct Closable {
 }
 /// Apps of this user that can be closed and opened again, the largest first. Only those with an id: without it nobody
 /// could open them again.
-pub fn closable(s: &Snapshot, uid: u32) -> Vec<Closable> {
+pub fn closable(s: &Snapshot, uid: u32, list: &[(&str, What)]) -> Vec<Closable> {
     let mut out: Vec<Closable> = groups(s)
         .into_iter()
         .filter(|g| g.all.iter().all(|p| p.uid == uid && !p.vital && p.app.is_some()))
         .filter_map(|g| {
-            let what = idle(g.key)?;
+            let what = what(g.key, list)?;
             let inside = |pid: u32| g.all.iter().any(|p| p.pid == pid);
             let pids = g.all.iter().filter(|p| !inside(p.ppid)).map(|p| (p.pid, p.started)).collect();
             Some(Closable { app: g.key.into(), name: g.name().into(), icon: g.all.iter().find_map(|p| p.icon.clone()), what, cpu: g.cpu(), mem: g.mem(), pids })
@@ -398,6 +408,12 @@ mod tests {
         s.cpu.load = 95.0;
         s.cpu.temp = Some(97.0);
         assert_eq!(about(&s, true), [About::Full, About::Hot, About::Load("curl".into()), About::Saver, About::Net]);
+        // Of devices: a little is there all the time.
+        s = calm();
+        s.cpu.irq = 2.0;
+        assert_eq!(about(&s, false), [About::Nothing]);
+        s.cpu.irq = 7.4;
+        assert_eq!(hints(&s, false)[0].title, "Drivers take 7% of the processor");
     }
     #[test]
     fn memory_says_who_has_it() {
@@ -455,7 +471,7 @@ mod tests {
             ("org.gnome.TextEditor", None),
             ("firefox", None),
         ] {
-            assert_eq!(idle(name), what, "{name}");
+            assert_eq!(super::what(name, &IDLE), what, "{name}");
         }
         let mut s = calm();
         s.procs = vec![
@@ -465,7 +481,7 @@ mod tests {
             proc(40, "steam", None),
             Proc { vital: true, ..proc(50, "spotify", Some("spotify")) },
         ];
-        let c = closable(&s, 1000);
+        let c = closable(&s, 1000, &IDLE);
         assert_eq!(c.len(), 1);
         assert_eq!((c[0].app.as_str(), c[0].mem, c[0].pids.as_slice()), ("com.slack.Slack", G, &[(20, 120)][..]), "the first of the tree is asked");
     }

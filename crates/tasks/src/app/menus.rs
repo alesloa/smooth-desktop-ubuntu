@@ -169,6 +169,7 @@ impl App {
                 item(t!("Удалить правило", "Delete rule", ar: "حذف القاعدة", ja: "ルールを削除", pt: "Excluir regra", zh: "删除规则", es: "Eliminar regla", de: "Regel löschen", fr: "Supprimer la règle", tr: "Kuralı sil", tw: "刪除規則", uk: "Видалити правило", pl: "Usuń regułę"), Act::RuleDelete, "delete").keys("Del").danger().into(),
             ],
             Page::History => vec![copy().into(), web().into()],
+            Page::Minutes => vec![copy().into()],
             _ => vec![],
         }
     }
@@ -187,11 +188,12 @@ impl App {
             v.push(Item::new(t!("Приложения отдельно", "Apps and background apart", de: "Apps und Hintergrund getrennt", es: "Separar apps y segundo plano", fr: "Séparer applications et arrière-plan", pl: "Aplikacje osobno", pt: "Separar apps e segundo plano", it: "Separa app e background", uk: "Програми окремо", ja: "アプリとバックグラウンドを分ける", zh: "分开显示应用和后台"), Act::Sections).checked(self.settings.borrow().sections).into());
             v.push(M::Line);
         }
-        if page == Page::History {
-            let days = |n: u32, text: &str| M::from(Item::new(text, Act::Days(n)).checked(self.days.get() == n));
+        if page.listed() == Page::History {
+            let days = |n: u32, text: &str| M::from(Item::new(text, Act::Days(n)).checked(page == Page::History && self.days.get() == n));
             v.push(days(1, t!("Сегодня", "Today", de: "Heute", es: "Hoy", fr: "Aujourd’hui", pl: "Dzisiaj", pt: "Hoje", it: "Oggi", uk: "Сьогодні", ja: "今日", zh: "今天")));
             v.push(days(7, t!("7 дней", "7 days", de: "7 Tage", es: "7 días", fr: "7 jours", pl: "7 dni", pt: "7 dias", it: "7 giorni", uk: "7 днів", ja: "7 日間", zh: "7 天")));
             v.push(days(30, t!("30 дней", "30 days", de: "30 Tage", es: "30 días", fr: "30 jours", pl: "30 dni", pt: "30 dias", it: "30 giorni", uk: "30 днів", ja: "30 日間", zh: "30 天")));
+            v.push(Item::new(t!("По минутам", "Minute by minute", de: "Minute für Minute", es: "Minuto a minuto", fr: "Minute par minute", pl: "Minuta po minucie", pt: "Minuto a minuto", it: "Minuto per minuto", uk: "За хвилинами", ja: "1 分ごと", zh: "按分钟"), Act::Go(Page::Minutes)).checked(page == Page::Minutes).into());
             v.push(Item::new(t!("Удалить журнал", "Delete the history", de: "Verlauf löschen", es: "Borrar el historial", fr: "Effacer l’historique", pl: "Usuń historię", pt: "Apagar o histórico", it: "Elimina la cronologia", uk: "Видалити журнал", ja: "履歴を削除", zh: "删除历史记录"), Act::Forget).sign("history_dismiss").danger().into());
             v.push(M::Line);
         }

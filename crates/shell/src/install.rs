@@ -407,6 +407,7 @@ pub fn uninstall() -> Done {
     stop()?;
     // While the programs are still there, should anything go wrong.
     instead::give_back();
+    undo_profile(&to);
     // The file there may be somebody else's.
     erase_above(&instead::service_file());
     if claude_undo().is_ok() {
@@ -443,6 +444,14 @@ pub fn uninstall() -> Done {
     }
     say(tr("Smooth has been removed."));
     Ok(())
+}
+
+/// What the profile for games or for work has closed would never come back without the task manager.
+fn undo_profile(exe: &Path) {
+    let tasks = exe.with_file_name(TASKS);
+    if tasks.exists() && !somebody_elses(&tasks) {
+        let _ = Command::new(tasks).arg("--undo-profile").stdin(Stdio::null()).stdout(Stdio::null()).status();
+    }
 }
 
 /// A question to the user, in the terminal or in a window. No answer means no.
@@ -678,6 +687,21 @@ mod tests {
         assert!(!somebody_elses(&f));
         std::fs::remove_file(f).unwrap();
         assert!(!somebody_elses(&exe()));
+    }
+    #[test]
+    fn a_profile_is_undone_by_our_task_manager_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("smooth-profile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (exe, tasks, told) = (dir.join("smooth"), dir.join(TASKS), dir.join("told"));
+        undo_profile(&exe);
+        for (mark, ours) in [("", false), ("# io.github.alesloa.Smooth.Tasks", true)] {
+            std::fs::write(&tasks, format!("#!/bin/sh\n{mark}\necho \"$@\" > '{}'\n", told.display())).unwrap();
+            std::fs::set_permissions(&tasks, std::fs::Permissions::from_mode(0o755)).unwrap();
+            undo_profile(&exe);
+            assert_eq!(std::fs::read_to_string(&told).unwrap_or_default(), if ours { "--undo-profile\n" } else { "" });
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn folders_go_only_when_they_are_empty() {
