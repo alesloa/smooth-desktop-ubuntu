@@ -280,6 +280,10 @@ pub fn check(host: &Rc<dyn crate::Host>, dir: &std::path::Path) {
     let p = theme::pal();
 
     see(View::Details);
+    for name in ["a.txt", "ملف عربي.pdf", "קובץ.docx", "(ملف).txt"] {
+        let l = super::paint::line(&me.canvas, name, 0.0, 400.0, gtk::pango::EllipsizeMode::Middle);
+        assert_eq!(l.pixel_extents().1.x(), 0, "{name}: beside its icon, where a press takes the file");
+    }
     let odd = stripe(&p, 1).unwrap();
     assert_eq!(colours(odd), 0);
     extras::change(|e| e.stripes = true);

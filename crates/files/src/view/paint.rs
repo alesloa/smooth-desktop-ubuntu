@@ -101,6 +101,11 @@ pub fn line(on: &impl IsA<gtk::Widget>, t: &str, px: f64, width: f64, cut: pango
         l.set_ellipsize(cut);
     }
     l.set_single_paragraph_mode(true);
+    // A text that runs the other way than the window would stand at the far end, away from its icon.
+    let (way, window) = (pango::find_base_dir(&l.text()), l.context().base_dir());
+    if way != pango::Direction::Neutral && (way == pango::Direction::Rtl) != (window == pango::Direction::Rtl) {
+        l.set_alignment(pango::Alignment::Right);
+    }
     l
 }
 
