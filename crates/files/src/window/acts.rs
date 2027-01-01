@@ -86,7 +86,11 @@ pub fn run(w: &Rc<Win>, h: &Rc<Half>, t: &Rc<Tab>, cmd: Cmd) {
         }
         Cmd::Restore => on.job(Work::Restore(chosen)),
         Cmd::RestoreAll => on.spawn(move |on| async move {
-            let all = task::background(|| smooth_fs::trash::list(&Default::default())).await.unwrap_or_default();
+            let shown = on.t.files().and_then(|v| filtered(&v.filter_text(), || v.entries()));
+            let all = match shown {
+                Some(all) => all,
+                None => task::background(|| smooth_fs::trash::list(&Default::default())).await.unwrap_or_default(),
+            };
             if !all.is_empty() {
                 on.work(Work::Restore(all)).await;
             }
@@ -359,6 +363,10 @@ fn inner(e: &Entry) -> Option<Location> {
     let zip = || e.inside.is_none() && !e.broken && archive::is(&e.name) && e.path.is_absolute();
     e.place().or_else(|| zip().then(|| Location::Archive { file: e.path.clone(), inside: String::new() }))
 }
+/// With a filter, all is what can be seen: nobody expects the rest to come back with it.
+fn filtered<T>(filter: &str, shown: impl FnOnce() -> T) -> Option<T> {
+    (!filter.is_empty()).then(shown)
+}
 /// Whether an archive is for another app. One that is open already is gone through here.
 fn goes_out(to: &Location, outside: bool) -> bool {
     outside && matches!(to, Location::Archive { inside, .. } if inside.is_empty())
@@ -565,6 +573,11 @@ mod tests {
         assert_eq!(stem(Path::new("/a/Photos 1.2.zip"), false), "Photos 1.2");
         assert_eq!(stem(Path::new("/a/.hidden"), false), ".hidden");
         assert_eq!(stem(Path::new("/a/My.folder"), true), "My.folder");
+    }
+    #[test]
+    fn with_a_filter_all_is_what_can_be_seen() {
+        assert_eq!(filtered("report", || 2), Some(2));
+        assert_eq!(filtered("", || 2), None, "the whole trash, hidden files too");
     }
     #[test]
     fn archives_can_be_for_another_app() {
