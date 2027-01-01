@@ -601,6 +601,7 @@ Downloads = 下載
 Documents = 文件
 Videos = 影片
 Find a setting = 尋找設定
+Clear the search = 清除搜尋
 Maximised windows end beside it = 最大化的視窗不會蓋住工具列
 New folder = 新增資料夾
 Folder name = 資料夾名稱

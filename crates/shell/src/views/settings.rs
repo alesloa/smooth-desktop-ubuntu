@@ -1,6 +1,5 @@
 //! Settings. Each page is a list of rows; every change applies at once.
 use super::bar::{limit, utc};
-use super::welcome::mark;
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::config::*;
@@ -14,10 +13,25 @@ use std::rc::Rc;
 
 pub const W: f32 = 880.0;
 pub const H: f32 = 620.0;
-const NAV: f32 = 216.0;
+// The measures of the window of the task manager.
+/// The title bar, and the button in it that closes the window.
+const TITLE: f32 = 32.0;
+const CLOSE: f32 = 46.0;
+/// The name of the page, with a line below it. Above that and on the title bar the window can be taken hold of.
+const BAND: f32 = 52.0;
+const HANDLE: f32 = TITLE + BAND;
+/// The pages on the left: how wide they are, one of them, and the column of their signs.
+const NAV: f32 = 220.0;
+const STEP: f32 = 39.0;
+const SIGNS: f32 = 48.0;
+/// Around the cards, inside of one, and between two of them.
+const EDGE: f32 = 20.0;
 const ROW_PAD: f32 = 16.0;
-const CTL_PAD: f32 = 8.0;
+const APART: f32 = 20.0;
 const ROW_RADIUS: f32 = 14.0;
+/// A row with only its name, and one that explains itself.
+const LOW: f32 = 48.0;
+const HIGH: f32 = 56.0;
 
 fn page(p: Page) -> (char, &'static str) {
     match p {
@@ -35,64 +49,100 @@ fn page(p: Page) -> (char, &'static str) {
     }
 }
 
+/// Whether the window is taken hold of this far below its top, where nothing else is.
+pub fn holds(y: f32) -> bool {
+    y < HANDLE
+}
+
 pub fn draw(ui: &mut Ui, p: Page) {
     let c = ui.c;
     let mut a = ui.p.area();
-    let mut nav = a.cut_left(NAV).inset(12.0, 14.0);
-    let mut top = nav.cut_top(46.0);
-    top.cut_left(8.0);
-    mark(ui, top.cut_left(22.0).center(20.0, 20.0));
-    top.cut_left(10.0);
-    ui.text(smooth_core::APP, top, 15.0, 600, c.text);
-    nav.cut_top(2.0);
-    ui.field(nav.cut_top(34.0), Field::Find, tr("Find a setting"), Some(g::SEARCH), 13.0);
-    nav.cut_top(8.0);
+    let mut title = a.cut_top(TITLE);
+    let close = title.cut_right(CLOSE);
+    ui.p.cross(close.cx(), close.cy(), 5.0, 1.2, c.text);
+    let s = ui.spot(close, tr("Close"), 0.0, Act::Close);
+    (s.glow, s.hot) = (None, true);
+    title.cut_left(10.0);
+    ui.p.icon(g::SETTINGS, title.cut_left(16.0), 13.0, c.text);
+    title.cut_left(8.0);
+    ui.text(tr("Settings"), title, 13.0, 400, c.dim);
+
+    let mut nav = a.cut_left(NAV);
+    if let Some(p) = ui.app {
+        ui.p.fill(nav, 0.0, p.nav());
+    }
     let finding = finding(ui.st);
-    let step = (nav.h / Page::ALL.len() as f32).min(40.0);
+    find(ui, nav.cut_top(BAND).inset(12.0, 0.0));
+    let step = (nav.h / Page::ALL.len() as f32).min(STEP);
     for x in Page::ALL {
-        let r = nav.cut_top(step).inset(0.0, 2.0);
+        let r = nav.cut_top(step).inset(4.0, 2.0);
         let on = x == p && !finding;
         let (gl, name) = page(x);
         if on {
-            ui.out.ring = Some((r, 12.0));
+            ui.out.ring = Some((r, 10.0));
         }
-        ui.spot(r, name, 12.0, Act::Open(What::Settings(x))).role = Role::Radio(on);
-        let mut q = r.inset(11.0, 0.0);
-        ui.p.icon(gl, q.cut_left(18.0), 15.0, if on { c.accent } else { c.dim });
-        q.cut_left(11.0);
-        ui.text(name, q, 13.0, if on { 600 } else { 400 }, c.text);
+        ui.spot(r, name, 10.0, Act::Open(What::Settings(x))).role = Role::Radio(on);
+        ui.p.icon(gl, rect(r.x - 4.0, r.y, SIGNS, r.h), 16.0, if on { c.accent } else { c.text });
+        ui.text(name, rect(r.x - 4.0 + SIGNS, r.y, r.w - SIGNS, r.h), 13.0, 400, c.text);
         if x == Page::About && ui.st.update.newer().is_some() {
             ui.p.circle(r.right() - 14.0, r.cy(), 3.5, c.accent);
         }
     }
-    ui.p.fill(rect(a.x, a.y + 16.0, 1.0, a.h - 32.0), 0.0, c.line);
-    let mut a = a.inset(26.0, 16.0);
-    let mut head = a.cut_top(42.0);
-    ui.icon_button(head.cut_right(34.0).center(32.0, 32.0), g::CLOSE, tr("Close"), Act::Close);
-    ui.text(if finding { tr("Find a setting") } else { page(p).1 }, head, 20.0, 600, c.text);
-    a.cut_top(8.0);
-    a.cut_bottom(8.0);
-    // Measure the page by laying it out without painting.
-    let h = {
-        let mut l = List { ui, a: rect(0.0, 0.0, a.w, 1e5), dry: true, viewport: None, clipped: false, find: None };
-        l.fill(p);
-        1e5 - l.a.h
-    };
+    let head = a.cut_top(BAND);
+    ui.p.fill(rect(head.x, head.bottom() - 1.0, head.w, 1.0), 0.0, c.line);
+    ui.text(if finding { tr("Find a setting") } else { page(p).1 }, head.inset(EDGE, 0.0), 21.0, 400, c.text);
+    let h = plan(ui, p, a.w).h;
     if finding && h == 0.0 {
         return ui.empty(a, g::SEARCH, tr("Nothing found"), ui.st.draft(Field::Find));
     }
-    ui.out.body = Some((a, h + 12.0));
+    ui.out.body = Some((a, h));
+}
+/// The search, with its sign at the end as in the task manager.
+fn find(ui: &mut Ui, a: Rect) {
+    let r = rect(a.x, a.y + 8.0, a.w, 32.0);
+    let Some(p) = ui.app else { return };
+    ui.p.fill(r, 10.0, p.search());
+    if ui.st.field == Some(Field::Find) {
+        ui.p.clip(rect(r.x, r.bottom() - 2.0, r.w, 2.0));
+        ui.p.fill(r, 10.0, p.accent);
+        ui.p.unclip();
+    }
+    let s = ui.spot(r, tr("Find a setting"), 10.0, Act::Field(Field::Find));
+    (s.role, s.glow) = (Role::Field, None);
+    if ui.st.draft(Field::Find).is_empty() {
+        ui.p.icon(g::SEARCH, rect(r.right() - 26.0, r.y, 14.0, r.h), 14.0, p.dim);
+    } else {
+        // What was typed can also be cleared with the mouse.
+        let x = rect(r.right() - 31.0, r.cy() - 12.0, 24.0, 24.0);
+        ui.p.cross(x.cx(), x.cy(), 4.0, 1.2, p.dim);
+        ui.spot(x, tr("Clear the search"), 6.0, Act::Clear(Field::Find));
+    }
+    ui.edit(rect(r.x + 12.0, r.y, r.w - 46.0, r.h), Field::Find, tr("Find a setting"), 13.0);
+}
+
+/// Where the cards of a page are and how high it is, `w` wide.
+fn plan(ui: &mut Ui, p: Page, w: f32) -> Plan {
+    let mut l = List::new(ui, w, true);
+    l.fill(p);
+    l.end();
+    let h = l.a.y;
+    Plan { cards: l.cards, h: if h > 0.0 { h + APART } else { 0.0 } }
+}
+struct Plan {
+    /// Each with the tops of its rows but the first.
+    cards: Vec<(Rect, Vec<f32>)>,
+    h: f32,
 }
 
 pub fn body(ui: &mut Ui, p: Page) {
-    body_in_view(ui, p, None);
-}
-
-pub(super) fn body_in_view(ui: &mut Ui, p: Page, viewport: Option<(f32, f32)>) {
-    let a = ui.p.area();
-    let mut list = List { ui, a, dry: false, viewport, clipped: false, find: None };
-    list.fill(p);
-    list.finish_row();
+    let w = ui.p.area().w;
+    for (r, rows) in plan(ui, p, w).cards {
+        ui.p.fill(r, ROW_RADIUS, ui.c.card);
+        for y in rows {
+            ui.p.fill(rect(r.x, y, r.w, 1.0), 0.0, ui.app.map_or(ui.c.line, |p| p.split()));
+        }
+    }
+    List::new(ui, w, false).fill(p);
 }
 
 /// Whether something is looked for, instead of a page being shown.
@@ -102,12 +152,22 @@ pub fn finding(st: &State) -> bool {
 
 struct List<'u, 'a, 'p> {
     ui: &'u mut Ui<'a, 'p>,
+    /// What is left of the page, from where the next thing goes.
     a: Rect,
+    /// Only to find out where everything goes.
     dry: bool,
-    viewport: Option<(f32, f32)>,
-    clipped: bool,
+    last: Last,
+    cards: Vec<(Rect, Vec<f32>)>,
     /// Set while only the rows are wanted that have to do with what is looked for.
     find: Option<Find>,
+}
+/// What the next thing goes below.
+#[derive(Clone, Copy, PartialEq)]
+enum Last {
+    Nothing,
+    Name,
+    Row,
+    Note,
 }
 struct Find {
     page: Page,
@@ -118,10 +178,23 @@ struct Find {
 
 type Pick<'x> = (&'x str, bool, Change);
 
-impl List<'_, '_, '_> {
-    fn finish_row(&mut self) {
-        if std::mem::take(&mut self.clipped) {
-            self.ui.p.unclip();
+impl<'u, 'a, 'p> List<'u, 'a, 'p> {
+    fn new(ui: &'u mut Ui<'a, 'p>, w: f32, dry: bool) -> Self {
+        List { ui, a: rect(EDGE, 0.0, w - 2.0 * EDGE, 1e5), dry, last: Last::Nothing, cards: vec![], find: None }
+    }
+    /// The name above a card. Returns its place.
+    fn name(&mut self) -> Rect {
+        self.a.cut_top(if self.last == Last::Nothing { 16.0 } else { APART });
+        let r = self.a.cut_top(20.0);
+        self.a.cut_top(8.0);
+        self.last = Last::Name;
+        r
+    }
+    /// The last card is as high as its rows.
+    fn end(&mut self) {
+        let y = self.a.y;
+        if let Some((r, _)) = self.cards.last_mut().filter(|_| self.last == Last::Row) {
+            r.h = y - r.y;
         }
     }
     /// The rows of a page, or those of all pages that have to do with what is looked for.
@@ -144,62 +217,63 @@ impl List<'_, '_, '_> {
         }
         let p = f.page;
         if !std::mem::replace(&mut f.named, true) {
-            self.a.cut_top(8.0);
-            let r = self.a.cut_top(28.0);
+            self.end();
+            let r = self.name();
             if !self.dry {
                 let (name, c) = (page(p).1, self.ui.c);
-                let w = self.ui.p.measure(name, 12.5, 600) + 30.0;
-                let r = rect(r.x - 4.0, r.y, w, r.h);
-                self.ui.spot(r, name, 9.0, Act::Open(What::Settings(p)));
-                self.ui.text(name, r.inset(8.0, 0.0), 12.5, 600, c.dim);
-                self.ui.p.icon(g::RIGHT, rect(r.right() - 20.0, r.y, 12.0, r.h), 9.0, c.dim);
+                let w = self.ui.p.measure(name, 15.0, 600) + 34.0;
+                let r = rect(r.x - 4.0, r.y - 4.0, w, r.h + 8.0);
+                self.ui.spot(r, name, 8.0, Act::Open(What::Settings(p)));
+                self.ui.text(name, r.inset(8.0, 0.0), 15.0, 600, c.text);
+                self.ui.p.icon(g::RIGHT, rect(r.right() - 22.0, r.y, 12.0, r.h), 10.0, c.dim);
             }
         }
         true
     }
     fn section(&mut self, s: &str) {
-        self.finish_row();
         if let Some(f) = &mut self.find {
             f.section = s.into();
             return;
         }
-        self.a.cut_top(8.0);
-        let r = self.a.cut_top(28.0);
+        self.end();
+        let r = self.name();
         if !self.dry {
-            self.ui.text(s, r.inset(4.0, 0.0), 12.5, 600, self.ui.c.dim);
+            self.ui.text(s, r.inset(4.0, 0.0), 15.0, 600, self.ui.c.text);
         }
     }
-    /// Inline controls use the padded content area, flush-aligned near the right edge of the card.
+    /// A row with something at its end, `ctl` wide. Returns what is inside of it.
     fn row(&mut self, title: &str, sub: &str, ctl: f32) -> Option<Rect> {
-        self.card(title, sub, ctl).map(|r| rect(r.x + ROW_PAD, r.y, (r.w - ROW_PAD - CTL_PAD).max(0.0), r.h))
+        self.card(title, sub, ctl).map(|r| r.inset(ROW_PAD, 0.0))
     }
     fn card(&mut self, title: &str, sub: &str, ctl: f32) -> Option<Rect> {
-        self.finish_row();
         if !self.wanted(title, sub) {
             return None;
         }
         // Away from its page a row says where it belongs: there is music in the pill, and in the home panel.
         let section = self.find.as_ref().filter(|_| sub.is_empty()).map(|f| f.section.clone());
         let sub = section.as_deref().unwrap_or(sub);
-        let r = self.a.cut_top(if sub.is_empty() { 50.0 } else { 62.0 }).inset(0.0, 3.0);
+        // Rows that follow one another share a card.
+        let first = self.last != Last::Row;
+        if self.last == Last::Note {
+            self.a.cut_top(8.0);
+        }
+        self.last = Last::Row;
+        let r = self.a.cut_top(if sub.is_empty() { LOW } else { HIGH });
         if self.dry {
+            match self.cards.last_mut().filter(|_| !first) {
+                Some((_, rows)) => rows.push(r.y),
+                None => self.cards.push((r, vec![])),
+            }
             return None;
         }
         let c = self.ui.c;
-        // Preserve the row's controls for keyboard navigation while omitting
-        // clipped fragments of buttons at the bottom of the viewport.
-        if self.viewport.is_some_and(|(top, bottom)| r.y < top || r.bottom() > bottom) {
-            self.ui.p.clip(rect(0.0, 0.0, 0.0, 0.0));
-            self.clipped = true;
-        }
-        self.ui.p.fill(r, ROW_RADIUS, c.card);
-        let q = rect(r.x + ROW_PAD, r.y, (r.w - ROW_PAD - CTL_PAD).max(0.0), r.h);
+        let q = r.inset(ROW_PAD, 0.0);
         let w = q.w - ctl - 14.0;
         if sub.is_empty() {
-            self.ui.text(title, rect(q.x, q.y, w, q.h), 13.5, 400, c.text);
+            self.ui.text(title, rect(q.x, q.y, w, q.h), 13.0, 400, c.text);
         } else {
-            self.ui.text(title, rect(q.x, q.y + 9.0, w, 20.0), 13.5, 400, c.text);
-            self.ui.text(sub, rect(q.x, q.y + 29.0, w, 18.0), 12.0, 400, c.faint);
+            self.ui.text(title, rect(q.x, q.y + 9.0, w, 20.0), 13.0, 400, c.text);
+            self.ui.text(sub, rect(q.x, q.y + 28.0, w, 18.0), 12.0, 400, c.dim);
         }
         Some(r)
     }
@@ -208,17 +282,18 @@ impl List<'_, '_, '_> {
     }
     fn switch(&mut self, title: &str, sub: &str, on: bool, act: Act) {
         if let Some(r) = self.card(title, sub, 44.0) {
-            self.ui.toggle(r, CTL_PAD, ROW_RADIUS, on, title, act);
+            self.ui.toggle(r, ROW_PAD, ROW_RADIUS, on, title, act);
         }
     }
     fn pick(&mut self, title: &str, sub: &str, items: &[Pick]) {
         self.choose(title, sub, &items.iter().map(|(l, on, f)| (l.to_string(), *on, Act::Set(f.clone()))).collect::<Vec<_>>());
     }
     fn choose(&mut self, title: &str, sub: &str, items: &[(String, bool, Act)]) {
-        let w = items.iter().map(|i| self.ui.p.measure(&i.0, 12.5, 600)).fold(0.0, f32::max) + 26.0;
+        let (size, bold) = self.ui.segment_text();
+        let w = items.iter().map(|i| self.ui.p.measure(&i.0, size, bold)).fold(0.0, f32::max) + 26.0;
         let w = (w * items.len() as f32).min((self.a.w - 2.0 * ROW_PAD) * 0.62);
         let Some(q) = self.row(title, sub, w) else { return };
-        let r = rect(q.right() - w, q.cy() - 17.0, w, 34.0);
+        let r = rect(q.right() - w, q.cy() - 16.0, w, 32.0);
         let from = self.ui.out.spots.len();
         self.ui.segments(r, items);
         // Whoever cannot see the row hears which one it is.
@@ -226,17 +301,17 @@ impl List<'_, '_, '_> {
     }
     /// A choice among many, which opens as a menu under the pointer. As wide as what is chosen.
     fn select(&mut self, title: &str, sub: &str, label: &str, menu: Menu) {
-        let text = self.ui.p.measure(label, 13.0, 600).ceil() + 1.0;
+        let text = self.ui.p.measure(label, 13.0, 400).ceil() + 1.0;
         let w = (text + 46.0).min((self.a.w - 2.0 * ROW_PAD) * 0.5);
         let Some(q) = self.row(title, sub, w) else { return };
         let r = rect(q.right() - w, q.cy() - 16.0, w, 32.0);
-        self.ui.p.fill(r, 14.0, self.ui.c.track);
-        self.ui.text(label, rect(r.x + 14.0, r.y, w - 46.0, r.h), 13.0, 600, self.ui.c.text);
-        self.ui.p.icon(g::DOWN, rect(r.right() - 26.0, r.y, 12.0, r.h), 12.0, self.ui.c.dim);
-        self.ui.spot(r, label, 14.0, Act::Open(What::Menu(menu))).detail = title.into();
+        self.ui.p.fill(r, 8.0, self.ui.c.track);
+        self.ui.text(label, rect(r.x + 14.0, r.y, w - 46.0, r.h), 13.0, 400, self.ui.c.text);
+        self.ui.p.icon(g::DOWN, rect(r.right() - 26.0, r.y, 12.0, r.h), 11.0, self.ui.c.text);
+        self.ui.spot(r, label, 8.0, Act::Open(What::Menu(menu))).detail = title.into();
     }
     fn button(&mut self, title: &str, sub: &str, label: &str, act: Act) {
-        let w = self.ui.p.measure(label, 13.0, 600) + 32.0;
+        let w = self.ui.p.measure(label, 13.0, 400) + 28.0;
         if let Some(q) = self.row(title, sub, w) {
             self.ui.button(rect(q.right() - w, q.cy() - 16.0, w, 32.0), None, label, Kind::Normal, act).detail =
                 [title, sub].iter().filter(|s| !s.is_empty()).map(|s| s.to_string()).collect::<Vec<_>>().join(", ");
@@ -245,7 +320,7 @@ impl List<'_, '_, '_> {
     fn field(&mut self, title: &str, sub: &str, f: Field, hint: &str) {
         let w = (self.a.w - 2.0 * ROW_PAD) * if f == Field::ClockFormat { 0.47 } else { 0.36 };
         if let Some(q) = self.row(title, sub, w) {
-            self.ui.field(rect(q.right() - w, q.cy() - 17.0, w, 34.0), f, hint, None, 13.0);
+            self.ui.field(rect(q.right() - w, q.cy() - 16.0, w, 32.0), f, hint, None, 13.0);
             if let Some(s) = self.ui.out.spots.last_mut() {
                 s.detail = title.into();
             }
@@ -288,15 +363,19 @@ impl List<'_, '_, '_> {
     }
 
     fn note(&mut self, s: &str) {
-        self.finish_row();
         if self.find.is_some() {
             return;
         }
+        self.end();
+        if self.last != Last::Name {
+            self.a.cut_top(8.0);
+        }
+        self.last = Last::Note;
         let w = self.a.w - 8.0;
-        let h = self.ui.p.shared().measure(s, 12.5, 400, Some(w)).1;
-        let r = self.a.cut_top(h + 12.0);
+        let h = self.ui.p.shared().measure(s, 12.0, 400, Some(w)).1;
+        let r = self.a.cut_top(h);
         if !self.dry {
-            self.ui.para(s, rect(r.x + 4.0, r.y + 4.0, w, h), 12.5, self.ui.c.dim);
+            self.ui.para(s, rect(r.x + 4.0, r.y, w, h), 12.0, self.ui.c.dim);
         }
     }
 }
@@ -502,7 +581,8 @@ fn rows(l: &mut List, p: Page) {
             l.note(tr("An island can stand with the others in the middle, or at either end of the screen."));
             let (first, last) = if cfg.bar.edge.upright() { (tr("Top"), tr("Bottom")) } else { (tr("Left"), tr("Right")) };
             let places = [(first, Stand::Start), (tr("Middle"), Stand::Row), (last, Stand::End)];
-            let w = (places.iter().map(|p| l.ui.p.measure(p.0, 12.5, 600)).fold(0.0, f32::max) + 24.0).min(96.0) * 3.0;
+            let (size, bold) = l.ui.segment_text();
+            let w = (places.iter().map(|p| l.ui.p.measure(p.0, size, bold)).fold(0.0, f32::max) + 24.0).min(96.0) * 3.0;
             let line = cfg.bar.in_line();
             for (index, &island) in line.iter().enumerate() {
                 let Some(row) = l.row(island_name(island), "", w + 88.0) else {
@@ -645,10 +725,10 @@ fn rows(l: &mut List, p: Page) {
                 ("Esc", tr("Close")),
             ] {
                 if let Some(q) = l.row(t, "", 190.0) {
-                    let w = l.ui.p.measure(k, 12.5, 600) + 20.0;
+                    let w = l.ui.p.measure(k, 12.0, 400) + 20.0;
                     let r = rect(q.right() - w, q.cy() - 13.0, w, 26.0);
-                    l.ui.p.fill(r, 8.0, l.ui.c.track);
-                    l.ui.center(k, r, 12.5, 600, l.ui.c.dim);
+                    l.ui.p.fill(r, 6.0, l.ui.c.track);
+                    l.ui.center(k, r, 12.0, 400, l.ui.c.text);
                 }
             }
             l.note(tr("A program you allow to take the shortcuts, such as a virtual machine, gets these keys instead."));
@@ -813,4 +893,140 @@ fn accent(l: &mut List) {
 fn short_url(u: &str) -> String {
     let host = u.split("//").nth(1).unwrap_or(u).split('/').next().unwrap_or(u);
     format!("{host}/…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smooth_compose::Gfx;
+    use smooth_core::color::{app_accent, Pal, Palette};
+
+    fn state(dark: bool) -> State {
+        let look = smooth_platform::util::SystemLook { dark, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.pal = Palette::new(dark, st.accent, st.cfg.look.tint);
+        st
+    }
+    /// What `p` shows, and where its cards are.
+    fn page_of(gfx: &Gfx, st: &State, p: Page) -> (Out, Vec<(Rect, Vec<f32>)>, f32) {
+        let (ctx, what) = (Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 }, What::Settings(p));
+        let w = W - NAV;
+        let (mut out, mut cards, mut h) = (Out::default(), vec![], 0.0);
+        gfx.offscreen(8, 8, 1.0, |q| {
+            q.inner(rect(0.0, 0.0, w, 9000.0), |q| {
+                let mut ui = Ui::of(q, st, ctx, &what);
+                let plan = plan(&mut ui, p, w);
+                (cards, h) = (plan.cards, plan.h);
+                body(&mut ui, p);
+                out = ui.out;
+            })
+        })
+        .unwrap();
+        (out, cards, h)
+    }
+
+    #[test]
+    fn the_settings_have_the_colours_of_the_apps() {
+        for dark in [true, false] {
+            let mut st = state(dark);
+            for (accent, desktop) in ["", "windows", "#4ade80"].into_iter().flat_map(|a| [(a, None), (a, Some(0xe95420))]) {
+                (st.cfg.look.accent, st.look.accent) = (accent.into(), desktop);
+                let p = Pal::new(dark, app_accent(accent, desktop));
+                let w = What::Settings(Page::Look);
+                assert_eq!(super::super::app(&st, &w), Some(p));
+                let c = super::super::palette(&st, &w);
+                assert_eq!((c.tint, c.card, c.text, c.accent), ((p.bg, p.bg), p.group(), p.text, p.accent));
+                // So has the frame of the keyboard, which is white or black on glass.
+                assert_eq!((super::super::focus(&st, &w), super::super::focus(&st, &What::Home)), (p.accent, st.pal.text));
+                // What opens in them is a menu of the apps, and everything else stays glass.
+                assert_eq!(super::super::palette(&st, &What::Menu(Menu::Language)).solid, p.card);
+                for w in [What::Menu(Menu::Bar), What::Home, What::Start, What::Find, What::Switcher, What::Welcome(0)] {
+                    assert_eq!(super::super::palette(&st, &w), st.pal, "{w:?}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn every_control_is_inside_a_card() {
+        let gfx = Gfx::new().unwrap();
+        let mut st = state(true);
+        (st.cfg.bar.all_screens, st.cfg.bar.per_screen) = (true, true);
+        st.places = vec![(1, "a".into()), (2, "b".into())];
+        st.cfg.bar.hidden_apps = vec!["x".into()];
+        st.cfg.alerts.muted = vec!["x".into()];
+        for find in ["", "volume", "a", "nothing at all"] {
+            st.drafts.insert(Field::Find, smooth_core::edit::TextBox::new(find));
+            for p in Page::ALL {
+                let (out, cards, h) = page_of(&gfx, &st, p);
+                assert_eq!(cards.is_empty(), find == "nothing at all", "{p:?} {find}");
+                let mut from = 0.0;
+                for (r, rows) in &cards {
+                    assert!(r.y > from && r.bottom() < h, "{p:?} {find}: cards one below the other, {r:?} {h}");
+                    assert!((r.x, r.w) == (EDGE, W - NAV - 2.0 * EDGE) && rows.iter().all(|y| *y > r.y && r.bottom() - y >= LOW), "{p:?}: {r:?} {rows:?}");
+                    from = r.bottom();
+                }
+                // Only the names of the pages, above what was found, are no part of a card.
+                for s in out.spots.iter().filter(|s| !matches!(s.act, Act::Open(What::Settings(_)))) {
+                    let card = cards.iter().find(|(r, _)| r.contains(s.r.cx(), s.r.cy())).unwrap_or_else(|| panic!("{p:?} {find}: {} is on no card", s.label)).0;
+                    assert!(s.r.x >= card.x && s.r.right() <= card.right() && s.r.y >= card.y && s.r.bottom() <= card.bottom(), "{p:?} {find}: {} sticks out", s.label);
+                    // And none lies across two rows.
+                    let rows = &cards.iter().find(|(r, _)| *r == card).unwrap().1;
+                    assert!(!rows.iter().any(|y| s.r.y < y - 0.5 && s.r.bottom() > y + 0.5), "{p:?} {find}: {} lies across a line", s.label);
+                }
+            }
+        }
+    }
+    /// All that stands still: title bar, side pane, and the name of the page.
+    fn frame_of(st: &State, p: Page) -> Out {
+        let (ctx, what, mut out) = (Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 }, What::Settings(p), Out::default());
+        let gfx = Gfx::new().unwrap();
+        gfx.offscreen(W as u32, H as u32, 1.0, |q| {
+            let mut ui = Ui::of(q, st, ctx, &what);
+            draw(&mut ui, p);
+            out = ui.out;
+        })
+        .unwrap();
+        out
+    }
+    #[test]
+    fn tab_comes_to_the_search_first_and_never_to_the_close_button() {
+        let mut st = state(true);
+        for find in ["", "volume"] {
+            st.drafts.insert(Field::Find, smooth_core::edit::TextBox::new(find));
+            let out = frame_of(&st, Page::General);
+            let stops: Vec<_> = out.spots.iter().filter(|s| s.stop()).collect();
+            assert!(matches!(stops[0].act, Act::Field(Field::Find)));
+            assert!(stops[1..].iter().all(|s| matches!(s.act, Act::Open(What::Settings(_)))));
+            assert_eq!(stops.len(), 1 + Page::ALL.len());
+        }
+    }
+    #[test]
+    fn what_was_looked_for_is_cleared_with_a_click_on_the_end_of_the_field() {
+        let mut st = state(true);
+        let clear = |st: &State| frame_of(st, Page::General).spots.iter().rposition(|s| matches!(s.act, Act::Clear(Field::Find)));
+        assert_eq!(clear(&st), None);
+        st.drafts.insert(Field::Find, smooth_core::edit::TextBox::new("volume"));
+        let out = frame_of(&st, Page::General);
+        let (at, field) = (clear(&st).unwrap(), out.spots.iter().position(|s| matches!(s.act, Act::Field(Field::Find))).unwrap());
+        // The last one under the pointer gets the click.
+        assert!(at > field && out.spots[field].r.contains(out.spots[at].r.cx(), out.spots[at].r.cy()));
+        // The text ends before it.
+        let text = out.edits.iter().find(|e| e.0 == Field::Find).unwrap().1;
+        assert!(text.right() <= out.spots[at].r.x, "{text:?}");
+    }
+    #[test]
+    fn the_window_is_held_by_its_title_bar_and_not_by_its_cards() {
+        let top = frame_of(&state(true), Page::General).body.unwrap().0.y;
+        assert!(holds(0.0) && holds(top - 1.0) && !holds(top) && !holds(top + 100.0));
+    }
+    #[test]
+    fn the_close_button_is_the_only_hot_one_and_all_pages_are_there() {
+        let out = frame_of(&state(true), Page::Bar);
+        let hot: Vec<_> = out.spots.iter().filter(|s| s.hot).collect();
+        assert!(hot.len() == 1 && matches!(hot[0].act, Act::Close) && hot[0].r == rect(W - CLOSE, 0.0, CLOSE, TITLE));
+        let pages: Vec<_> = out.spots.iter().filter_map(|s| if let (Act::Open(What::Settings(p)), Role::Radio(on)) = (&s.act, s.role) { Some((*p, on)) } else { None }).collect();
+        assert_eq!(pages, Page::ALL.map(|p| (p, p == Page::Bar)));
+        // The list takes all of the room below the name of the page.
+        assert_eq!(out.body.unwrap().0, rect(NAV, HANDLE, W - NAV, H - HANDLE));
+    }
 }

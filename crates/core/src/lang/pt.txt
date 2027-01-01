@@ -602,6 +602,7 @@ Downloads = Downloads
 Documents = Documentos
 Videos = Vídeos
 Find a setting = Buscar configuração
+Clear the search = Limpar a busca
 Maximised windows end beside it = As janelas maximizadas terminam ao lado dela
 New folder = Nova pasta
 Folder name = Nome da pasta

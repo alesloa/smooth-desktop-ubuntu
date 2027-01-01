@@ -8,7 +8,7 @@ use smooth_compose::glass::{fade, go, scale, zoom};
 use smooth_compose::parts::{glide, soft_edges, Caret, Frame, Lens, Marquee, Wave};
 use smooth_compose::play;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
-use smooth_core::color::Color;
+use smooth_core::color::{rgb, Color, Palette};
 use smooth_core::config::Edge;
 use smooth_core::start::{Target, Tile, Zone};
 use smooth_core::{rect, Rect};
@@ -120,6 +120,24 @@ impl Drop for DragIcon {
     }
 }
 
+/// The frame around what is selected. In a window of an app it is a plate that lies there.
+fn ring(cx: &Cx, w: &What, area: (f32, f32)) -> Result<Frame> {
+    let pal = views::palette(cx.st, w);
+    if views::app(cx.st, w).is_some() {
+        Frame::new(cx.gfx, area, 0.0, pal.chosen())
+    } else {
+        Frame::new(cx.gfx, area, (2.0 * cx.scale).round(), pal.accent)
+    }
+}
+fn caret(st: &State, w: &What) -> Color {
+    let pal = views::palette(st, w);
+    if views::app(st, w).is_some() {
+        pal.text
+    } else {
+        pal.accent
+    }
+}
+
 /// The scrolled part. It is painted in strips, and only the ones near the view exist.
 struct Body {
     clip: ContainerVisual,
@@ -140,7 +158,7 @@ struct Body {
 }
 
 impl Body {
-    fn new(cx: &Cx, host: &ContainerVisual, area: Rect, total: f32) -> Result<Body> {
+    fn new(cx: &Cx, host: &ContainerVisual, w: &What, area: Rect, total: f32) -> Result<Body> {
         let c = &cx.gfx.compositor;
         let k = cx.scale;
         let a = px(area, k);
@@ -150,10 +168,11 @@ impl Body {
         clip.SetClip(&c.CreateInsetClip()?)?;
         let scroller = c.CreateContainerVisual()?;
         clip.Children()?.InsertAtTop(&scroller)?;
-        let hover = Frame::new(cx.gfx, (a.w, total * k), 0.0, cx.st.pal.glow)?;
+        let pal = views::palette(cx.st, w);
+        let hover = Frame::new(cx.gfx, (a.w, total * k), 0.0, pal.glow)?;
         scroller.Children()?.InsertAtTop(&hover.visual)?;
         let thumb = c.CreateSpriteVisual()?;
-        thumb.SetBrush(&c.CreateColorBrushWithColor(smooth_compose::glass::ui_color(cx.st.pal.faint))?)?;
+        thumb.SetBrush(&c.CreateColorBrushWithColor(smooth_compose::glass::ui_color(pal.faint))?)?;
         thumb.SetOpacity(0.0)?;
         clip.Children()?.InsertAtTop(&thumb)?;
         host.Children()?.InsertAtTop(&clip)?;
@@ -182,15 +201,16 @@ impl Body {
             let out = &mut self.out;
             l.paint(self.area.w, h, k, |p| {
                 p.inner(rect(0.0, -y, self.area.w, self.total), |p| {
-                    let mut ui = Ui::new(p, cx.st, cx.ctx);
-                    views::body_in_view(&mut ui, w, self.scroll, self.scroll + self.area.h);
+                    let mut ui = Ui::of(p, cx.st, cx.ctx, w);
+                    views::body(&mut ui, w);
                     *out = ui.out;
                 })
             })?;
             if fresh {
                 let top = (y * k).round();
                 l.visual.SetOffset(Vector3 { X: 0.0, Y: top, Z: 0.0 })?;
-                if self.limit() > 0.0 {
+                // In a window the rows simply end at its edge.
+                if self.limit() > 0.0 && views::app(cx.st, w).is_none() {
                     soft_edges(cx.gfx, l, &self.scroller.cast()?, top, self.area.h * k, self.total * k, 26.0 * k)?;
                 }
                 kids.InsertAtBottom(&l.visual)?;
@@ -211,7 +231,7 @@ impl Body {
         match self.out.ring {
             Some((r, q)) => {
                 if self.ring.is_none() {
-                    let f = Frame::new(cx.gfx, (self.area.w * k, self.total * k), (2.0 * k).round(), cx.st.pal.accent)?;
+                    let f = ring(cx, w, (self.area.w * k, self.total * k))?;
                     kids.InsertAtTop(&f.visual)?;
                     self.ring = Some(f);
                 }
@@ -227,7 +247,7 @@ impl Body {
         match (self.out.caret, &self.caret) {
             (Some(r), Some(c)) => c.place(px(r, k), quick(cx.motion))?,
             (Some(r), None) => {
-                let c = Caret::new(cx.gfx, cx.st.pal.accent)?;
+                let c = Caret::new(cx.gfx, caret(cx.st, w))?;
                 kids.InsertAtTop(&c.visual)?;
                 c.place(px(r, k), None)?;
                 self.caret = Some(c);
@@ -320,9 +340,8 @@ impl Body {
             return Ok(());
         }
         self.scroll = to;
-        let settings = matches!(w, What::Settings(_));
-        self.paint(cx, w, settings)?;
-        glide(&self.scroller, 0.0, -(to * cx.scale).round(), if settings { None } else { spring })?;
+        self.paint(cx, w, false)?;
+        glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
         // Show for a moment where we are.
         self.mark(cx.scale, spring)?;
         let a = cx.gfx.compositor.CreateScalarKeyFrameAnimation()?;
@@ -335,7 +354,7 @@ impl Body {
     /// Begin where the page before this one had got to.
     fn resume(&mut self, cx: &Cx, w: &What, at: f32) -> Result<()> {
         self.scroll = at.clamp(0.0, self.limit());
-        self.paint(cx, w, matches!(w, What::Settings(_)))?;
+        self.paint(cx, w, false)?;
         glide(&self.scroller, 0.0, -(self.scroll * cx.scale).round(), None)?;
         self.mark(cx.scale, None)
     }
@@ -373,6 +392,8 @@ pub struct Page {
     fixed: bool,
     body: Option<Body>,
     hover: Option<Frame>,
+    /// The close button of a window in red, and where it is.
+    hot: Option<(Layer, Rect)>,
     ring: Option<Frame>,
     focus: Option<Frame>,
     caret: Option<Caret>,
@@ -385,6 +406,7 @@ pub struct Page {
     /// The light of clicks, with the button each one belongs to.
     lit: Vec<(ContainerVisual, Visual, Rect)>,
     turned: bool,
+    pal: Palette,
     /// Follows the pointer, so it is not told where to be.
     pub held: Option<String>,
     pub out: Out,
@@ -406,6 +428,7 @@ impl Page {
             fixed: false,
             body: None,
             hover: None,
+            hot: None,
             ring: None,
             focus: None,
             caret: None,
@@ -416,6 +439,7 @@ impl Page {
             gone: vec![],
             lit: vec![],
             turned: false,
+            pal: cx.st.pal,
             held: None,
             out: Out::default(),
         })
@@ -445,7 +469,11 @@ impl Page {
         let k = cx.scale;
         let p = px(at, k);
         let resized = (p.w, p.h) != (self.size.w, self.size.h);
+        self.pal = views::palette(cx.st, w);
         if resized {
+            if let Some((l, _)) = self.hot.take() {
+                self.drop_part(&l.visual);
+            }
             self.size = p;
             self.hold(glass, p)?;
             // These are as large as the page.
@@ -455,18 +483,18 @@ impl Page {
         }
         let mut out = Out::default();
         self.chrome.paint(at.w, at.h, k, |p| {
-            let mut ui = Ui::new(p, cx.st, cx.ctx);
+            let mut ui = Ui::of(p, cx.st, cx.ctx, w);
             views::draw(&mut ui, w);
             out = ui.out;
         })?;
         self.out = out;
-        self.parts(cx)?;
+        self.parts(cx, w)?;
         self.sprites(cx)?;
         match self.out.body {
             Some((area, total)) => {
                 if swap || self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
                     // Keep the previous pixels attached until every visible strip is ready.
-                    let mut b = Body::new(cx, &self.root, area, total)?;
+                    let mut b = Body::new(cx, &self.root, w, area, total)?;
                     if !swap {
                         if let Some(old) = &self.body {
                             b.scroll = old.scroll.clamp(0.0, b.limit());
@@ -521,13 +549,13 @@ impl Page {
         Ok(())
     }
 
-    fn parts(&mut self, cx: &Cx) -> Result<()> {
-        let (k, pal, kids) = (cx.scale, &cx.st.pal, self.root.Children()?);
+    fn parts(&mut self, cx: &Cx, w: &What) -> Result<()> {
+        let (k, kids) = (cx.scale, self.root.Children()?);
         let area = (self.size.w, self.size.h);
         match self.out.ring {
             Some((r, q)) => {
                 if self.ring.is_none() {
-                    let f = Frame::new(cx.gfx, area, (2.0 * k).round(), pal.accent)?;
+                    let f = ring(cx, w, area)?;
                     kids.InsertAtTop(&f.visual)?;
                     self.ring = Some(f);
                 }
@@ -587,7 +615,7 @@ impl Page {
         match self.out.caret {
             Some(r) => {
                 if self.caret.is_none() {
-                    let c = Caret::new(cx.gfx, pal.accent)?;
+                    let c = Caret::new(cx.gfx, caret(cx.st, w))?;
                     kids.InsertAtTop(&c.visual)?;
                     self.caret = Some(c);
                 }
@@ -645,7 +673,7 @@ impl Page {
                         let more = if s.magnify { 2.0 } else { 1.0 };
                         l.paint(s.r.w, s.r.h, k * more, |p| {
                             let a = p.area();
-                            draw_sprite(p, &cx.st.pal, &s.draw, a)
+                            draw_sprite(p, &self.pal, &s.draw, a)
                         })?;
                         l.stretch()?;
                         l.visual.SetSize(Vector2 { X: r.w, Y: r.h })?;
@@ -770,7 +798,7 @@ impl Page {
         }
         let time = cx.motion.bloom();
         let Some(((x, y), (r, q))) = at.zip(self.spot(p).and_then(|s| Some((s.frame(k), s.glow?)))).filter(|_| !time.is_zero()) else { return Ok(()) };
-        let c = cx.st.pal.glow;
+        let c = self.pal.glow;
         let light = c.alpha((c.a * 3.2).min(0.5));
         // Above what is painted, below what moves.
         let (host, above, x, y): (_, Visual, _, _) = match (p, &self.body) {
@@ -842,6 +870,10 @@ impl Page {
         let (top, bottom): (Vec<_>, Vec<_>) = chrome.partition(|p| matches!(p, Place::Chrome(i) if self.out.spots[*i].r.y < b.area.y));
         top.into_iter().chain((0..b.out.spots.len()).map(Place::Body)).chain(bottom).collect()
     }
+    /// Those the keyboard goes to.
+    pub fn stops(&self) -> Vec<Place> {
+        self.order().into_iter().filter(|p| self.spot(*p).is_some_and(Spot::stop)).collect()
+    }
     /// The place of a field's text on the page and the size of its letters.
     pub fn edit(&self, f: Field) -> Option<(Rect, f32)> {
         let find = |o: &Out| o.edits.iter().find(|e| e.0 == f).map(|e| (e.1, e.2));
@@ -872,7 +904,7 @@ impl Page {
         match glow {
             Some((Place::Chrome(_), r, q)) => {
                 if self.hover.is_none() {
-                    let f = Frame::new(cx.gfx, (self.size.w, self.size.h), 0.0, cx.st.pal.glow)?;
+                    let f = Frame::new(cx.gfx, (self.size.w, self.size.h), 0.0, self.pal.glow)?;
                     self.root.Children()?.InsertAbove(&f.visual, &self.chrome.visual)?;
                     self.hover = Some(f);
                 }
@@ -891,8 +923,39 @@ impl Page {
         if let Some(f) = self.hover.as_ref().filter(|_| !done[0]) {
             f.hide(time)?;
         }
+        self.heat(cx, p.and_then(|p| self.spot(p)).filter(|s| s.hot).map(|s| s.r), time)?;
         if let Some(b) = self.body.as_ref().filter(|_| !done[1]) {
             b.hover.hide(time)?;
+        }
+        Ok(())
+    }
+
+    /// The close button under the pointer: red, with its sign in white. The corner of the window cuts it.
+    fn heat(&mut self, cx: &Cx, at: Option<Rect>, time: Duration) -> Result<()> {
+        match (at, &self.hot) {
+            (Some(r), Some((_, was))) if *was == r => {}
+            (Some(r), _) => {
+                if let Some((l, _)) = self.hot.take() {
+                    self.drop_part(&l.visual);
+                }
+                let (l, q) = (cx.gfx.layer()?, px(r, cx.scale));
+                l.paint(r.w, r.h, cx.scale, |p| {
+                    let a = p.area();
+                    p.fill(a, 0.0, rgb(0xe81123));
+                    p.cross(a.cx(), a.cy(), 5.0, 1.2, Color::WHITE);
+                })?;
+                l.visual.SetOffset(Vector3 { X: q.x, Y: q.y, Z: 0.0 })?;
+                fade(&l.visual, Some(0.0), 1.0, time, Duration::ZERO)?;
+                self.root.Children()?.InsertAtTop(&l.visual)?;
+                self.hot = Some((l, r));
+            }
+            (None, Some(_)) => {
+                if let Some((l, _)) = self.hot.take() {
+                    fade(&l.visual, None, 0.0, time, Duration::ZERO)?;
+                    self.gone.push((self.root.clone(), l.visual.cast()?, Instant::now() + time));
+                }
+            }
+            (None, None) => {}
         }
         Ok(())
     }
@@ -905,9 +968,10 @@ impl Page {
         if let Some(f) = self.body.as_ref().and_then(|b| b.focus.as_ref()) {
             f.hide(Duration::ZERO)?;
         }
-        let Some((p, r, q)) = p.and_then(|p| self.spot(p).map(|s| (p, s.r, s.glow.unwrap_or(10.0)))) else { return Ok(()) };
+        let Some((p, r, q)) = p.and_then(|p| self.spot(p).map(|s| s.ring.map_or((p, s.r, s.glow.unwrap_or(10.0)), |r| (p, r, r.h / 2.0)))) else { return Ok(()) };
         let k = cx.scale;
-        let make = |w: f32, h: f32| Frame::new(cx.gfx, (w, h), (2.0 * k).round(), cx.st.pal.text);
+        let col = views::focus(cx.st, w);
+        let make = |w: f32, h: f32| Frame::new(cx.gfx, (w, h), (2.0 * k).round(), col);
         match p {
             Place::Chrome(_) => {
                 if self.focus.is_none() {
@@ -995,7 +1059,7 @@ impl Surface {
         }
         let (cast, size) = views::shadow(what, cx.ctx);
         glass.cast(cast, size);
-        glass.style(style, &cx.st.pal, Duration::ZERO)?;
+        glass.style(style, &views::palette(cx.st, what), Duration::ZERO)?;
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, grown: false, figures: None, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
         s.glass.move_to(s.shape(cx, r), None)?;
@@ -1067,16 +1131,22 @@ impl Surface {
         self.glass.pop_out(motion.popover())
     }
     /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
-    pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
+    pub fn update(&mut self, cx: &Cx, style: &GlassStyle, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
         let key = views::key(cx.st, what);
         let mut change = views::change(&self.key, &key);
         let other = self.what != *what;
         if change == views::Change::InPlace && other && !views::flows(&self.what, what) {
             change = views::Change::Page;
         }
+        let app = views::app(cx.st, what).is_some();
+        let turns = views::app(cx.st, &self.what).is_some() != app;
         self.what = what.clone();
         let (cast, size) = views::shadow(what, cx.ctx);
         self.glass.recast(cast, size)?;
+        if turns {
+            // Glass that becomes a window of an app, or the other way round.
+            self.glass.style(style, &views::palette(cx.st, what), cx.motion.content_in())?;
+        }
         let figures = if let What::Island(i) = what { views::bar::figures(cx.st, *i) } else { None };
         let same = figures.is_some() && figures == self.figures;
         self.figures = figures;
@@ -1094,12 +1164,12 @@ impl Surface {
             self.page.paint(cx, &self.glass, what, r, true)?;
         } else if change == views::Change::Page {
             self.key = key;
-            let ring = self.page.ring.as_ref().and_then(|f| f.at());
+            let framed = self.page.ring.as_ref().and_then(|f| f.at());
             let mut next = Page::new(cx, &self.glass)?;
             next.fixed = !matches!(what, What::Island(_));
             // The selection frame crosses over from the old page.
-            if let Some(at) = ring {
-                let f = Frame::new(cx.gfx, (px(r, cx.scale).w, px(r, cx.scale).h), (2.0 * cx.scale).round(), cx.st.pal.accent)?;
+            if let Some(at) = framed.filter(|_| !app && !turns) {
+                let f = ring(cx, what, (px(r, cx.scale).w, px(r, cx.scale).h))?;
                 f.go(at, 12.0 * cx.scale, None, Duration::ZERO)?;
                 next.root.Children()?.InsertAtTop(&f.visual)?;
                 next.size = px(r, cx.scale);
@@ -1126,7 +1196,7 @@ impl Surface {
     /// Colours or sizes changed: start over. Other colours of the glass, as between light and dark, fade over.
     pub fn retint(&mut self, cx: &Cx) -> Result<()> {
         let duration = if cx.st.look.animations { Duration::from_millis(70) } else { Duration::ZERO };
-        self.glass.retint(&cx.st.pal, duration)?;
+        self.glass.retint(&views::palette(cx.st, &self.what), duration)?;
         if self.what == What::Settings(crate::state::Page::Look) {
             if let Some(body) = &mut self.page.body {
                 body.paint(cx, &self.what, true)?;
@@ -1138,8 +1208,9 @@ impl Surface {
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
         let (cast, size) = views::shadow(&self.what, cx.ctx);
         self.glass.cast(cast, size);
-        let time = if self.glass.recolours(&cx.st.pal) { cx.motion.content_in() * 2 } else { Duration::ZERO };
-        self.glass.style(style, &cx.st.pal, time)?;
+        let pal = views::palette(cx.st, &self.what);
+        let time = if self.glass.recolours(&pal) { cx.motion.content_in() * 2 } else { Duration::ZERO };
+        self.glass.style(style, &pal, time)?;
         for (p, _) in self.old.drain(..) {
             p.remove(&self.glass);
         }

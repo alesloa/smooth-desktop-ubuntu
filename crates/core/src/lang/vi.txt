@@ -602,6 +602,7 @@ Downloads = Tải xuống
 Documents = Tài liệu
 Videos = Video
 Find a setting = Tìm cài đặt
+Clear the search = Xóa tìm kiếm
 Maximised windows end beside it = Cửa sổ phóng to sẽ dừng ở mép thanh ứng dụng
 New folder = Thư mục mới
 Folder name = Tên thư mục

@@ -297,7 +297,10 @@ impl Glass {
     /// It takes `time` to get from the colours it has to the new ones.
     pub fn style(&self, s: &GlassStyle, p: &Palette, time: Duration) -> Result<()> {
         let c = &self.gfx.compositor;
-        match &s.backdrop {
+        // Behind a colour that nothing shines through there is no need to blur anything.
+        let full = p.tint.0.a >= 1.0 && p.tint.1.a >= 1.0;
+        let backdrop = if full { &Backdrop::Solid } else { &s.backdrop };
+        match backdrop {
             Backdrop::Live => {
                 // Raw blur washes colours out; put some life back.
                 let brush = c.CreateEffectFactory(&Effect::saturation(if p.dark { 1.55 } else { 1.35 }))?.CreateBrush()?;
@@ -308,7 +311,7 @@ impl Glass {
             Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
         }
         if let Some(f) = &*self.frost.borrow() {
-            let live = matches!(s.backdrop, Backdrop::Live);
+            let live = matches!(backdrop, Backdrop::Live);
             if live {
                 let brush = c.CreateEffectFactory(&Effect::blur(s.blur))?.CreateBrush()?;
                 brush.SetSource(&c.CreateBackdropBrushBelow(&self.root)?)?;
@@ -318,7 +321,7 @@ impl Glass {
         }
         // The wallpaper is drawn as if the sprite were the whole screen.
         let expr = |e: &HSTRING| self.expr(e);
-        if let Backdrop::Wallpaper(_) = s.backdrop {
+        if let Backdrop::Wallpaper(_) = backdrop {
             self.backdrop.StopAnimation(h!("Offset"))?;
             self.backdrop.StopAnimation(h!("Size"))?;
             self.backdrop.SetOffset(Vector3::default())?;

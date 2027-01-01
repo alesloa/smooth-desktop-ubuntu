@@ -599,6 +599,7 @@ Downloads = Stažené soubory
 Documents = Dokumenty
 Videos = Videa
 Find a setting = Najít nastavení
+Clear the search = Vymazat hledání
 Maximised windows end beside it = Maximalizovaná okna končí vedle ní
 New folder = Nová složka
 Folder name = Název složky

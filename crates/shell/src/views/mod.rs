@@ -16,6 +16,7 @@ use crate::state::*;
 use crate::ui::{Ctx, Ui};
 use smooth_compose::glass::Cast;
 use smooth_compose::painter::Shared;
+use smooth_core::color::{Pal, Palette};
 use smooth_core::Rect;
 
 /// Parts of the state. A view is painted again only when one of its parts changed.
@@ -209,11 +210,34 @@ pub fn shadow(w: &What, ctx: Ctx) -> (Cast, f32) {
         _ => (Cast::Panel, 1.0),
     }
 }
+/// The settings are a window like those of the explorer and the task manager, and a menu that opens in them is one of theirs.
+pub fn app(st: &State, w: &What) -> Option<Pal> {
+    matches!(w, What::Settings(_)).then(|| st.app_colours()).or_else(|| menu::app(st, w))
+}
+/// The colours of a surface.
+pub fn palette(st: &State, w: &What) -> Palette {
+    match (app(st, w), w) {
+        (None, _) => st.pal,
+        (Some(p), What::Menu(_)) => Palette { tint: (p.card, p.card), solid: p.card, ..Palette::flat(&p) },
+        (Some(p), _) => Palette::flat(&p),
+    }
+}
+/// The frame that shows where the keyboard is.
+pub fn focus(st: &State, w: &What) -> smooth_core::color::Color {
+    let c = palette(st, w);
+    if app(st, w).is_some() {
+        c.accent
+    } else {
+        c.text
+    }
+}
 /// Corner radius of the glass.
 pub fn radius(w: &What, r: Rect) -> f32 {
     let round = match w {
         What::Find => find::radius(r.w),
         What::Island(_) => (r.w.min(r.h) / 2.0).min(24.0),
+        What::Settings(_) => 12.0,
+        What::Menu(m) if menu::in_settings(m) => 12.0,
         What::Menu(_) => 18.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,
@@ -252,14 +276,6 @@ pub fn draw(ui: &mut Ui, w: &What) {
 }
 
 /// The scrolled part, if `draw` declared one. The area is as wide as the window onto it.
-pub fn body_in_view(ui: &mut Ui, w: &What, top: f32, bottom: f32) {
-    if let What::Settings(page) = w {
-        settings::body_in_view(ui, *page, Some((top, bottom)));
-    } else {
-        body(ui, w);
-    }
-}
-
 pub fn body(ui: &mut Ui, w: &What) {
     match w {
         What::Home => home::body(ui),

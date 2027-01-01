@@ -599,6 +599,7 @@ Downloads = Téléchargements
 Documents = Documents
 Videos = Vidéos
 Find a setting = Chercher un réglage
+Clear the search = Effacer la recherche
 Maximised windows end beside it = Les fenêtres agrandies s'arrêtent juste à côté
 New folder = Nouveau dossier
 Folder name = Nom du dossier

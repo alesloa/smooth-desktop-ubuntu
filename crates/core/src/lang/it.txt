@@ -598,6 +598,7 @@ Downloads = Download
 Documents = Documenti
 Videos = Video
 Find a setting = Cerca un’impostazione
+Clear the search = Cancella la ricerca
 Maximised windows end beside it = Le finestre massimizzate si fermano accanto
 New folder = Nuova cartella
 Folder name = Nome cartella

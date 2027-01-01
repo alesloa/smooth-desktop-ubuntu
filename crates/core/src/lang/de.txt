@@ -599,6 +599,7 @@ Downloads = Downloads
 Documents = Dokumente
 Videos = Videos
 Find a setting = Einstellung suchen
+Clear the search = Suche leeren
 Maximised windows end beside it = Maximierte Fenster enden daneben
 New folder = Neuer Ordner
 Folder name = Ordnername

@@ -2,7 +2,7 @@
 //! anything that has to move is declared here and carried out by the compositor.
 use crate::state::*;
 use smooth_compose::{Align, Bitmap, Painter, TextStyle};
-use smooth_core::color::{Color, Palette};
+use smooth_core::color::{Color, Pal, Palette};
 use smooth_core::{rect, Rect};
 use std::rc::Rc;
 
@@ -119,6 +119,10 @@ pub struct Spot {
     pub glow: Option<f32>,
     /// Its shape is painted too, and does not move: then the highlight lies exactly on that.
     pub solid: bool,
+    /// Where the frame of the keyboard goes, if not around all of it.
+    pub ring: Option<Rect>,
+    /// The close button of a window: it gets red under the pointer.
+    pub hot: bool,
     /// A slider's value.
     pub value: f32,
     /// Shown in a bubble while hovering.
@@ -132,6 +136,10 @@ pub struct Spot {
 }
 
 impl Spot {
+    /// Whether Tab and the arrows come here. Not to what the keyboard does with Esc, like in the explorer and the task manager.
+    pub fn stop(&self) -> bool {
+        !self.hot && !matches!(self.act, Act::Clear(_))
+    }
     /// Where its highlight goes, in pixels: on whole ones, unless what it lies on is not.
     pub fn frame(&self, k: f32) -> Rect {
         if self.solid {
@@ -214,6 +222,8 @@ pub struct Ui<'a, 'p> {
     pub ctx: Ctx,
     /// On the bar every highlight has the corners of the islands, even one that is as wide as it is high.
     pub bar: bool,
+    /// Set where this is a window like those of the explorer and the task manager, and no glass.
+    pub app: Option<Pal>,
 }
 
 /// What depends on the screen the view is on.
@@ -235,7 +245,11 @@ pub enum Kind {
 
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
-        Ui { p, st, c: st.pal, out: Out::default(), ctx, bar: false }
+        Ui { p, st, c: st.pal, out: Out::default(), ctx, bar: false, app: None }
+    }
+    /// With the colours and the controls that belong to `w`.
+    pub fn of(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx, w: &What) -> Self {
+        Ui { c: crate::views::palette(st, w), app: crate::views::app(st, w), ..Ui::new(p, st, ctx) }
     }
     pub fn style(size: f32, weight: u16, color: Color, align: Align) -> TextStyle {
         TextStyle { size, weight, align, color, wrap: false }
@@ -271,6 +285,8 @@ impl<'a, 'p> Ui<'a, 'p> {
             role: Role::Button,
             glow: Some(glow),
             solid,
+            ring: None,
+            hot: false,
             value: 0.0,
             tip: None,
             drag: None,
@@ -300,39 +316,56 @@ impl<'a, 'p> Ui<'a, 'p> {
             Kind::Normal => (self.c.track, self.c.text),
             Kind::Quiet => (Color::BLACK.alpha(0.0), self.c.dim),
         };
-        let q = (r.h / 2.0).min(14.0);
+        let (q, bold) = if self.app.is_some() { (8.0, 400) } else { ((r.h / 2.0).min(14.0), 600) };
         self.p.fill(r, q, bg);
         match glyph {
             Some(gl) if label.is_empty() => self.p.icon(gl, r, 14.0, fg),
             Some(gl) => {
-                let w = self.p.measure(label, 13.0, 600) + 22.0;
+                let w = self.p.measure(label, 13.0, bold) + 22.0;
                 let mut row = r.center(w.min(r.w - 12.0), r.h);
                 self.p.icon(gl, row.cut_left(16.0), 14.0, fg);
                 row.cut_left(6.0);
-                self.text(label, row, 13.0, 600, fg);
+                self.text(label, row, 13.0, bold, fg);
             }
-            None => self.center(label, r.inset(8.0, 0.0), 13.0, 600, fg),
+            None => self.center(label, r.inset(8.0, 0.0), 13.0, bold, fg),
         }
         self.spot(r, label, q, act)
     }
     /// The whole row is interactive. Padding positions only the switch itself.
     pub fn toggle(&mut self, r: Rect, pad: f32, radius: f32, on: bool, label: &str, act: Act) {
-        self.draw_toggle(r, pad, on);
-        self.spot(r, label, radius, act).role = Role::Toggle(on);
+        let t = self.draw_toggle(r, pad, on);
+        let app = self.app.is_some();
+        let s = self.spot(r, label, radius, act);
+        s.role = Role::Toggle(on);
+        if app {
+            (s.glow, s.ring) = (None, Some(t.inset(-3.0, -3.0)));
+        }
     }
-    fn draw_toggle(&self, r: Rect, pad: f32, on: bool) {
-        let t = rect(r.right() - pad - 42.0, r.cy() - 12.0, 42.0, 24.0);
-        self.p.fill(t, 12.0, if on { self.c.accent } else { self.c.track });
-        let x = if on { t.right() - 12.0 } else { t.x + 12.0 };
-        self.p.circle(x, t.cy(), 8.5, if on { self.c.on_accent } else { self.c.dim });
+    /// Returns where the switch itself is.
+    fn draw_toggle(&self, r: Rect, pad: f32, on: bool) -> Rect {
+        let (w, h, dot) = if self.app.is_some() { (40.0, 20.0, 7.0) } else { (42.0, 24.0, 8.5) };
+        let t = rect(r.right() - pad - w, r.cy() - h / 2.0, w, h);
+        self.p.fill(t, h / 2.0, if on { self.c.accent } else { self.c.track });
+        let x = if on { t.right() - h / 2.0 } else { t.x + h / 2.0 };
+        self.p.circle(x, t.cy(), dot, if on { self.c.on_accent } else { self.c.dim });
+        t
     }
     /// A thick slider with an icon inside.
     pub fn slider(&mut self, r: Rect, value: f32, glyph: Option<char>, label: &str, slide: Slide) {
         let v = value.clamp(0.0, 1.0);
         let q = r.h / 2.0;
-        self.p.fill(r, q, self.c.track);
-        let fill = rect(r.x, r.y, (r.h + (r.w - r.h) * v).max(r.h), r.h);
-        self.p.fill_part(fill, r, q, self.c.accent);
+        if self.app.is_some() {
+            // A thin line with a knob, whose middle is where the thick one would end its round head.
+            let (line, x) = (rect(r.x, r.cy() - 2.0, r.w, 4.0), r.x + q + (r.w - r.h) * v);
+            self.p.fill(line, 2.0, self.c.track);
+            self.p.fill(rect(line.x, line.y, x - line.x, 4.0), 2.0, self.c.accent);
+            self.p.circle(x, r.cy(), 9.0, self.c.raised);
+            self.p.circle(x, r.cy(), 5.0, self.c.accent);
+        } else {
+            self.p.fill(r, q, self.c.track);
+            let fill = rect(r.x, r.y, (r.h + (r.w - r.h) * v).max(r.h), r.h);
+            self.p.fill_part(fill, r, q, self.c.accent);
+        }
         if let Some(gl) = glyph {
             self.p.icon(gl, rect(r.x, r.y, r.h, r.h), (r.h * 0.44).min(17.0), self.c.on_accent);
         }
@@ -341,12 +374,21 @@ impl<'a, 'p> Ui<'a, 'p> {
         s.glow = None;
         s.value = v;
     }
+    /// The size of the words in a choice, and how bold the chosen one is.
+    pub fn segment_text(&self) -> (f32, u16) {
+        if self.app.is_some() {
+            (12.0, 400)
+        } else {
+            (12.5, 600)
+        }
+    }
     pub fn segments(&mut self, r: Rect, items: &[(String, bool, Act)]) {
+        let (size, bold) = self.segment_text();
         self.p.fill(r, 12.0, self.c.well);
         let mut a = r.inset(3.0, 3.0);
         let mut cells = a.columns(items.len(), 3.0);
         // All are equally wide. When a word is too long for that, each has what it needs and an equal share of the rest.
-        let needs: Vec<f32> = items.iter().map(|i| self.p.measure(&i.0, 12.5, 600) + 8.0).collect();
+        let needs: Vec<f32> = items.iter().map(|i| self.p.measure(&i.0, size, bold) + 8.0).collect();
         let more = (cells.iter().map(|c| c.w).sum::<f32>() - needs.iter().sum::<f32>()) / items.len() as f32;
         if more >= 0.0 && needs.iter().zip(&cells).any(|(w, c)| *w > c.w) {
             for (cell, w) in cells.iter_mut().zip(needs) {
@@ -358,15 +400,25 @@ impl<'a, 'p> Ui<'a, 'p> {
             if *on {
                 self.p.fill(cell, 9.5, self.c.raised);
             }
-            self.center(label, cell.inset(4.0, 0.0), 12.5, if *on { 600 } else { 400 }, if *on { self.c.text } else { self.c.dim });
+            self.center(label, cell.inset(4.0, 0.0), size, if *on { bold } else { 400 }, if *on { self.c.text } else { self.c.dim });
             let s = self.spot(cell, label, 9.5, act.clone());
             s.role = Role::Radio(*on);
         }
     }
     pub fn field(&mut self, r: Rect, f: Field, placeholder: &str, glyph: Option<char>, size: f32) {
         let on = self.st.field == Some(f);
-        self.p.fill(r, (r.h / 2.0).min(if f == Field::Search { 19.0 } else { 14.0 }), if on { self.c.raised } else { self.c.well });
-        let mut a = r.inset(14.0, 0.0);
+        if let Some(p) = self.app {
+            self.p.fill(r, 8.0, p.trough());
+            if on {
+                // Where it is typed has a line below it.
+                self.p.clip(rect(r.x, r.bottom() - 2.0, r.w, 2.0));
+                self.p.fill(r, 8.0, self.c.accent);
+                self.p.unclip();
+            }
+        } else {
+            self.p.fill(r, (r.h / 2.0).min(if f == Field::Search { 19.0 } else { 14.0 }), if on { self.c.raised } else { self.c.well });
+        }
+        let mut a = r.inset(if self.app.is_some() { 10.0 } else { 14.0 }, 0.0);
         if let Some(gl) = glyph {
             self.p.icon(gl, a.cut_left(18.0), 15.0, self.c.dim);
             a.cut_left(8.0);

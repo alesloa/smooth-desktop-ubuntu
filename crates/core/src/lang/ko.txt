@@ -600,6 +600,7 @@ Downloads = 다운로드
 Documents = 문서
 Videos = 동영상
 Find a setting = 설정 찾기
+Clear the search = 검색 지우기
 Maximised windows end beside it = 최대화한 창이 바를 가리지 않습니다.
 New folder = 새 폴더
 Folder name = 폴더 이름

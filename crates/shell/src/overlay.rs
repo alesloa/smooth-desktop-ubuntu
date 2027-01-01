@@ -480,7 +480,7 @@ impl Overlay {
                         _ if closes || grown.is_none() && r.w <= s.rect.w && r.h <= s.rect.h => motion.retreat(),
                         _ => motion.panel(),
                     };
-                    s.update(&cx, &what, *r, dirty, spring)?;
+                    s.update(&cx, &self.style, &what, *r, dirty, spring)?;
                     s.glass.panel_shadow(self.shaded && matches!(what, What::Island(_)));
                     if opens || held {
                         s.glass.lift(0.0, motion.feedback())?;
@@ -570,7 +570,7 @@ impl Overlay {
                     } else {
                         motion.follow().filter(|_| quick).or(motion.panel())
                     };
-                    s.update(&cx, &p.what, r, dirty, spring)?;
+                    s.update(&cx, &self.style, &p.what, r, dirty, spring)?;
                 }
                 (None, Some(p)) => {
                     // A menu blurs what is under it, and that must not be the menu before it.
@@ -666,7 +666,7 @@ impl Overlay {
         let size = (self.m.w as f32, self.m.h as f32);
         let card = cargo.and_then(|c| Some((What::Carried(c.win), self.card(c)?)));
         match (self.cargo.as_mut(), &card) {
-            (Some(s), Some((what, r))) => s.update(&cx, what, *r, dirty, None)?,
+            (Some(s), Some((what, r))) => s.update(&cx, &self.style, what, *r, dirty, None)?,
             (None, Some((what, r))) => {
                 // At once: it takes the place of what the pointer was on.
                 let s = Surface::new(&cx, &self.style, size, what, *r, (0.0, 0.0), false)?;

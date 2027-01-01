@@ -249,6 +249,8 @@ pub enum Act {
     EventDelete(usize),
     Field(Field),
     Submit(Field),
+    /// Nothing is typed in it any more, and it has the caret.
+    Clear(Field),
     Slide(Slide),
     Result(usize),
     Session(Session),
@@ -534,6 +536,11 @@ pub struct State {
 }
 
 impl State {
+    /// The colours the explorer and the task manager have now.
+    pub fn app_colours(&self) -> smooth_core::color::Pal {
+        use smooth_core::color::{app_accent, Pal};
+        Pal::new(self.pal.dark, app_accent(&self.cfg.look.accent, self.look.accent))
+    }
     pub fn general(&self) -> smooth_core::config::General {
         self.cfg.general.clone()
     }

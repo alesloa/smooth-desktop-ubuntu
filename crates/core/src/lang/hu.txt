@@ -599,6 +599,7 @@ Downloads = Letöltések
 Documents = Dokumentumok
 Videos = Videók
 Find a setting = Beállítás keresése
+Clear the search = Keresés törlése
 Maximised windows end beside it = A maximalizált ablakok mellette érnek véget
 New folder = Új mappa
 Folder name = Mappa neve

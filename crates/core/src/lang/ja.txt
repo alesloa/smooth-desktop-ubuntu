@@ -601,6 +601,7 @@ Downloads = ダウンロード
 Documents = ドキュメント
 Videos = ビデオ
 Find a setting = 設定を検索
+Clear the search = 検索をクリア
 Maximised windows end beside it = 最大化したウィンドウがバーに重ならなくなります
 New folder = 新しいフォルダー
 Folder name = フォルダー名

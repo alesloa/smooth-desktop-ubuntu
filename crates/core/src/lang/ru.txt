@@ -598,6 +598,7 @@ Downloads = Загрузки
 Documents = Документы
 Videos = Видео
 Find a setting = Найти параметр
+Clear the search = Очистить поиск
 Maximised windows end beside it = Развёрнутые окна не перекрывают панель
 New folder = Новая папка
 Folder name = Имя папки

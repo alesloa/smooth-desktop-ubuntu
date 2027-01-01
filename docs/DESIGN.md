@@ -98,6 +98,10 @@ A view is a function `fn(&mut Ui)`. It draws itself and, in the same pass, recor
 accessible name, and things that must move (progress, wave, caret, running text). The record is then used for hit
 testing, keyboard focus, hover frames and screen readers. There is no tree of widgets that could disagree with the picture.
 
+The settings are a panel of the bar like the others, because they show what the bar knows at that moment. They look like the explorer and the task manager,
+which are windows of GTK: title bar, side pane, cards, switches, menus. So that the two cannot drift apart, both take their colours from one place, `Pal` in
+`shapes/color.rs`. `Ui::of` gives a view those colours when it belongs to the settings, and glass whose tint lets nothing through does without a blur.
+
 Everything that changes has a topic (a bit). A message sets bits, and a surface repaints if it cares about one of them. Long lists are
 painted in strips, only near what is visible.
 

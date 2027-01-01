@@ -601,6 +601,7 @@ Downloads = 下载
 Documents = 文档
 Videos = 视频
 Find a setting = 查找设置
+Clear the search = 清除搜索
 Maximised windows end beside it = 最大化窗口时避开任务栏
 New folder = 新建文件夹
 Folder name = 文件夹名称

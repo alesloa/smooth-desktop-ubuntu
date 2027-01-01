@@ -4,6 +4,7 @@ use crate::search;
 use crate::state::*;
 use crate::ui::*;
 use smooth_compose::painter::{Bitmap, Shared};
+use smooth_core::color::Pal;
 use smooth_core::i18n::tr;
 use smooth_core::removal::{self, Remove};
 use smooth_core::start::{Pin, Tile};
@@ -23,7 +24,10 @@ struct Item {
     /// Instead of the glyph.
     picture: Option<Arc<Pixels>>,
 }
-const ROW: f32 = 34.0;
+/// The height of a row, how far the rows are from the edge, and how round the light on one is.
+const GLASS: (f32, f32, f32) = (34.0, 7.0, 11.0);
+/// The same in the menus of the apps.
+const APP: (f32, f32, f32) = (30.0, 5.0, 7.0);
 const GAP: f32 = 9.0;
 /// Marks a line that only says something.
 const QUESTION: char = ' ';
@@ -55,6 +59,20 @@ pub fn part_name(st: &State, part: usize) -> String {
         None => tr("As in Ubuntu").into(),
         Some("") => crate::parts::name(part),
         Some(id) => st.app_name(id),
+    }
+}
+/// Those that open in the settings look like the menus of the explorer and the task manager.
+pub fn app(st: &State, w: &What) -> Option<Pal> {
+    matches!(w, What::Menu(m) if in_settings(m)).then(|| st.app_colours())
+}
+pub fn in_settings(m: &Menu) -> bool {
+    matches!(m, Menu::Language | Menu::Part(_))
+}
+fn form(m: &Menu) -> (f32, f32, f32) {
+    if in_settings(m) {
+        APP
+    } else {
+        GLASS
     }
 }
 fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
@@ -240,28 +258,30 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> (f32, f32) {
     // Next to the bar there is this much room, and nowhere more.
     let bar = if st.cfg.bar.edge.upright() { layout::MARGIN } else { layout::reserved_depth(st) + 4.0 };
     let room = ctx.h - bar - layout::MARGIN;
-    (w.ceil() + 68.0, (height(&v) + 14.0).min(room))
+    let (row, edge, _) = form(m);
+    (w.ceil() + 54.0 + 2.0 * edge, (height(&v, row) + 2.0 * edge).min(room))
 }
-fn height(v: &[Option<Item>]) -> f32 {
-    v.iter().map(|i| if i.is_some() { ROW } else { GAP }).sum()
+fn height(v: &[Option<Item>], row: f32) -> f32 {
+    v.iter().map(|i| if i.is_some() { row } else { GAP }).sum()
 }
 
 pub fn draw(ui: &mut Ui, m: &Menu) {
     let v = items(ui.st, ui.ctx.monitor, m);
-    let (a, all) = (ui.p.area().inset(7.0, 7.0), height(&v));
+    let (row, edge, _) = form(m);
+    let (a, all) = (ui.p.area().inset(edge, edge), height(&v, row));
     if all > a.h + 0.5 {
         // What a program puts into the menu of its icon may be longer than the screen is tall.
         ui.out.body = Some((a, all));
     } else {
-        rows(ui, v, a);
+        rows(ui, v, a, form(m));
     }
 }
 pub fn body(ui: &mut Ui, m: &Menu) {
     let v = items(ui.st, ui.ctx.monitor, m);
-    let a = rect(0.0, 0.0, ui.p.area().w, height(&v));
-    rows(ui, v, a);
+    let a = rect(0.0, 0.0, ui.p.area().w, height(&v, form(m).0));
+    rows(ui, v, a, form(m));
 }
-fn rows(ui: &mut Ui, v: Vec<Option<Item>>, mut a: Rect) {
+fn rows(ui: &mut Ui, v: Vec<Option<Item>>, mut a: Rect, (row, _, round): (f32, f32, f32)) {
     let c = ui.c;
     for i in v {
         let Some(i) = i else {
@@ -269,13 +289,13 @@ fn rows(ui: &mut Ui, v: Vec<Option<Item>>, mut a: Rect) {
             ui.p.fill(rect(r.x + 8.0, r.cy() - 0.5, r.w - 16.0, 1.0), 0.0, c.line);
             continue;
         };
-        let r = a.cut_top(ROW);
+        let r = a.cut_top(row);
         if i.glyph == QUESTION {
             ui.text(&i.label, r.inset(11.0, 0.0), 13.0, 600, c.text);
             continue;
         }
         if !i.off {
-            ui.spot(r, &i.label, 11.0, i.act);
+            ui.spot(r, &i.label, round, i.act);
         }
         let mut q = r.inset(11.0, 0.0);
         let col = if i.bad {

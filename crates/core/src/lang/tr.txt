@@ -601,6 +601,7 @@ Downloads = İndirilenler
 Documents = Belgeler
 Videos = Videolar
 Find a setting = Ayar bul
+Clear the search = Aramayı temizle
 Maximised windows end beside it = Büyütülen pencereler çubuğu örtmez
 New folder = Yeni klasör
 Folder name = Klasör adı

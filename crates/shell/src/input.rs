@@ -470,8 +470,12 @@ impl App {
             self.set_field(None);
         }
         if slot == Slot::Sheet && place.is_none() && button == Button::Left && matches!(self.panel(), Some(What::Settings(_))) {
-            if let Some(s) = self.screens[n].surface(slot).filter(|s| y - s.rect.y < 60.0) {
+            if let Some(s) = self.screens[n].surface(slot).filter(|s| crate::views::settings::holds(y - s.rect.y)) {
                 self.grab = Grab::Settings(x - s.rect.x, y - s.rect.y);
+                // Like any window, it has the keyboard from then on.
+                if wins::foreground() != h {
+                    self.keep_open(h);
+                }
                 win::capture(Some(h));
                 return;
             }
@@ -1230,6 +1234,11 @@ impl App {
         self.dirty |= topic::EDIT;
         self.edited(f);
     }
+    pub fn clear_field(&mut self, f: Field) {
+        self.st.drafts.insert(f, TextBox::default());
+        self.dirty |= topic::EDIT;
+        self.edited(f);
+    }
     /// The text of a field is different now.
     pub fn edited(&mut self, f: Field) {
         match f {
@@ -1294,9 +1303,7 @@ impl App {
             VK_ESCAPE => {
                 match self.st.field {
                     Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips | Field::Find) => {
-                        self.st.drafts.insert(f, TextBox::default());
-                        self.dirty |= topic::EDIT;
-                        self.edited(f);
+                        self.clear_field(f);
                     }
                     Some(Field::WifiPassword) => {
                         self.set_field(None);
@@ -1385,7 +1392,7 @@ impl App {
     fn step(&mut self, by: isize) {
         let Some((n, slot)) = self.front() else { return };
         let Some(s) = self.screens[n].surface(slot) else { return };
-        let all = s.page.order();
+        let all = s.page.stops();
         if all.is_empty() {
             return;
         }
@@ -1405,7 +1412,7 @@ impl App {
     fn go(&mut self, dx: f32, dy: f32) {
         let Some((n, slot)) = self.front() else { return };
         let Some(s) = self.screens[n].surface(slot) else { return };
-        let all: Vec<(Place, Rect)> = s.page.order().into_iter().filter_map(|p| Some((p, s.page.place(p)?))).collect();
+        let all: Vec<(Place, Rect)> = s.page.stops().into_iter().filter_map(|p| Some((p, s.page.place(p)?))).collect();
         let here = match self.focus.filter(|f| f.1 == slot).and_then(|f| s.page.place(f.2)) {
             Some(r) => r,
             None => match self.st.field.and_then(|f| s.page.edit(f)) {

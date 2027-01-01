@@ -441,13 +441,13 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
                 let (w, h) = ((r.w * scale).ceil() as u32, (r.h * scale).ceil() as u32);
                 let bgra = gfx.offscreen(w, h, scale, |p| {
                     p.inner(rect(0.0, 0.0, r.w, r.h), |p| {
-                        let mut ui = Ui::new(p, &st, ctx);
+                        let mut ui = Ui::of(p, &st, ctx, &what);
                         views::draw(&mut ui, &what);
                         out = ui.out;
                     });
                     if let Some((a, h)) = out.body {
                         p.clip(a);
-                        p.inner(rect(a.x, a.y, a.w, h), |p| views::body(&mut Ui::new(p, &st, ctx), &what));
+                        p.inner(rect(a.x, a.y, a.w, h), |p| views::body(&mut Ui::of(p, &st, ctx, &what), &what));
                         p.unclip();
                     }
                 })?;
@@ -501,29 +501,32 @@ fn agent(title: &str, phase: Phase) -> Agent {
     Agent { id: title.into(), title: title.into(), project: "Notes".into(), run: String::new(), phase }
 }
 
-fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32) {
+fn glass(p: &mut Painter, c: &Palette, r: Rect, radius: f32) {
     // The painter makes corners less round by itself.
     let radius = radius / smooth_compose::painter::corners().max(0.01);
     for i in (1..=14).rev() {
         let g = i as f32 * 1.6;
-        p.fill(rect(r.x - g, r.y - g + 2.0, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, Color::BLACK.alpha(if st.pal.dark { 0.011 } else { 0.005 }));
+        p.fill(rect(r.x - g, r.y - g + 2.0, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, Color::BLACK.alpha(if c.dark { 0.011 } else { 0.005 }));
     }
-    p.fill_gradient(r, radius, &[(0.0, st.pal.tint.0), (1.0, st.pal.tint.1)], false);
-    p.stroke(r, radius, 1.0, st.pal.rim);
+    p.fill_gradient(r, radius, &[(0.0, c.tint.0), (1.0, c.tint.1)], false);
+    p.stroke(r, radius, 1.0, c.rim);
 }
 
 /// One view the way the compositor would show it.
 pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
-    let mut out = Out::default();
+    let (mut out, app) = (Out::default(), views::app(st, w).is_some());
+    let c = views::palette(st, w);
+    let ring = |p: &mut Painter, (r, q): (Rect, f32)| if app { p.fill(r, q, c.chosen()) } else { p.stroke(r, q, 2.0, c.accent) };
+    let caret = if app { c.text } else { c.accent };
     p.inner(r, |p| {
-        let mut ui = Ui::new(p, st, ctx);
+        let mut ui = Ui::of(p, st, ctx, w);
         views::draw(&mut ui, w);
         out = ui.out;
-        if let Some((r, q)) = out.ring {
-            p.stroke(r, q, 2.0, st.pal.accent);
+        if let Some(r) = out.ring {
+            ring(p, r);
         }
         for s in &out.sprites {
-            draw_sprite(p, &st.pal, &s.draw, s.r);
+            draw_sprite(p, &c, &s.draw, s.r);
         }
         if let Some((r, c)) = out.wave {
             for i in 0..5 {
@@ -535,7 +538,7 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
             p.text(t, *r, *s);
         }
         if let Some(r) = out.caret {
-            p.fill(r, 0.8, st.pal.accent);
+            p.fill(r, 0.8, caret);
         }
         for (_, r) in &out.thumbs {
             p.fill_gradient(*r, 9.0, &[(0.0, rgb(0x2b3350)), (1.0, rgb(0x10131f))], false);
@@ -543,14 +546,14 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
         if let Some((r, h)) = out.body {
             p.clip(r);
             p.inner(rect(r.x, r.y, r.w, h), |p| {
-                let mut ui = Ui::new(p, st, ctx);
+                let mut ui = Ui::of(p, st, ctx, w);
                 views::body(&mut ui, w);
                 let o = ui.out;
-                if let Some((r, q)) = o.ring {
-                    p.stroke(r, q, 2.0, st.pal.accent);
+                if let Some(r) = o.ring {
+                    ring(p, r);
                 }
                 if let Some(c) = o.caret {
-                    p.fill(c, 0.8, st.pal.accent);
+                    p.fill(c, 0.8, caret);
                 }
                 if let Some(d) = &st.pin_drag {
                     for (i, t) in d.tiles.iter().enumerate().filter(|(i, _)| *i != d.from) {
@@ -592,13 +595,13 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, more: f32) -> Res
                 for (i, r) in all {
                     let r = r.offset(if st.cfg.bar.edge == Edge::Right { w - ctx.w } else { 0.0 }, if st.cfg.bar.edge == Edge::Bottom { h - ctx.h } else { 0.0 });
                     let what = What::Island(i);
-                    glass(p, st, r, views::radius(&what, r));
+                    glass(p, &st.pal, r, views::radius(&what, r));
                     view(p, st, ctx, &what, r);
                 }
             }
             Some(x) => {
                 let r = rect(40.0, 40.0, w - 80.0, h - 80.0);
-                glass(p, st, r, views::radius(x, r));
+                glass(p, &views::palette(st, x), r, views::radius(x, r));
                 hidden = view(p, st, ctx, x, r).body.map_or(0.0, |(r, h)| (h - r.h).max(0.0));
             }
         }
@@ -839,14 +842,14 @@ mod tests {
             let (w, h) = views::size(&st, sh, ctx, what);
             let mut all = vec![];
             gfx.offscreen(w as u32, h as u32, 1.0, |p| {
-                let mut ui = Ui::new(p, &st, ctx);
+                let mut ui = Ui::of(p, &st, ctx, what);
                 views::draw(&mut ui, what);
                 let out = ui.out;
                 let body = out.body;
                 all.push(out.spots);
                 if let Some((a, h)) = body {
                     p.inner(rect(0.0, 0.0, a.w, h), |p| {
-                        let mut ui = Ui::new(p, &st, ctx);
+                        let mut ui = Ui::of(p, &st, ctx, what);
                         views::body(&mut ui, what);
                         all.push(ui.out.spots);
                     });
