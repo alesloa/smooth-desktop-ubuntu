@@ -11,7 +11,7 @@ in [the original](https://github.com/laroping/smooth-desktop), where everybody g
 You need Ubuntu with GNOME 50, [Rust](https://rustup.rs) 1.92 or newer, and what the libraries of the desktop need for building:
 
 ```sh
-sudo apt install build-essential
+sudo apt install git build-essential
 xargs -a dev/packages sudo apt install
 cargo build --profile fast     # builds in seconds, runs like the release
 ```
@@ -54,8 +54,9 @@ cargo test --workspace
 - Whatever the extension changes in GNOME, it undoes in `gone()` and `destroy()`. It never waits and never reads a file while others wait: the whole
   desktop would stand still. It decides nothing; that is what the program is for.
 - Whatever the two halves say to each other is in `docs/PROTOCOL.md`.
-- `unsafe` stays in `platform`, `compose` and the few window files of `shell`, close to the call that needs it.
-- Texts of the interface go through `tr("…")`. English is the key; the other languages are files in `crates/core/src/lang/`, one line each.
+- `unsafe` stays close to the call that needs it, and out of `core`, `kit`, `motion`, `shapes` and `bridge`.
+- Texts of the bar go through `tr("…")`. English is the key; the other languages are files in `crates/core/src/lang/`, one line each. In `files`, `fs`,
+  `tasks` and `kit` all languages of a text stand in one place: `t!("Russian", "English", de: "German", …)`, and `tf!` with values in it.
   A sentence with a value in it is one text with `{}`, never pieces put together, because the order of words differs.
 - New dependencies need a reason. There are few on purpose.
 
@@ -82,7 +83,7 @@ The command names the texts that were cut.
 2. Set the same version in `Cargo.toml`, and run `cargo check` so that `Cargo.lock` follows.
 3. Commit, then `git tag vx.y.z` and `git push origin main vx.y.z`.
 
-[The workflow](.github/workflows/release.yml) builds it, runs the tests and publishes it. Nothing has been released for Ubuntu so far.
+[The workflow](.github/workflows/release.yml) builds it, runs the tests and publishes it.
 Smooth looks for the files `smooth-x86_64-linux`, `smooth-files-x86_64-linux` and `smooth-tasks-x86_64-linux` in the repository named in `core/release.rs`. Every copy offers the new version within six hours,
 so try the build before the tag. To take a release back, delete it on GitHub and publish a higher number: nobody goes back to a lower one.
 
