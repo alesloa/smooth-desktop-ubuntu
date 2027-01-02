@@ -1,8 +1,8 @@
 //! Everything written outside the data folder: starting with the desktop, the installed programs, the extension of
 //! GNOME Shell, and the connection to Claude Code. All of it belongs to the current user and can be undone. What
-//! Ubuntu is told about folders is in `instead.rs`.
+//! Ubuntu is told about folders is in `instead.rs`, and the look of its settings in `dress.rs`.
 use crate::win::{call, Call};
-use crate::{guard, instead, parts, update};
+use crate::{dress, guard, instead, parts, update};
 use gio::prelude::*;
 use serde_json::{Map, Value};
 use smooth_core::i18n::tr;
@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 type Done = smooth_platform::Result<()>;
 
 /// What `build.rs` has put into the program: the files of the extension and the sizes of the icon.
-mod files {
+pub mod files {
     include!(concat!(env!("OUT_DIR"), "/files.rs"));
 }
 
@@ -126,14 +126,14 @@ pub fn set_autostart(on: bool) -> Done {
 }
 
 /// Write a file, unless it is there already.
-fn write(to: &Path, bytes: &[u8]) -> Done {
+pub fn write(to: &Path, bytes: &[u8]) -> Done {
     if std::fs::read(to).is_ok_and(|b| b == bytes) {
         return Ok(());
     }
     write_atomic(to, bytes).map_err(|e| wrong(format!("{}: {e}", to.display())))
 }
 /// Delete a file, and the folders above it if nothing else is in them. Those that every user has stay.
-fn erase(f: &Path) {
+pub fn erase(f: &Path) {
     let _ = std::fs::remove_file(f);
     erase_above(f);
 }
@@ -282,7 +282,7 @@ fn write_beside() -> Done {
 }
 /// Whoever shows icons looks at the time of this folder to see whether there are new ones. And "Open with" knows an app
 /// only from a list that somebody has to write anew.
-fn look_again() {
+pub fn look_again() {
     let _ = std::fs::File::open(icons()).and_then(|d| d.set_modified(SystemTime::now()));
     let _ = Command::new("update-desktop-database").arg("-q").arg(entries()).stderr(Stdio::null()).status();
     let list = entries().join("mimeinfo.cache");
@@ -407,6 +407,7 @@ pub fn uninstall() -> Done {
     stop()?;
     // While the programs are still there, should anything go wrong.
     instead::give_back();
+    dress::off();
     undo_profile(&to).iter().for_each(|t| say(t));
     // The file there may be somebody else's.
     erase_above(&instead::service_file());
@@ -556,7 +557,7 @@ pub fn word(path: &Path) -> String {
     }
 }
 /// Whether nothing in a path means something else to whoever reads it.
-fn plain(path: &Path) -> bool {
+pub fn plain(path: &Path) -> bool {
     path.to_string_lossy().chars().all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c))
 }
 /// Called only when the user asks for it.

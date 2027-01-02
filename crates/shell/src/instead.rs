@@ -278,7 +278,7 @@ pub fn lock_file() -> PathBuf {
     guard::latch().with_file_name("before.lock")
 }
 /// The bus looks for services only when it is told to.
-fn look_again() {
+pub fn look_again() {
     const BUS: &str = "org.freedesktop.DBus";
     let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else { return };
     let _ = bus.call_sync(Some(BUS), "/org/freedesktop/DBus", BUS, "ReloadConfig", None, None, gio::DBusCallFlags::NONE, 1000, gio::Cancellable::NONE);

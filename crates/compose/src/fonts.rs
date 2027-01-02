@@ -22,6 +22,11 @@ const FILES: [&[u8]; 9] = [
     include_bytes!("../fonts/weather.ttf"),
 ];
 
+/// The typeface for text as files, for a program that is not ours and is to look like it.
+pub fn selawik() -> [(&'static str, &'static [u8]); 3] {
+    [("selawk.ttf", FILES[0]), ("selawksb.ttf", FILES[1]), ("selawkb.ttf", FILES[2])]
+}
+
 /// Selawik knows Latin letters only. Noto, which steps in for the others, is drawn larger than Segoe UI: 0.94
 /// makes the letters that both have equally wide on average. Japanese syllables are set close, as in Yu Gothic UI. The
 /// eight signs of the weather look as they do on Windows, and the 1 has a foot, as the one of Segoe UI Variable.

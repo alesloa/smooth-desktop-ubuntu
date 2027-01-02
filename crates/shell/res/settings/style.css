@@ -1,0 +1,102 @@
+/* The settings of Ubuntu, dressed like the explorer and the task manager. Only looks: every page is the one of Ubuntu.
+   What the program had in this file itself is also here: */
+@import url("resource:///org/gnome/Settings/gtk/style.css");
+
+/* A theme of the user may set these for the whole window. Below it they are ours. */
+window > *, window.dialog > * {
+  --sm-accent: oklch(from var(--accent-bg-color) calc(l + 0.055) calc(c + 0.005) h);
+  --sm-bg: #f3f3f3; --sm-pane: #eaeaea; --sm-card: #ffffff; --sm-line: #e0e0e0; --sm-active: #dcdcdc; --sm-press: #d0d0d0;
+  --sm-hover: #e4e4e4; --sm-field: #e6e6e6; --sm-text: #1a1a1a; --sm-dim: #616161; --sm-edge: rgb(0 0 0 / 12%);
+}
+@media (prefers-color-scheme: dark) {
+  window > *, window.dialog > * {
+    --sm-bg: #161618; --sm-pane: #1d1d20; --sm-card: #232325; --sm-line: #2e2e32; --sm-active: #2c2c31; --sm-press: #38383d;
+    --sm-hover: #242428; --sm-field: #0e0e10; --sm-text: #f5f5f7; --sm-dim: #8e8e93; --sm-edge: rgb(255 255 255 / 12%);
+  }
+}
+window > *, window.dialog > * {
+  --window-bg-color: var(--sm-bg); --window-fg-color: var(--sm-text);
+  --view-bg-color: var(--sm-bg); --view-fg-color: var(--sm-text);
+  --headerbar-bg-color: var(--sm-bg); --headerbar-backdrop-color: var(--sm-bg); --headerbar-fg-color: var(--sm-text);
+  --headerbar-shade-color: var(--sm-line); --headerbar-darker-shade-color: var(--sm-line);
+  --sidebar-bg-color: var(--sm-pane); --sidebar-backdrop-color: var(--sm-pane); --sidebar-fg-color: var(--sm-text);
+  --sidebar-border-color: transparent; --sidebar-shade-color: var(--sm-line);
+  --card-bg-color: var(--sm-card); --card-fg-color: var(--sm-text); --card-shade-color: var(--sm-line);
+  --dialog-bg-color: var(--sm-bg); --dialog-fg-color: var(--sm-text);
+  --popover-bg-color: var(--sm-card); --popover-fg-color: var(--sm-text); --popover-shade-color: var(--sm-line);
+  --dim-opacity: 100%;
+  color: var(--sm-text); font-family: Selawik, sans-serif; font-size: 13px;
+}
+window.csd { border-radius: 12px; background-color: #f3f3f3; }
+@media (prefers-color-scheme: dark) { window.csd { background-color: #161618; } }
+window.maximized, window.fullscreen, window.tiled { border-radius: 0; }
+
+/* The top: the name of the page is large. */
+headerbar { min-height: 50px; padding: 0 0 0 14px; background: none; box-shadow: none; }
+headerbar > windowhandle > box, headerbar > windowhandle > centerbox { padding: 0; border-spacing: 4px; }
+.top-bar { box-shadow: none; }
+.content-pane toolbarview > .top-bar, dialog toolbarview > .top-bar { border-bottom: 1px solid var(--sm-line); }
+.content-pane headerbar .title { font-size: 21px; font-weight: normal; }
+.sidebar-pane headerbar { padding: 0 6px 0 0; }
+.sidebar-pane headerbar .title { font-size: 13px; font-weight: normal; color: var(--sm-dim); }
+.smooth-sign { -gtk-icon-size: 18px; color: var(--sm-text); }
+headerbar button, headerbar menubutton > button { background: none; border-radius: 8px; min-width: 34px; min-height: 34px; padding: 0 6px; margin: 0; }
+headerbar button:hover, headerbar button:checked { background: var(--sm-active); }
+windowcontrols { border-spacing: 0; margin: 0; }
+windowcontrols > button { min-width: 46px; min-height: 32px; margin: 0 0 18px; padding: 0; border-radius: 0; background: center / 16px no-repeat; }
+windowcontrols > button > image { opacity: 0; }
+windowcontrols > button:hover { background-color: var(--sm-active); }
+windowcontrols > button.minimize { background-image: -gtk-recolor(url("smooth/minimize-symbolic.svg")); }
+windowcontrols > button.maximize { background-image: -gtk-recolor(url("smooth/maximize-symbolic.svg")); }
+window.maximized windowcontrols > button.maximize { background-image: -gtk-recolor(url("smooth/restore-symbolic.svg")); }
+windowcontrols > button.close { background-image: -gtk-recolor(url("smooth/close-symbolic.svg")); }
+windowcontrols > button.close:hover { background-color: #e81123; color: white; }
+
+/* The pages on the left */
+.navigation-sidebar { padding: 4px; background: none; }
+.navigation-sidebar > row { min-height: 36px; border-radius: 8px; margin: 0 0 3px; padding: 0 6px; transition: background 120ms; }
+.navigation-sidebar > row:hover { background: var(--sm-hover); }
+.navigation-sidebar > row:selected, .navigation-sidebar > row:selected:hover { background: var(--sm-active); color: var(--sm-text); }
+.navigation-sidebar > row:selected image { color: var(--sm-accent); }
+.navigation-sidebar > row image { -gtk-icon-size: 20px; }
+.navigation-sidebar > row > box { margin: -4px 0; }
+.navigation-sidebar > separator { margin: 5px 10px; background: var(--sm-line); min-height: 1px; }
+
+/* Cards */
+preferencespage clamp > box, .content-pane clamp > box { border-spacing: 24px; }
+preferencesgroup .heading, preferencesgroup > box > box.header .heading { font-size: 15px; font-weight: 600; }
+list.boxed-list, list.content, .card { background: var(--sm-card); border-radius: 12px; box-shadow: none; border: none; }
+list.boxed-list > row, list.boxed-list-separate > row { min-height: 48px; border-color: var(--sm-line); }
+list.boxed-list-separate > row { background: var(--sm-card); border-radius: 12px; box-shadow: none; }
+row .title { font-size: 13px; }
+row .subtitle, .dim-label, .dimmed, .caption { font-size: 12px; color: var(--sm-dim); opacity: 1; }
+row.activatable:hover { background: var(--sm-active); }
+
+/* What is pressed, turned and typed into */
+button { transition: background 120ms; }
+scrolledwindow button:not(.flat):not(.circular):not(.link):not(.suggested-action):not(.destructive-action):not(.close):not(.minimize):not(.maximize) { background: var(--sm-active); border-radius: 8px; font-weight: normal; box-shadow: none; }
+scrolledwindow button:not(.flat):not(.circular):not(.link):not(.suggested-action):not(.destructive-action):not(.close):not(.minimize):not(.maximize):hover { background: var(--sm-press); }
+button.suggested-action { background: var(--sm-accent); border-radius: 8px; font-weight: normal; }
+button.destructive-action { background: #ff453a; color: white; border-radius: 8px; font-weight: normal; }
+button.flat:hover, button.image-button.flat:hover { background: var(--sm-active); }
+switch { min-width: 40px; min-height: 20px; border-radius: 12px; background: var(--sm-active); box-shadow: none; }
+switch > slider { min-width: 14px; min-height: 14px; margin: 3px; border-radius: 7px; background: var(--sm-dim); box-shadow: none; }
+switch:checked { background: var(--sm-accent); }
+switch:checked > slider { background: #101014; }
+scale trough { min-height: 4px; background: var(--sm-active); }
+scale highlight { background: var(--sm-accent); min-height: 4px; }
+scale slider { min-width: 10px; min-height: 10px; background: var(--sm-accent); box-shadow: 0 0 0 4px var(--sm-press); margin: -5px; }
+check, radio { background: var(--sm-field); box-shadow: inset 0 0 0 1px var(--sm-press); }
+check:checked, radio:checked { background: var(--sm-accent); box-shadow: none; }
+entry, spinbutton, searchbar entry { background: var(--sm-field); border-radius: 8px; min-height: 32px; box-shadow: none; outline: none; }
+entry:focus-within { box-shadow: inset 0 -2px 0 0 var(--sm-accent); }
+popover > contents { background: var(--sm-card); border: 1px solid var(--sm-edge); border-radius: 12px; }
+progressbar trough { min-height: 4px; background: var(--sm-active); }
+progressbar progress { min-height: 4px; background: var(--sm-accent); }
+scrollbar, scrollbar > range > trough { background: none; border: none; box-shadow: none; margin: 0; padding: 0; }
+scrollbar > range > trough > slider { background: var(--sm-dim); opacity: 0.45; min-width: 4px; min-height: 4px; margin: 3px; border: none; border-radius: 4px; }
+scrollbar.vertical > range > trough > slider { min-height: 40px; }
+scrollbar.horizontal > range > trough > slider { min-width: 40px; }
+scrollbar.hovering > range > trough > slider { opacity: 0.8; }
+@keyframes smooth-come { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+.content-pane scrolledwindow { animation: smooth-come 180ms cubic-bezier(0.2, 0.8, 0.2, 1); }

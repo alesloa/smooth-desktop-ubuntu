@@ -216,6 +216,8 @@ pub struct Look {
     /// The pill is equally wide for every song.
     pub steady_song: bool,
     pub shadow: Shadow,
+    /// The settings of Ubuntu look like the windows of Smooth.
+    pub dress: bool,
 }
 
 /// What lies under the islands of the bar.
@@ -520,6 +522,7 @@ impl Default for Look {
             album_colour: true,
             steady_song: false,
             shadow: Shadow::default(),
+            dress: true,
         }
     }
 }

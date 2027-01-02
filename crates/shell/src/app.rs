@@ -1713,6 +1713,7 @@ impl App {
         let on = !self.run.trial;
         if on && !self.run.hands_off {
             crate::instead::wish(g);
+            crate::dress::wish(self.st.cfg.look.dress);
         }
         if on && self.replaces() {
             taskbar::hide();
@@ -2671,7 +2672,7 @@ impl App {
             (
                 (g.own_files, g.own_tasks, (g.settings_key, g.settings_chord, g.find_chord, g.clips_chord, g.snip_chord)),
                 g.find_key,
-                (c.bar.show, g.replace_taskbar),
+                (c.bar.show, g.replace_taskbar, c.look.dress),
                 g.win_key,
                 g.alt_tab,
                 g.media_keys,

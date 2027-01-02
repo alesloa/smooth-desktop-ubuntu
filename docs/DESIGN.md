@@ -102,6 +102,12 @@ The settings are a panel of the bar like the others, because they show what the 
 which are windows of GTK: title bar, side pane, cards, switches, menus. So that the two cannot drift apart, both take their colours from one place, `Pal` in
 `shapes/color.rs`. `Ui::of` gives a view those colours when it belongs to the settings, and glass whose tint lets nothing through does without a blur.
 
+Ubuntu has settings of its own, for Wi-Fi, screens, users and all the rest. `dress.rs` gives them the same look and leaves them what they are. GLib reads
+files of ours in the place of the ones inside that program if `G_RESOURCE_OVERLAYS` says so: a style, and two layouts, which are made from those in the
+installed version. A script called `gnome-control-center` in the folder for programs of the user sets the variable, and a service of the user lets the
+desktop start that script. After an update of Ubuntu only the style is used, until the layouts have been made again. The colours are in
+`res/settings/style.css`, and have to be those of `Pal`. Take the files away, and it is as it was.
+
 Everything that changes has a topic (a bit). A message sets bits, and a surface repaints if it cares about one of them. Long lists are
 painted in strips, only near what is visible.
 
@@ -109,7 +115,8 @@ Cairo draws and Pango sets the text, on the processor and into main memory: the 
 line, and the extension makes textures of them. The blur, the springs and the blending are done by the compositor on the graphics card.
 
 Three typefaces come with the program, because those of Windows may not be given away: Selawik for text, which has the widths of Segoe UI, so everything
-fits as it does in the original, and Fluent UI System Icons for the signs. Nothing is installed; only this process can see them. The eight signs of the
+fits as it does in the original, and Fluent UI System Icons for the signs. Only this process can see them, but for Selawik, which the dressed settings of
+Ubuntu need in the folder for fonts of the user. The eight signs of the
 weather are from Fluent Emoji, which is what Windows shows. Letters that Selawik does not have come from Noto, made as large as those of Segoe UI.
 The figure 1 is Selawik's own with a foot added, because the one of Segoe UI Variable has one; it is in small fonts of its own, under Selawik's licence.
 

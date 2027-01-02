@@ -1,4 +1,4 @@
-//! Puts the extension and the icon into the program, so that one file is all a user needs.
+//! Puts the extension, the look of Ubuntu's settings and the icon into the program, so that one file is all a user needs.
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
@@ -11,15 +11,20 @@ fn main() {
     // Seen from here, so that two checkouts with one folder for what they build do not take each other's.
     println!("cargo:rerun-if-changed=../../extension");
     println!("cargo:rerun-if-changed=res/smooth-desktop.ico");
+    println!("cargo:rerun-if-changed=res/settings");
 
-    let mut code = String::from("pub const EXTENSION: &[(&str, &[u8])] = &[\n");
-    let mut all = vec![];
-    collect(&from, &mut all);
-    all.sort();
-    for f in all {
-        writeln!(code, "    ({:?}, include_bytes!({f:?})),", f.strip_prefix(&from).unwrap()).unwrap();
+    let mut code = String::new();
+    for (name, from) in [("EXTENSION", from), ("SETTINGS", std::fs::canonicalize("res/settings").expect("the look of the settings"))] {
+        writeln!(code, "pub const {name}: &[(&str, &[u8])] = &[").unwrap();
+        let mut all = vec![];
+        collect(&from, &mut all);
+        all.sort();
+        for f in all {
+            writeln!(code, "    ({:?}, include_bytes!({f:?})),", f.strip_prefix(&from).unwrap()).unwrap();
+        }
+        code += "];\n";
     }
-    code += "];\npub const ICONS: &[(u32, &[u8])] = &[\n";
+    code += "pub const ICONS: &[(u32, &[u8])] = &[\n";
     let ico = std::fs::read("res/smooth-desktop.ico").expect("the icon");
     for size in SIZES {
         let to = out.join(format!("{size}.png"));

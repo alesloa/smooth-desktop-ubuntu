@@ -2,6 +2,7 @@
 mod acts;
 mod app;
 mod clips;
+mod dress;
 mod drop;
 mod guard;
 mod icons;

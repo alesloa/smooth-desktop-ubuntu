@@ -457,6 +457,7 @@ fn rows(l: &mut List, p: Page) {
             }
             accent(l);
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Selawik");
+            l.toggle(tr("Ubuntu settings in this look"), tr("Every page stays. You see it when you open them again"), cfg.look.dress, |c| c.look.dress ^= true);
             l.section(tr("Shadow"));
             let (s, on) = (cfg.look.shadow, cfg.look.shadow.shown);
             l.toggle(tr("Shadow under the islands"), "", on, |c| c.look.shadow.shown ^= true);
